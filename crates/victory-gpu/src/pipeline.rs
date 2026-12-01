@@ -214,6 +214,10 @@ impl Shader {
 pub(crate) struct Translated {
     pub(crate) host: victory_shader::emit::HostShader,
     pub(crate) used: Vec<victory_shader::UsedResource>,
+    /// The table entries the code reads at fixed offsets, `(slot, dword)`
+    /// (`victory_shader::resource::table_reads`): the native backend binds
+    /// these beside the ranges `used` declares (Cycle 60).
+    pub(crate) table_reads: Vec<(u8, u32)>,
     /// The clip position's provenance the same lowering produced beside
     /// `host` (ADR-111), `None` for a program that exports none. It is kept
     /// here so registration carries it into the state blob without
@@ -725,6 +729,65 @@ pub(crate) fn translation_parses() -> (u64, u64) {
     )
 }
 
+/// The table entries a translated stage reads, `(slot, dword)`: the ranges
+/// the console's metadata declares and every entry the code itself loads at a
+/// fixed offset, sorted and without repeats (Cycle 60). The metadata alone
+/// missed a second descriptor the code loads 32 bytes into a table it lists
+/// once, so that entry was never bound.
+#[cfg(any(windows, test))]
+pub(crate) fn table_fields(used: &[victory_shader::UsedResource], reads: &[(u8, u32)]) -> Vec<(u8, u32)> {
+    let mut tables: Vec<(u8, u32)> = used
+        .iter()
+        .filter(|resource| resource.root == victory_shader::RootType::Table)
+        .map(|resource| (resource.slot, resource.table_offset_dwords))
+        .chain(reads.iter().copied())
+        .collect();
+    tables.sort_unstable();
+    tables.dedup();
+    tables
+}
+
+/// [`table_fields`] of a translated stage.
+#[cfg(windows)]
+fn stage_tables(translated: &Translated) -> Vec<(u8, u32)> {
+    table_fields(&translated.used, &translated.table_reads)
+}
+
+#[cfg(test)]
+mod table_field_tests {
+    use super::table_fields;
+    use victory_shader::native::{ResourceType, RootType, UsedResource};
+
+    /// Cycle 60: the metadata lists the table once (`8:0:Table:0`); the code
+    /// also reads the entry 32 bytes in. Both are fields, so the native
+    /// producer requests descriptor index 1 (`dword 8 * 4 / 32`) beside the
+    /// first run instead of leaving it unbound.
+    #[test]
+    fn a_table_entry_the_code_reads_past_the_metadata_is_a_field() {
+        let used = [UsedResource {
+            kind: ResourceType::Srv,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 12,
+            dwords: 4,
+            user_data: 8,
+            slot: 0,
+        }];
+        assert_eq!(table_fields(&used, &[]), [(0, 0)], "the metadata alone");
+        let fields = table_fields(&used, &[(0, 0), (0, 8)]);
+        assert_eq!(fields, [(0, 0), (0, 8)], "both entries, without repeats");
+        let indices: Vec<u32> = fields.iter().map(|&(_, dword)| dword * 4 / 32).collect();
+        assert_eq!(indices, [0, 1], "distinct descriptor indices");
+        // A root view or constants block is no table field.
+        let view = UsedResource {
+            root: RootType::Descriptor,
+            ..used[0]
+        };
+        assert_eq!(table_fields(&[view], &[(2, 4)]), [(2, 4)]);
+    }
+}
+
 /// The translated stage beside the used resources the same parse declared.
 #[cfg(windows)]
 fn with_resources(
@@ -737,6 +800,7 @@ fn with_resources(
     Translated {
         host: translated.host,
         used,
+        table_reads: translated.table_reads,
         position_row: translated.position_row,
     }
 }
@@ -838,6 +902,9 @@ pub(crate) fn translate_linked(
             let mesh = ms.with_translation(Translated {
                 host: ms_host,
                 used: ms_used,
+                // The pruned re-lowering reads a subset of what the program
+                // did: the first translation's entries cover it.
+                table_reads: ms.translated()?.table_reads.clone(),
                 // A linked pair is re-lowered with pruned outputs, so it has
                 // no row of its own; a mesh program exports no clip position.
                 position_row: None,
@@ -846,6 +913,7 @@ pub(crate) fn translate_linked(
                 (Some(p), Some(host)) => Some(p.with_translation(Translated {
                     host,
                     used: p.translated()?.used.clone(),
+                    table_reads: p.translated()?.table_reads.clone(),
                     position_row: None,
                 })),
                 _ => None,
@@ -1945,14 +2013,7 @@ fn register_native_inner(
                 dwords: host.user_data_dwords(),
                 entries: host.user_data.clone(),
                 title_memory: host.memory,
-                tables: translated
-                    .used
-                    .iter()
-                    .filter_map(|resource| {
-                        (resource.root == victory_shader::RootType::Table)
-                            .then_some((resource.slot, resource.table_offset_dwords))
-                    })
-                    .collect(),
+                tables: stage_tables(translated),
             })
         })
         .collect();
@@ -3669,6 +3730,7 @@ mod tests {
                 view_marks: false,
             },
             position_row: None,
+            table_reads: Vec::new(),
             source: victory_shader::emit::StatsSource::Emit,
             stats: Ok(victory_shader::emit::program_translation_stats(
                 &[0xBF81_0000],

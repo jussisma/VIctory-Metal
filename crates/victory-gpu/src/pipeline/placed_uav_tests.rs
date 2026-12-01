@@ -88,6 +88,7 @@ fn store_shader() -> Arc<Shader> {
         translated: OnceLock::from(Some(Translated {
             host,
             used: native.used,
+            table_reads: Vec::new(),
             position_row: None,
         })),
     })

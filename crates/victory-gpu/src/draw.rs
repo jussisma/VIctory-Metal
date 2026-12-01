@@ -4546,6 +4546,7 @@ void main(uint3 id : SV_DispatchThreadID) {
             crate::pipeline::Translated {
                 host: host_shader,
                 used: used_entries,
+                table_reads: Vec::new(),
                 position_row: None,
             },
         );

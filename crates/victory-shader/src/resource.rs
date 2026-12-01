@@ -195,6 +195,40 @@ pub struct Waterfall {
     pub loads: Vec<Site>,
 }
 
+/// Every table entry `res` reads at a fixed offset (Cycle 60): `(slot,
+/// dword)`, the root parameter's index in the root signature and the dword in
+/// its table where a scalar load starts or a descriptor it loads begins, in
+/// the coordinates of [`crate::native::UsedResource::table_offset_dwords`];
+/// sorted, without repeats.
+///
+/// The console's metadata names a table's declared ranges, not every entry
+/// the code reads: a program can load a second descriptor 32 bytes past the
+/// first (`s_load_dwordx4 s[4:7], s[8:9], 0x20`) from a table the metadata
+/// lists once at dword 0. The host must bind each entry read, so the reads
+/// come from the code itself. A load at an address the program computes
+/// (`Address::dynamic`) has no fixed entry and is left out.
+pub fn table_reads(res: &Resources, layout: &[RootParam]) -> Vec<(u8, u32)> {
+    let entry = |a: &Address| {
+        let p = layout.get(a.param)?;
+        (p.root == RootType::Table && a.dynamic.is_none() && a.offset % 4 == 0)
+            .then_some((p.slot, a.offset / 4))
+    };
+    let mut reads: Vec<(u8, u32)> = res.scalar.iter().filter_map(|(_, a)| entry(a)).collect();
+    for d in &res.descriptors {
+        d.source.each_leaf(&mut |leaf| {
+            if let Source::Loaded { load, first } = leaf
+                && let Some((_, a)) = res.scalar.iter().find(|(site, _)| site == load)
+                && let Some((slot, dword)) = entry(a)
+            {
+                reads.push((slot, dword.wrapping_add(u32::from(*first))));
+            }
+        });
+    }
+    reads.sort_unstable();
+    reads.dedup();
+    reads
+}
+
 /// Traces every descriptor and scalar address of `p`, which runs as
 /// `stage`, to the root parameters in `layout`. Fails on the first one it
 /// cannot trace. `lanes`, `p` as one lane runs it, tells which paths the

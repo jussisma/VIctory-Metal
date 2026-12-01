@@ -2346,3 +2346,97 @@ fn bvh_no_hit_skips_memory_and_lowers() {
     assert!(run(false).memory);
     assert!(!run(true).memory);
 }
+
+/// Cycle 60: a 2D UI program reads two entries of one table, `+0x00` (the
+/// vertex buffer) and `+0x20` (the constant buffer whose `+0x160` holds the
+/// 4x4 projection), while the console's metadata lists the table once, at
+/// dword 0. Both entries must be declared for the host to bind
+/// ([`resource::table_reads`]) and lowered to their own heap indices
+/// (`(table + 0x00) >> 5` and `(table + 0x20) >> 5`, one apart): the host bound
+/// only the first, and the projection read the first entry's data block.
+#[test]
+fn both_entries_of_a_table_read_at_0_and_0x20_are_declared_and_lowered() {
+    let words = [
+        0xBE89_0380, // s_mov_b32 s9, 0 (the table's address is s8)
+        0xF408_0004,
+        0xFA00_0000, // s_load_dwordx4 s[0:3], s[8:9], null       ; entry 0
+        0xF408_0104,
+        0xFA00_0020, // s_load_dwordx4 s[4:7], s[8:9], 0x20       ; entry 1
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xE03C_2000,
+        0x8000_0E00, // buffer_load_dwordx3 v[14:16], v0, s[0:3], 0 idxen
+        0xF430_0002,
+        0xFA00_0160, // s_buffer_load_dwordx16 s[0:15], s[4:7], 0x160
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0x7E04_020F, // v_mov_b32 v2, s15 (the projection's last dword)
+        0xBF8C_3F70, // s_waitcnt vmcnt(0)
+        0xD834_0000,
+        0x0000_0E00, // ds_write_b32 v0, v14
+        0xD834_0000,
+        0x0000_0200, // ds_write_b32 v0, v2
+        S_ENDPGM,
+    ];
+    // User data 0-7 are root constants; the table is user data 8, root slot 0.
+    let layout = || {
+        vec![
+            RootParam {
+                sgprs: 8,
+                ..root(RootType::Constants, 0, 1)
+            },
+            root(RootType::Table, 8, 0),
+        ]
+    };
+    // The metadata's one field: `8:0:Table:0`.
+    let used = || {
+        vec![UsedResource {
+            kind: ResourceType::Srv,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 12,
+            dwords: 4,
+            user_data: 8,
+            slot: 0,
+        }]
+    };
+
+    let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let p = ir::build(&code, false, 256).unwrap();
+    let st = structure::structure(&p).unwrap();
+    let res = resource::track(&p, &layout(), HwStage::Cs, Some(&st)).unwrap();
+    // Both loads are entries of the table at fixed offsets, one 32-byte
+    // descriptor apart.
+    let mut entries: Vec<u32> = res
+        .scalar
+        .iter()
+        .filter(|(_, a)| a.param == 1 && a.dynamic.is_none())
+        .map(|(_, a)| a.offset)
+        .collect();
+    entries.sort_unstable();
+    assert_eq!(entries, [0x00, 0x20], "the two table loads");
+    let heap_entries: Vec<u32> = entries.iter().map(|offset| offset >> 5).collect();
+    assert_eq!(heap_entries, [0, 1], "distinct heap entries, one apart");
+    // Both descriptors trace back to their own load.
+    let loads: Vec<_> = res
+        .descriptors
+        .iter()
+        .flat_map(|d| d.source.leaves())
+        .filter_map(|leaf| match leaf {
+            resource::Source::Loaded { load, first: 0 } => Some(*load),
+            _ => None,
+        })
+        .collect();
+    assert!(loads.len() >= 2, "both descriptors are table loads: {loads:?}");
+    assert!(loads.windows(2).any(|w| w[0] != w[1]), "from two loads: {loads:?}");
+
+    // Declared: both entries, though the metadata lists only dword 0.
+    assert_eq!(
+        resource::table_reads(&res, &layout()),
+        [(0, 0), (0, 8)],
+        "entry 0 at dword 0 and entry 1 at dword 8 of root slot 0"
+    );
+
+    // Lowered: one heap handle per entry, each from its own index.
+    let lowered = lower_with(&words, layout(), used()).unwrap();
+    assert_eq!(lowered.heap_handles, 2, "two createHandleFromHeap calls");
+}

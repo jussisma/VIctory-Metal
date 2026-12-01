@@ -742,6 +742,13 @@ fn encode_record(translation: Result<&CachedShader, &str>, classes: bool) -> Vec
         word(&mut out, u32::from(slot));
         word(&mut out, end);
     }
+    // Cycle 60: the table entries the code reads travel with the artifact, so
+    // a hit binds every entry a miss does.
+    word(&mut out, shader.table_reads.len() as u32);
+    for &(slot, dword) in &shader.table_reads {
+        word(&mut out, u32::from(slot));
+        word(&mut out, dword);
+    }
     word(
         &mut out,
         u32::from(*memory)
@@ -918,6 +925,11 @@ fn decode(bytes: &[u8]) -> Option<Result<CachedShader, String>> {
     for _ in 0..n {
         root_srv_bytes.push((u8::try_from(r.word()?).ok()?, r.word()?));
     }
+    let n = r.word()? as usize;
+    let mut table_reads = Vec::with_capacity(n.min(256));
+    for _ in 0..n {
+        table_reads.push((u8::try_from(r.word()?).ok()?, r.word()?));
+    }
     let memory = r.word()?;
     // ADR-111: the record the encoder appends. A miss always writes it, so a
     // well-formed entry that stops here predates it and is re-translated
@@ -1079,6 +1091,7 @@ fn decode(bytes: &[u8]) -> Option<Result<CachedShader, String>> {
         position_row: row,
         source,
         stats,
+        table_reads,
     }))
 }
 
@@ -1160,6 +1173,7 @@ mod tests {
             host: shader(),
             position_row: None,
             source: StatsSource::Emit,
+            table_reads: vec![(0, 0), (0, 8), (3, 16)],
             stats: Ok(TranslationStats {
                 stage: Some("ps"),
                 instruction_count: 9,
@@ -1205,6 +1219,7 @@ mod tests {
             position_row: None,
             source: StatsSource::Emit,
             stats: Ok(zero_stub_stats()),
+            table_reads: Vec::new(),
         }
     }
 
@@ -1406,6 +1421,7 @@ mod tests {
         let shader = TranslatedShader {
             host,
             position_row: Some(row),
+            table_reads: Vec::new(),
             source: StatsSource::Emit,
             stats: Ok(TranslationStats {
                 stage: Some("vs"),

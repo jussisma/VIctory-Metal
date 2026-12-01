@@ -74,6 +74,7 @@ fn host_shader(stage: &'static str, hw_stage: victory_shader::HwStage, bytes: &[
             view_marks: false,
         },
         used: Vec::new(),
+        table_reads: Vec::new(),
         position_row: None,
     }));
     shader

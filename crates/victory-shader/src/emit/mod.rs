@@ -461,6 +461,10 @@ pub struct TranslatedShader {
     pub source: StatsSource,
     /// The translation's own numbers, or the named refusal.
     pub stats: Result<TranslationStats, StatsUnavailable>,
+    /// Every table entry the program reads at a fixed offset, `(slot,
+    /// dword)` ([`resource::table_reads`]): the entries the host binds beside
+    /// the ranges the console's metadata declares (Cycle 60).
+    pub table_reads: Vec<(u8, u32)>,
 }
 
 impl TranslatedShader {
@@ -1250,6 +1254,7 @@ fn emit_pruned_shader_with(
         bvh_no_hit: options.bvh_no_hit,
     };
     let mut emitted = None;
+    let mut table_reads = resource::table_reads(res, &native.layout);
     let l = match lower::lower_pruned(&parts(st, res), keep) {
         // Discarded lanes kept on as helpers can read what no surviving
         // lane does (a register only killed lanes skipped writing); such a
@@ -1260,6 +1265,7 @@ fn emit_pruned_shader_with(
             // The numbers describe the resources the lowering that succeeded
             // used, not the first attempt's.
             emitted = Some(stats::emitted_translation_stats(native, p, io, &res));
+            table_reads = resource::table_reads(&res, &native.layout);
             lower::lower_pruned(&parts(&st, &res), keep)?
         }
         l => l?,
@@ -1300,6 +1306,7 @@ fn emit_pruned_shader_with(
         position_row: row,
         source: StatsSource::Emit,
         stats,
+        table_reads,
     })
 }
 
