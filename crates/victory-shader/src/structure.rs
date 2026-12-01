@@ -83,6 +83,9 @@ pub struct Bools {
     born: Vec<usize>,
     ids: Map<Atom, u32>,
     overflow: bool,
+    /// Calls of [`Bools::and`] (each recursive step) and [`Bools::mk`]: what
+    /// a structurisation cost the diagram, counted rather than timed.
+    calls: (u64, u64),
 }
 
 /// The tables below have small integer keys; SipHash dominated run time. The
@@ -189,7 +192,26 @@ impl Bools {
             born: Vec::new(),
             ids: Map::default(),
             overflow: false,
+            calls: (0, 0),
         }
+    }
+
+    /// Empties the diagram for a new pass, keeping its tables' capacity: a
+    /// restart after a refuted join numbers every node exactly as a new
+    /// diagram would, without growing (and rehashing) every table again.
+    /// The call counts carry on: they are the structurisation's cost.
+    fn clear(&mut self) {
+        self.nodes.truncate(2);
+        self.width.truncate(2);
+        self.unique.clear();
+        self.memo.clear();
+        self.ands.clear();
+        self.ors.clear();
+        self.nots.clear();
+        self.atoms.clear();
+        self.born.clear();
+        self.ids.clear();
+        self.overflow = false;
     }
 
     /// Reserves the node tables once a diagram is known to be large (see
@@ -210,11 +232,61 @@ impl Bools {
             .reserve(RESERVE_NODES / 4 - self.ors.len().min(RESERVE_NODES / 4));
     }
 
+    /// `(and, mk)`: the calls of the diagram's conjunction (every recursive
+    /// step) and of its node constructor so far. Benchmarks read it.
+    #[doc(hidden)]
+    pub fn calls(&self) -> (u64, u64) {
+        self.calls
+    }
+
+    /// Nodes in the diagram's table (both constants included).
+    #[doc(hidden)]
+    pub fn node_count(&self) -> usize {
+        self.nodes.len()
+    }
+
+    /// The atoms, in variable order.
+    #[doc(hidden)]
+    pub fn atoms(&self) -> &[Atom] {
+        &self.atoms
+    }
+
+    /// The variable `b` tests first; [`TERMINAL`] for the constants.
+    fn top(&self, b: Bool) -> u32 {
+        self.nodes[b.0 as usize].0
+    }
+
+    /// The latest reverse-postorder block any atom of `b` is born in.
+    fn latest_born(&self, b: Bool) -> usize {
+        match self.nodes[b.0 as usize] {
+            (TERMINAL, ..) => 0,
+            (v, lo, hi) if lo.0 <= 1 && hi.0 <= 1 => self.born[v as usize],
+            _ => self
+                .vars(b)
+                .into_iter()
+                .map(|v| self.born[v as usize])
+                .max()
+                .unwrap_or(0),
+        }
+    }
+
     /// The atom tested at the top of `b` and the results when it is false
     /// and true; `None` for the constants.
     pub fn node(&self, b: Bool) -> Option<(Atom, Bool, Bool)> {
         let (v, lo, hi) = self.nodes[b.0 as usize];
         (v != TERMINAL).then(|| (self.atoms[v as usize], lo, hi))
+    }
+
+    #[cfg(test)]
+    fn size_of(&self, f: Bool) -> usize {
+        let (mut seen, mut stack) = (Set::default(), vec![f]);
+        while let Some(g) = stack.pop() {
+            let (v, lo, hi) = self.nodes[g.0 as usize];
+            if v != TERMINAL && seen.insert(g) {
+                stack.extend([lo, hi]);
+            }
+        }
+        seen.len()
     }
 
     /// The atoms `b` depends on, in variable order.
@@ -253,27 +325,30 @@ impl Bools {
     }
 
     fn mk(&mut self, v: u32, lo: Bool, hi: Bool) -> Bool {
+        self.calls.1 += 1;
         if lo == hi {
             return lo;
         }
-        if let Some(&b) = self.unique.get(&(v, lo, hi)) {
-            return b;
+        if self.nodes.len() + 1 == LARGE_DIAGRAM {
+            self.reserve_for_a_large_diagram();
         }
+        // One hash for the lookup and the insert of a new node.
+        let slot = match self.unique.entry((v, lo, hi)) {
+            std::collections::hash_map::Entry::Occupied(found) => return *found.get(),
+            std::collections::hash_map::Entry::Vacant(slot) => slot,
+        };
         if self.nodes.len() >= MAX_NODES {
             // The caller fails once it sees `overflow`.
             self.overflow = true;
             return Bool::FALSE;
         }
         let b = Bool(self.nodes.len() as u32);
+        slot.insert(b);
         self.nodes.push((v, lo, hi));
         self.width.push(
             v.max(self.width[lo.0 as usize])
                 .max(self.width[hi.0 as usize]),
         );
-        if self.nodes.len() == LARGE_DIAGRAM {
-            self.reserve_for_a_large_diagram();
-        }
-        self.unique.insert((v, lo, hi), b);
         b
     }
 
@@ -328,6 +403,7 @@ impl Bools {
     }
 
     fn and(&mut self, a: Bool, b: Bool) -> Bool {
+        self.calls.0 += 1;
         if a == Bool::TRUE || b == Bool::FALSE {
             return b;
         }
@@ -601,6 +677,557 @@ impl Bools {
     }
 }
 
+impl Bools {
+    /// `f`'s finest split into factors with ascending, disjoint supports:
+    /// `f` is their conjunction, every factor's variables come before the
+    /// next one's, and no factor splits further. The split is a property of
+    /// the function alone, so equal functions give equal factor lists.
+    ///
+    /// `f` splits at a level when every path that crosses it, other than
+    /// those already false, enters the one node at that level: the part
+    /// above is then a factor with that node taken as true, and the node is
+    /// the rest. Nothing for a constant.
+    fn factors(&mut self, f: Bool, out: &mut Vec<Bool>) {
+        out.clear();
+        let (v, lo, hi) = self.nodes[f.0 as usize];
+        if v == TERMINAL {
+            return;
+        }
+        if lo.0 <= 1 && hi.0 <= 1 {
+            // One test: most branch conditions and lane bits.
+            out.push(f);
+            return;
+        }
+        let (mut dag, mut stack, mut seen) = (Vec::new(), vec![f], Seen::default());
+        while let Some(g) = stack.pop() {
+            let (v, lo, hi) = self.nodes[g.0 as usize];
+            if v != TERMINAL && seen.insert(g) {
+                dag.push(g);
+                stack.extend([lo, hi]);
+            }
+        }
+        let mut levels: Vec<u32> = dag.iter().map(|&g| self.top(g)).collect();
+        levels.sort_unstable();
+        levels.dedup();
+        let m = levels.len();
+        let level = |v: u32| levels.binary_search(&v).expect("a level of the diagram");
+        // Per level: its nodes, one of them, and (by a difference array) the
+        // edges passing over it to a later level or to true.
+        let (mut count, mut one, mut over) = (vec![0u32; m], vec![Bool::FALSE; m], vec![0i32; m + 1]);
+        for &g in &dag {
+            let (v, lo, hi) = self.nodes[g.0 as usize];
+            let j = level(v);
+            count[j] += 1;
+            one[j] = g;
+            for t in [lo, hi] {
+                if t == Bool::FALSE {
+                    continue;
+                }
+                let k = if t == Bool::TRUE { m } else { level(self.top(t)) };
+                if j + 1 < k {
+                    over[j + 1] += 1;
+                    over[k] -= 1;
+                }
+            }
+        }
+        let mut start = f;
+        let mut passing = 0;
+        let mut memo = Map::default();
+        for j in 0..m {
+            passing += over[j];
+            if j > 0 && passing == 0 && count[j] == 1 {
+                memo.clear();
+                let factor = self.cut(start, one[j], &mut memo);
+                out.push(factor);
+                start = one[j];
+            }
+        }
+        out.push(start);
+    }
+
+    /// Whether some lane meets every factor of `fs` (ascending, disjoint
+    /// supports; `f` the node reached in `fs[i]`) and `g`: the conjunction
+    /// walked as one diagram (a factor's true leaf is the next factor's
+    /// root) without building it. Exact, unlike the budgeted [`Bools::meet`].
+    fn meets(
+        &self,
+        fs: &[Bool],
+        i: usize,
+        f: Bool,
+        g: Bool,
+        memo: &mut Map<(usize, Bool, Bool), bool>,
+    ) -> bool {
+        if f == Bool::FALSE || g == Bool::FALSE {
+            return false;
+        }
+        if f == Bool::TRUE {
+            return match fs.get(i + 1) {
+                Some(&next) => self.meets(fs, i + 1, next, g, memo),
+                None => true,
+            };
+        }
+        if g == Bool::TRUE {
+            // Each factor left is satisfiable and independent of the rest.
+            return true;
+        }
+        if let Some(&r) = memo.get(&(i, f, g)) {
+            return r;
+        }
+        let v = self.top(f).min(self.top(g));
+        let ((f0, f1), (g0, g1)) = (self.split(f, v), self.split(g, v));
+        let r = self.meets(fs, i, f0, g0, memo) || self.meets(fs, i, f1, g1, memo);
+        memo.insert((i, f, g), r);
+        r
+    }
+
+    /// `g` with node `at` (below every node of `g` above it) taken as true.
+    fn cut(&mut self, g: Bool, at: Bool, memo: &mut Map<Bool, Bool>) -> Bool {
+        if g == at {
+            return Bool::TRUE;
+        }
+        let (v, lo, hi) = self.nodes[g.0 as usize];
+        if v == TERMINAL {
+            return g;
+        }
+        if let Some(&r) = memo.get(&g) {
+            return r;
+        }
+        let l = self.cut(lo, at, memo);
+        let h = self.cut(hi, at, memo);
+        let r = self.mk(v, l, h);
+        memo.insert(g, r);
+        r
+    }
+}
+
+/// A reach condition as a conjunction chain (Cycle 60): factors with
+/// ascending, disjoint supports, each its finest split ([`Bools::factors`]),
+/// interned as a trie by prefix. Equal functions are equal chains.
+///
+/// A reach condition is mostly a long conjunction of branch conditions, and
+/// each new one is born after (so tests below) all of them. As one diagram,
+/// conjoining it rebuilds every node above it, so a block cost the size of its
+/// whole condition and a join walked both sides; here it is one link, a join
+/// of two arms of a branch is their common prefix, and only the factors a
+/// question touches are built into a diagram.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct Chain(u32);
+
+impl Chain {
+    /// The constants share [`Bool`]'s numbers: an eager chain is its node.
+    const FALSE: Chain = Chain(Bool::FALSE.0);
+    const TRUE: Chain = Chain(Bool::TRUE.0);
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Link {
+    parent: Chain,
+    factor: Bool,
+    depth: u32,
+    /// The latest block any atom of the chain is born in.
+    born: usize,
+}
+
+/// The chains of one [`Bools`]. `eager` keeps every chain one diagram and
+/// runs exactly the diagram operations the pass ran before chains: the
+/// reference the equivalence tests and the benchmark compare against.
+struct Chains {
+    links: Vec<Link>,
+    ids: Map<(Chain, Bool), Chain>,
+    built: Map<Chain, Bool>,
+    eager: bool,
+    memo: Map<Bool, Bool>,
+    met: Map<(usize, Bool, Bool), bool>,
+    parts: Vec<Bool>,
+}
+
+impl Chains {
+    fn new(eager: bool) -> Self {
+        let root = |factor| Link {
+            parent: Chain::TRUE,
+            factor,
+            depth: 0,
+            born: 0,
+        };
+        Chains {
+            links: vec![root(Bool::FALSE), root(Bool::TRUE)],
+            ids: Map::default(),
+            built: Map::default(),
+            eager,
+            memo: Map::default(),
+            met: Map::default(),
+            parts: Vec::new(),
+        }
+    }
+
+    /// Empties the chains for a new pass, keeping their tables' capacity.
+    fn clear(&mut self) {
+        self.links.truncate(2);
+        self.ids.clear();
+        self.built.clear();
+    }
+
+    fn link(&mut self, b: &Bools, parent: Chain, factor: Bool) -> Chain {
+        if let Some(&c) = self.ids.get(&(parent, factor)) {
+            return c;
+        }
+        let up = self.links[parent.0 as usize];
+        let c = Chain(self.links.len() as u32);
+        self.links.push(Link {
+            parent,
+            factor,
+            depth: up.depth + 1,
+            born: up.born.max(b.latest_born(factor)),
+        });
+        self.ids.insert((parent, factor), c);
+        c
+    }
+
+    /// `c ∧ f`, every variable of `f` after every variable of `c`.
+    fn push(&mut self, b: &mut Bools, mut c: Chain, f: Bool) -> Chain {
+        if c == Chain::FALSE || f == Bool::FALSE {
+            return Chain::FALSE;
+        }
+        if f == Bool::TRUE {
+            return c;
+        }
+        if self.eager {
+            debug_assert_eq!(c, Chain::TRUE);
+            return Chain(f.0);
+        }
+        let mut parts = std::mem::take(&mut self.parts);
+        b.factors(f, &mut parts);
+        for &part in &parts {
+            c = self.link(b, c, part);
+        }
+        self.parts = parts;
+        c
+    }
+
+    /// The chain of one diagram.
+    fn of(&mut self, b: &mut Bools, f: Bool) -> Chain {
+        self.push(b, Chain::TRUE, f)
+    }
+
+    /// The conjunction of `factors`, given last first: each is above the
+    /// ones before it, so it is a walk of each with the rest as its true leaf.
+    fn fold(&mut self, b: &mut Bools, factors: &[Bool]) -> Bool {
+        let mut acc = Bool::TRUE;
+        for &f in factors {
+            acc = match b.nodes[f.0 as usize] {
+                _ if acc == Bool::TRUE => f,
+                // One test (most factors): its true leaf becomes the rest.
+                (v, lo, hi) if lo.0 <= 1 && hi.0 <= 1 => {
+                    let leaf = |x: Bool| if x == Bool::TRUE { acc } else { x };
+                    b.mk(v, leaf(lo), leaf(hi))
+                }
+                _ => {
+                    self.memo.clear();
+                    b.and_above(f, acc, &mut self.memo)
+                }
+            };
+        }
+        acc
+    }
+
+    /// `c` as one diagram.
+    fn bdd(&mut self, b: &mut Bools, c: Chain) -> Bool {
+        match c {
+            Chain::TRUE => return Bool::TRUE,
+            Chain::FALSE => return Bool::FALSE,
+            _ => {}
+        }
+        if self.eager {
+            return Bool(c.0);
+        }
+        if let Some(&f) = self.built.get(&c) {
+            return f;
+        }
+        let mut factors = Vec::with_capacity(self.links[c.0 as usize].depth as usize);
+        let mut at = c;
+        while at != Chain::TRUE {
+            let link = self.links[at.0 as usize];
+            factors.push(link.factor);
+            at = link.parent;
+        }
+        let f = self.fold(b, &factors);
+        self.built.insert(c, f);
+        f
+    }
+
+    /// The last factor of `c`, and `c` without it.
+    fn last(&self, c: Chain) -> (Bool, Chain) {
+        let link = self.links[c.0 as usize];
+        (link.factor, link.parent)
+    }
+
+    fn and(&mut self, b: &mut Bools, c: Chain, w: Bool) -> Chain {
+        if self.eager {
+            let f = self.bdd(b, c);
+            let r = b.and(f, w);
+            return self.of(b, r);
+        }
+        if c == Chain::FALSE || w == Bool::FALSE {
+            return Chain::FALSE;
+        }
+        if w == Bool::TRUE {
+            return c;
+        }
+        // A branch condition often tests an EXEC atom the chain already
+        // holds as a literal (`¬(exec ∧ lane)`): `c ∧ w` is `c ∧ w` with
+        // those atoms replaced by their values, and the rest no longer
+        // reaches back into the chain.
+        let mut vars = b.vars(w);
+        vars.sort_unstable_by(|x, y| y.cmp(x));
+        let (mut values, mut at, mut next) = (Vec::new(), c, 0);
+        while at != Chain::TRUE && next < vars.len() {
+            let (f, up) = self.last(at);
+            let (top, width) = (b.top(f), b.width[f.0 as usize]);
+            while next < vars.len() && vars[next] > width {
+                next += 1;
+            }
+            while next < vars.len() && vars[next] >= top {
+                let (v, lo, hi) = b.nodes[f.0 as usize];
+                if v == vars[next] && lo.0 <= 1 && hi.0 <= 1 {
+                    values.push((v, hi == Bool::TRUE));
+                }
+                next += 1;
+            }
+            at = up;
+        }
+        let w = if values.is_empty() {
+            w
+        } else {
+            values.reverse();
+            b.restrict(w, &values, &mut Map::default())
+        };
+        if w == Bool::FALSE {
+            return Chain::FALSE;
+        }
+        let mut parts = std::mem::take(&mut self.parts);
+        b.factors(w, &mut parts);
+        let mut c = c;
+        for &part in &parts {
+            c = self.merge(b, c, part);
+            if c == Chain::FALSE {
+                break;
+            }
+        }
+        self.parts = parts;
+        c
+    }
+
+    /// `c ∧ f` for one indecomposable `f`: only the factors overlapping `f`'s
+    /// span are joined with it; those after it are linked back unchanged.
+    fn merge(&mut self, b: &mut Bools, c: Chain, f: Bool) -> Chain {
+        let (lo, hi) = (b.top(f), b.width[f.0 as usize]);
+        let (mut at, mut after, mut middle) = (c, Vec::new(), Vec::new());
+        while at != Chain::TRUE {
+            let (g, up) = self.last(at);
+            if b.width[g.0 as usize] < lo {
+                break;
+            }
+            if middle.is_empty() && b.top(g) > hi {
+                after.push(g);
+            } else {
+                middle.push(g);
+            }
+            at = up;
+        }
+        if !middle.is_empty() {
+            // Most such factors are a branch's EXEC test the chain already
+            // implies, or tests atoms it decides: answered by walking the
+            // factors, which builds no node, before any is built.
+            middle.reverse();
+            let nf = b.not(f);
+            if !self.meets(b, &middle, nf) {
+                return c;
+            }
+            let (first, end) = (b.top(middle[0]), b.width[middle[middle.len() - 1].0 as usize]);
+            let mut values = Vec::new();
+            for v in b.vars(f) {
+                if v < first || v > end {
+                    continue;
+                }
+                let x = b.mk(v, Bool::FALSE, Bool::TRUE);
+                let nx = b.not(x);
+                if !self.meets(b, &middle, nx) {
+                    values.push((v, true));
+                } else if !self.meets(b, &middle, x) {
+                    values.push((v, false));
+                }
+            }
+            if !values.is_empty() {
+                values.sort_unstable();
+                let g = b.restrict(f, &values, &mut Map::default());
+                // `g` tests fewer atoms than `f`: this ends.
+                return self.and(b, c, g);
+            }
+            // Back to last first, as `fold` takes them.
+            middle.reverse();
+        }
+        let r = if middle.is_empty() {
+            f
+        } else {
+            let s = self.fold(b, &middle);
+            b.and(s, f)
+        };
+        let mut out = self.push(b, at, r);
+        for &g in after.iter().rev() {
+            if out == Chain::FALSE {
+                break;
+            }
+            out = self.link(b, out, g);
+        }
+        out
+    }
+
+    fn or(&mut self, b: &mut Bools, x: Chain, y: Chain) -> Chain {
+        if self.eager {
+            let (f, g) = (self.bdd(b, x), self.bdd(b, y));
+            let r = b.or(f, g);
+            return self.of(b, r);
+        }
+        if x == y || y == Chain::FALSE {
+            return x;
+        }
+        if x == Chain::FALSE {
+            return y;
+        }
+        if x == Chain::TRUE || y == Chain::TRUE {
+            return Chain::TRUE;
+        }
+        // The common prefix stays; only the two rests are joined.
+        let (mut x, mut y) = (x, y);
+        let (mut xs, mut ys) = (Vec::new(), Vec::new());
+        let depth = |c: Chain, l: &Self| l.links[c.0 as usize].depth;
+        while depth(x, self) > depth(y, self) {
+            let (f, up) = self.last(x);
+            xs.push(f);
+            x = up;
+        }
+        while depth(y, self) > depth(x, self) {
+            let (f, up) = self.last(y);
+            ys.push(f);
+            y = up;
+        }
+        while x != y {
+            let (f, up) = self.last(x);
+            xs.push(f);
+            x = up;
+            let (g, up) = self.last(y);
+            ys.push(g);
+            y = up;
+        }
+        let (f, g) = (self.fold(b, &xs), self.fold(b, &ys));
+        let r = b.or(f, g);
+        self.push(b, x, r)
+    }
+
+    /// `c` with every atom born at reverse-postorder index `from` or later
+    /// existentially quantified ([`Bools::forget`]), factor by factor: the
+    /// supports are disjoint, so quantifying commutes with the conjunction.
+    fn forget(&mut self, b: &mut Bools, c: Chain, from: usize) -> Chain {
+        if self.eager {
+            let f = self.bdd(b, c);
+            let r = b.forget(f, from, &mut Map::default());
+            return self.of(b, r);
+        }
+        if c == Chain::TRUE || c == Chain::FALSE {
+            return c;
+        }
+        let (mut prefix, mut rest) = (c, Vec::new());
+        while prefix != Chain::TRUE && self.links[prefix.0 as usize].born >= from {
+            let (f, up) = self.last(prefix);
+            rest.push(f);
+            prefix = up;
+        }
+        let mut memo = Map::default();
+        for &f in rest.iter().rev() {
+            let g = b.forget(f, from, &mut memo);
+            prefix = self.push(b, prefix, g);
+        }
+        prefix
+    }
+
+    /// Whether every lane meeting `c` meets `m`. Only the factors whose
+    /// supports overlap `m`'s span take part: the rest are satisfiable apart
+    /// from `m` and change nothing.
+    fn implies(&mut self, b: &mut Bools, c: Chain, m: Bool) -> bool {
+        if self.eager {
+            let f = self.bdd(b, c);
+            return b.implies(f, m);
+        }
+        if c == Chain::FALSE || m == Bool::TRUE {
+            return true;
+        }
+        if m == Bool::FALSE || c == Chain::TRUE {
+            return false;
+        }
+        let (lo, hi) = (b.top(m), b.width[m.0 as usize]);
+        let (mut at, mut middle) = (c, Vec::new());
+        while at != Chain::TRUE {
+            let (f, up) = self.last(at);
+            if b.width[f.0 as usize] < lo {
+                break;
+            }
+            if b.top(f) <= hi {
+                middle.push(f);
+            }
+            at = up;
+        }
+        if middle.is_empty() {
+            return false;
+        }
+        middle.reverse();
+        let nm = b.not(m);
+        !self.meets(b, &middle, nm)
+    }
+
+    /// Whether some lane meets every factor of `fs` (ascending) and `g`.
+    fn meets(&mut self, b: &Bools, fs: &[Bool], g: Bool) -> bool {
+        self.met.clear();
+        b.meets(fs, 0, fs[0], g, &mut self.met)
+    }
+
+    /// [`Bools::disjoint`] of `c` as one diagram: its last factor's width is
+    /// the chain's.
+    fn disjoint(&mut self, b: &mut Bools, c: Chain, e: Bool) -> bool {
+        if self.eager {
+            let f = self.bdd(b, c);
+            return b.disjoint(f, e);
+        }
+        if c == Chain::TRUE || c == Chain::FALSE || e == Bool::TRUE || e == Bool::FALSE {
+            return false;
+        }
+        let (last, _) = self.last(c);
+        b.top(e) > b.width[last.0 as usize]
+    }
+
+    /// [`Bools::given`] with `c` as what is known.
+    fn given(&mut self, b: &mut Bools, e: Bool, c: Chain) -> Bool {
+        if self.eager {
+            let f = self.bdd(b, c);
+            return b.given(e, f);
+        }
+        let mut values = Vec::new();
+        for v in b.vars(e) {
+            let x = b.mk(v, Bool::FALSE, Bool::TRUE);
+            let nx = b.not(x);
+            if self.implies(b, c, x) {
+                values.push((v, true));
+            } else if self.implies(b, c, nx) {
+                values.push((v, false));
+            }
+        }
+        if values.is_empty() {
+            return e;
+        }
+        values.sort_unstable();
+        b.restrict(e, &values, &mut Map::default())
+    }
+}
+
 /// How a lane leaves a block.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LaneExit {
@@ -661,9 +1288,109 @@ impl Structured {
     }
 }
 
+/// Whether two structurisations of one program are the same result: the
+/// same atoms in the same variable order, and every exit, guard, reach
+/// condition, mask and discard the same function. Reduced ordered diagrams
+/// over one order are equal functions exactly when they are isomorphic, so
+/// their node numbers may differ. Names the first difference.
+#[doc(hidden)]
+pub fn same_structure(a: &Structured, b: &Structured) -> Result<(), String> {
+    fn iso(a: &Bools, b: &Bools, x: Bool, y: Bool, memo: &mut Map<Bool, Bool>) -> bool {
+        if let Some(&m) = memo.get(&x) {
+            return m == y;
+        }
+        let same = match (a.nodes[x.0 as usize], b.nodes[y.0 as usize]) {
+            ((TERMINAL, ..), _) | (_, (TERMINAL, ..)) => x == y,
+            ((va, la, ha), (vb, lb, hb)) => {
+                va == vb && iso(a, b, la, lb, memo) && iso(a, b, ha, hb, memo)
+            }
+        };
+        if same {
+            memo.insert(x, y);
+        }
+        same
+    }
+    if a.bools.atoms != b.bools.atoms {
+        return Err(format!(
+            "atoms differ: {} against {}",
+            a.bools.atoms.len(),
+            b.bools.atoms.len()
+        ));
+    }
+    let memo = &mut Map::default();
+    let mut same = |x: Bool, y: Bool| iso(&a.bools, &b.bools, x, y, memo);
+    let mut same_opt = |x: Option<Bool>, y: Option<Bool>| match (x, y) {
+        (Some(x), Some(y)) => same(x, y),
+        (None, None) => true,
+        _ => false,
+    };
+    if a.exits.len() != b.exits.len() || a.reach.len() != b.reach.len() {
+        return Err("block counts differ".into());
+    }
+    for (n, (x, y)) in a.exits.iter().zip(&b.exits).enumerate() {
+        let equal = match (*x, *y) {
+            (
+                LaneExit::Branch { when, taken, not_taken },
+                LaneExit::Branch {
+                    when: w,
+                    taken: t,
+                    not_taken: f,
+                },
+            ) => (taken, not_taken) == (t, f) && same_opt(Some(when), Some(w)),
+            (x, y) => x == y,
+        };
+        if !equal {
+            return Err(format!("block {n}: exits differ"));
+        }
+    }
+    for (n, (x, y)) in a.reach.iter().zip(&b.reach).enumerate() {
+        if !same_opt(Some(*x), Some(*y)) {
+            return Err(format!("block {n}: reach conditions differ"));
+        }
+    }
+    for (n, (x, y)) in a.guards.iter().zip(&b.guards).enumerate() {
+        if x.len() != y.len() || x.iter().zip(y).any(|(&g, &h)| !same_opt(g, h)) {
+            return Err(format!("block {n}: guards differ"));
+        }
+    }
+    for (name, x, y) in [("masks", &a.masks, &b.masks), ("other", &a.other, &b.other)] {
+        if x.len() != y.len() || x.iter().any(|(k, &m)| !same_opt(Some(m), y.get(k).copied())) {
+            return Err(format!("{name} differ"));
+        }
+    }
+    let paired = &a.paired_masks;
+    if paired.len() != b.paired_masks.len()
+        || paired
+            .iter()
+            .any(|(k, &m)| !same_opt(Some(m), b.paired_masks.get(k).copied()))
+    {
+        return Err("paired masks differ".into());
+    }
+    if a.discards.len() != b.discards.len()
+        || a
+            .discards
+            .iter()
+            .any(|(k, &m)| !same_opt(Some(m), b.discards.get(k).copied()))
+    {
+        return Err("discards differ".into());
+    }
+    if a.highs != b.highs || a.active != b.active || a.restored != b.restored {
+        return Err("mask values differ".into());
+    }
+    Ok(())
+}
+
 /// Builds the per-lane form of `program`.
 pub fn structure(program: &Program) -> Result<Structured, ShaderError> {
-    structure_as(program, true)
+    structure_as(program, true, false)
+}
+
+/// [`structure`] with every reach condition kept as one diagram, as before
+/// Cycle 60's conjunction chains: the same result, built the slow way. The
+/// equivalence tests and the structurisation benchmark compare against it.
+#[doc(hidden)]
+pub fn structure_eager(program: &Program) -> Result<Structured, ShaderError> {
+    structure_as(program, true, true)
 }
 
 /// The per-lane form with a pixel's discarded lanes taken out of the live
@@ -671,11 +1398,11 @@ pub fn structure(program: &Program) -> Result<Structured, ShaderError> {
 /// what a program needs whose discarded lanes would read values no
 /// surviving lane does (see [`Structured::discards`]).
 pub fn killing(program: &Program) -> Result<Structured, ShaderError> {
-    structure_as(program, false)
+    structure_as(program, false, false)
 }
 
-fn structure_as(program: &Program, helpers: bool) -> Result<Structured, ShaderError> {
-    let mut l = Lanes::new(program)?;
+fn structure_as(program: &Program, helpers: bool, eager: bool) -> Result<Structured, ShaderError> {
+    let mut l = Lanes::new(program, eager)?;
     if !helpers {
         l.kills.clear();
     }
@@ -709,6 +1436,8 @@ struct Lanes<'a> {
     /// Mask joins found wrong when resolved to a constant: atoms instead.
     unresolved: HashSet<Value>,
     b: Bools,
+    /// Reach conditions over `b`.
+    chains: Chains,
     /// Masks derived from EXEC and VALU results.
     masks: Map<Key, Bool>,
     /// Other values read as masks: constants, uniform selects, opaque ones.
@@ -719,7 +1448,7 @@ struct Lanes<'a> {
     /// Joins resolved to a constant, to check once all edges are known.
     joins: Vec<Join>,
     /// Per block: what a lane knows on entry, over forward edges only.
-    first: Vec<Bool>,
+    first: Vec<Chain>,
     /// Per block ending in a branch: when a lane takes it.
     when: Vec<Option<Bool>>,
     /// See [`Structured::active`].
@@ -753,7 +1482,7 @@ struct SopMasks {
 const MAX_ROUNDS: usize = 256;
 
 impl<'a> Lanes<'a> {
-    fn new(p: &'a Program) -> Result<Self, ShaderError> {
+    fn new(p: &'a Program, eager: bool) -> Result<Self, ShaderError> {
         let blocks = &p.blocks;
         let order = crate::ir::reverse_postorder(blocks);
         let mut index = vec![usize::MAX; blocks.len()];
@@ -790,11 +1519,12 @@ impl<'a> Lanes<'a> {
             phis,
             unresolved: HashSet::new(),
             b: Bools::new(),
+            chains: Chains::new(eager),
             masks: Map::default(),
             other: Map::default(),
             scc_lane: Map::default(),
             joins: Vec::new(),
-            first: vec![Bool::FALSE; blocks.len()],
+            first: vec![Chain::FALSE; blocks.len()],
             when: vec![None; blocks.len()],
             active: Set::default(),
             restored: Map::default(),
@@ -867,12 +1597,13 @@ impl<'a> Lanes<'a> {
     }
 
     fn reset(&mut self) {
-        self.b = Bools::new();
+        self.b.clear();
+        self.chains.clear();
         self.masks.clear();
         self.other.clear();
         self.scc_lane.clear();
         self.joins.clear();
-        self.first.fill(Bool::FALSE);
+        self.first.fill(Chain::FALSE);
         self.when.fill(None);
         self.active.clear();
     }
@@ -895,12 +1626,12 @@ impl<'a> Lanes<'a> {
             p.blocks.iter().map(|b| vec![None; b.insts.len()]).collect();
         for n in 0..self.order.len() {
             let b = self.order[n];
-            let mut c = if n == 0 { Bool::TRUE } else { Bool::FALSE };
+            let mut c = if n == 0 { Chain::TRUE } else { Chain::FALSE };
             for k in 0..self.incoming[b].len() {
                 let (q, taken) = self.incoming[b][k];
                 if self.index[q] < n {
                     let e = self.edge(self.first[q], q, taken);
-                    c = self.b.or(c, e);
+                    c = self.chains.or(&mut self.b, c, e);
                 }
             }
             self.first[b] = c;
@@ -964,19 +1695,19 @@ impl<'a> Lanes<'a> {
     }
 
     /// `c` narrowed by the branch at the end of `q` towards one successor.
-    fn edge(&mut self, c: Bool, q: usize, taken: bool) -> Bool {
+    fn edge(&mut self, c: Chain, q: usize, taken: bool) -> Chain {
         match self.when[q] {
-            Some(w) if taken => self.b.and(c, w),
+            Some(w) if taken => self.chains.and(&mut self.b, c, w),
             Some(w) => {
                 let nw = self.b.not(w);
-                self.b.and(c, nw)
+                self.chains.and(&mut self.b, c, nw)
             }
             None => c,
         }
     }
 
     /// Joins whose constant fails on some edge, given what lanes know.
-    fn wrong_joins(&mut self, cond: &[Bool]) -> Vec<Value> {
+    fn wrong_joins(&mut self, cond: &[Chain]) -> Vec<Value> {
         let mut wrong = Vec::new();
         let mut j = 0;
         // Checking an argument can resolve another join; it is checked too.
@@ -989,7 +1720,7 @@ impl<'a> Lanes<'a> {
                 if !value {
                     m = self.b.not(m);
                 }
-                if !self.b.implies(e, m) {
+                if !self.chains.implies(&mut self.b, e, m) {
                     wrong.push(id);
                     break;
                 }
@@ -1002,10 +1733,11 @@ impl<'a> Lanes<'a> {
     fn finish(
         mut self,
         execs: &[Vec<Option<Bool>>],
-        cond: &[Bool],
+        cond: &[Chain],
     ) -> Result<Structured, ShaderError> {
         let blocks = &self.p.blocks;
         let b = &mut self.b;
+        let chains = &mut self.chains;
         let guards = blocks
             .iter()
             .enumerate()
@@ -1028,15 +1760,16 @@ impl<'a> Lanes<'a> {
                             {
                                 return guard;
                             }
-                            let guard = if cond[n] == Bool::FALSE {
+                            let guard = if cond[n] == Chain::FALSE {
                                 None
-                            } else if b.disjoint(cond[n], e) {
+                            } else if chains.disjoint(b, cond[n], e) {
                                 // No atom of `e` was known before the block,
                                 // so reaching it neither decides nor implies
                                 // them: the guard is the EXEC value itself.
                                 Some(e)
                             } else {
-                                (!b.implies(cond[n], e)).then(|| b.given(e, cond[n]))
+                                (!chains.implies(b, cond[n], e))
+                                    .then(|| chains.given(b, e, cond[n]))
                             };
                             last_guard = Some((e, guard));
                             guard
@@ -1054,10 +1787,10 @@ impl<'a> Lanes<'a> {
                 Exit::Indirect => LaneExit::Indirect,
                 Exit::Branch { taken, not_taken } => {
                     let when = self.when[n].unwrap_or(Bool::FALSE);
-                    let when = if cond[n] != Bool::FALSE && b.disjoint(cond[n], when) {
+                    let when = if cond[n] != Chain::FALSE && chains.disjoint(b, cond[n], when) {
                         when
                     } else {
-                        b.given(when, cond[n])
+                        chains.given(b, when, cond[n])
                     };
                     LaneExit::Branch {
                         when,
@@ -1067,6 +1800,8 @@ impl<'a> Lanes<'a> {
                 }
             })
             .collect();
+        // Only now is each reach condition built as one diagram.
+        let reach = cond.iter().map(|&c| chains.bdd(b, c)).collect();
         if self.b.overflow {
             return Err(TOO_LARGE);
         }
@@ -1094,7 +1829,7 @@ impl<'a> Lanes<'a> {
             bools: self.b,
             exits,
             guards,
-            reach: cond.to_vec(),
+            reach,
         })
     }
 
@@ -1213,10 +1948,10 @@ impl<'a> Lanes<'a> {
         }
         if !self.unresolved.contains(&id) {
             for value in [true, false] {
-                let b = &mut self.b;
+                let (b, chains) = (&mut self.b, &mut self.chains);
                 let holds = forward.iter().all(|&(e, m)| {
                     let m = if value { m } else { b.not(m) };
-                    b.implies(e, m)
+                    chains.implies(b, e, m)
                 });
                 if holds {
                     self.joins.push(Join {
@@ -1588,16 +2323,16 @@ impl<'a> Lanes<'a> {
     /// header forgets what the back edge says about atoms the loop redefines.
     /// `masks_in_order` already swept every block over the forward edges,
     /// which is exactly the first round, so its result is the start.
-    fn paths(&mut self) -> Result<Vec<Bool>, ShaderError> {
+    fn paths(&mut self) -> Result<Vec<Chain>, ShaderError> {
         let mut cond = self.first.clone();
         if let Some(&entry) = self.order.first() {
-            cond[entry] = Bool::TRUE;
+            cond[entry] = Chain::TRUE;
         }
         // The seed already holds the forward-edge sweep, so the next round
         // only has the back edges to add: the forward contributions are the
         // ones `masks_in_order` ORed into it. Recomputing them (a walk of
         // every reach condition per edge) is what most of this pass cost.
-        let mut delta = vec![Bool::FALSE; cond.len()];
+        let mut delta = vec![Chain::FALSE; cond.len()];
         let mut changed = false;
         for i in 1..self.order.len() {
             let s = self.order[i];
@@ -1608,9 +2343,9 @@ impl<'a> Lanes<'a> {
                     continue;
                 }
                 let e = self.edge(cond[q], q, taken);
-                let e = self.b.forget(e, i, &mut Map::default());
-                if e != Bool::FALSE {
-                    c = self.b.or(c, e);
+                let e = self.chains.forget(&mut self.b, e, i);
+                if e != Chain::FALSE {
+                    c = self.chains.or(&mut self.b, c, e);
                 }
             }
             delta[s] = c;
@@ -1632,14 +2367,14 @@ impl<'a> Lanes<'a> {
             changed = false;
             for i in 1..self.order.len() {
                 let s = self.order[i];
-                let mut c = Bool::FALSE;
+                let mut c = Chain::FALSE;
                 for k in 0..self.incoming[s].len() {
                     let (q, taken) = self.incoming[s][k];
                     let mut e = self.edge(cond[q], q, taken);
                     if i <= self.index[q] {
-                        e = self.b.forget(e, i, &mut Map::default());
+                        e = self.chains.forget(&mut self.b, e, i);
                     }
-                    c = self.b.or(c, e);
+                    c = self.chains.or(&mut self.b, c, e);
                 }
                 if c != cond[s] {
                     cond[s] = c;
@@ -2083,6 +2818,72 @@ mod tests {
             let got = b.or(a, c);
             assert_eq!(got, b.ite(a, Bool::TRUE, c), "or round {round}");
             pool.push(got);
+        }
+    }
+
+    /// Cycle 60: every chain operation is the diagram operation it stands
+    /// for. Equal functions are equal nodes, so a chain built back into one
+    /// diagram must be the very node the plain operation gives, and equal
+    /// functions must be equal chains (the fixpoint in `paths` compares them).
+    #[test]
+    fn chain_operations_match_the_diagram() {
+        let n = 14;
+        let (mut b, xs) = atoms(n);
+        for (v, born) in b.born.iter_mut().enumerate() {
+            *born = v;
+        }
+        let mut chains = Chains::new(false);
+        let mut s = 0x5eed_u64;
+        let mut next = move || {
+            s = s.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (s >> 33) as usize
+        };
+        // Conditions as the pass builds them: literals, small mixes, and
+        // conjunctions of a new literal with an old one.
+        let mut pool: Vec<(Chain, Bool)> = vec![(Chain::TRUE, Bool::TRUE)];
+        for round in 0..4000 {
+            let (c, f) = pool[next() % pool.len()];
+            let w = match next() % 4 {
+                0 => {
+                    let x = xs[next() % xs.len()];
+                    if next() % 2 == 0 { b.not(x) } else { x }
+                }
+                1 => mixed(&mut b, &xs, next() as u64, 2),
+                2 => {
+                    let (x, y) = (xs[next() % xs.len()], xs[next() % xs.len()]);
+                    let a = b.and(x, y);
+                    b.not(a)
+                }
+                _ => {
+                    let (x, y) = (xs[next() % xs.len()], xs[next() % xs.len()]);
+                    b.and(x, y)
+                }
+            };
+            let op = next() % 5;
+            let (got, want) = match op {
+                0 | 1 => (chains.and(&mut b, c, w), b.and(f, w)),
+                2 => {
+                    let (d, g) = pool[next() % pool.len()];
+                    (chains.or(&mut b, c, d), b.or(f, g))
+                }
+                3 => {
+                    let from = next() % n as usize;
+                    (chains.forget(&mut b, c, from), b.forget(f, from, &mut Map::default()))
+                }
+                _ => {
+                    let m = w;
+                    assert_eq!(chains.implies(&mut b, c, m), b.implies(f, m), "implies round {round}");
+                    let given = chains.given(&mut b, m, c);
+                    assert_eq!(given, b.given(m, f), "given round {round}");
+                    assert_eq!(chains.disjoint(&mut b, c, m), b.disjoint(f, m), "disjoint round {round}");
+                    continue;
+                }
+            };
+            assert_eq!(chains.bdd(&mut b, got), want, "round {round} op {op} c={c:?} f={f:?} w={w:?} wsize={} fsize={}", b.size_of(w), b.size_of(f));
+            assert_eq!(chains.of(&mut b, want), got, "canonical, round {round}");
+            if want != Bool::FALSE && pool.len() < 400 {
+                pool.push((got, want));
+            }
         }
     }
 
