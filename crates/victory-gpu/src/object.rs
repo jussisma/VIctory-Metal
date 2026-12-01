@@ -96,6 +96,7 @@ pub(crate) fn release_ref(this: This) -> u32 {
 }
 
 /// An object's reference count.
+#[cfg(test)]
 pub(crate) fn refs(this: This) -> u32 {
     // SAFETY: `this` is one of our objects.
     unsafe { &*this }.refs.load(Ordering::Acquire)
@@ -162,10 +163,16 @@ pub(crate) fn hand_out<T>(
 
 /// Release for objects made by [`hand_out`]: the last reference frees it.
 pub(crate) fn release_boxed<T>(this: This) -> u32 {
+    release_boxed_with::<T>(this, |_| {})
+}
+
+/// Runs cleanup after winning the final release, while the boxed object is still live.
+pub(crate) fn release_boxed_with<T>(this: This, cleanup: impl FnOnce(This)) -> u32 {
     // SAFETY: `this` is the header of a boxed `T`.
     let refs = &unsafe { &*this }.refs;
     match refs.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1)) {
         Ok(1) => {
+            cleanup(this);
             let address = this as usize;
             let keys = (address, [u8::MIN; 16])..=(address, [u8::MAX; 16]);
             {
@@ -472,6 +479,29 @@ mod tests {
             S_OK
         );
         this
+    }
+
+    #[test]
+    fn concurrent_releases_run_last_reference_cleanup_once() {
+        let this = new_test_object();
+        assert_eq!(add_ref(this), 2);
+        let address = this as usize;
+        let start = std::sync::Barrier::new(2);
+        let calls = std::sync::atomic::AtomicU32::new(0);
+        std::thread::scope(|scope| {
+            let release = || {
+                start.wait();
+                release_boxed_with::<Object>(address as This, |object| {
+                    assert_eq!(refs(object), 0);
+                    calls.fetch_add(1, Ordering::Relaxed);
+                })
+            };
+            let first = scope.spawn(release);
+            let mut counts = [release(), first.join().unwrap()];
+            counts.sort_unstable();
+            assert_eq!(counts, [0, 1]);
+        });
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
     }
 
     #[test]

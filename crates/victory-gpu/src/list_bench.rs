@@ -887,7 +887,11 @@ fn list_calls() {
     );
     let lists: Vec<This> = workers.iter().map(|w| w.list).collect();
     let mut fence_value = 0;
+    // The time in `ExecuteCommandLists`: with `VICTORY_DEFER_RECORD=1` it
+    // waits for the lists' translations.
+    let executing = std::cell::Cell::new(Duration::ZERO);
     let mut submit = || {
+        let began = Instant::now();
         call!(
             queue,
             0x50,
@@ -895,6 +899,7 @@ fn list_calls() {
             lists.len() as u32,
             lists.as_ptr()
         );
+        executing.set(executing.get() + began.elapsed());
         fence_value += 1;
         call!(queue, 0x70, fn(This, u64) -> i32, fence, fence_value);
         call!(
@@ -925,6 +930,8 @@ fn list_calls() {
     }
     crate::draw::take_dropped();
     let (drawn, dispatched) = (crate::draw::drawn(), crate::draw::dispatched());
+    let _ = crate::list::defer_stats();
+    executing.set(Duration::ZERO);
 
     let start = std::sync::Barrier::new(threads as usize + 1);
     let done = std::sync::Barrier::new(threads as usize + 1);
@@ -958,6 +965,7 @@ fn list_calls() {
         }
         handles.into_iter().map(|h| h.join().unwrap()).collect()
     });
+    let executing = executing.get();
 
     let ran = crate::draw::drawn() - drawn;
     let ran_dispatches = crate::draw::dispatched() - dispatched;
@@ -1008,6 +1016,26 @@ fn list_calls() {
         cpu.as_secs_f64() * 1e3 / per_frame,
         wall.as_secs_f64() * 1e3 / f64::from(frames),
     );
+    println!(
+        "ExecuteCommandLists of the {threads} lists: {:.2} ms a frame (with VICTORY_DEFER_RECORD=1 it waits for their translations)",
+        executing.as_secs_f64() * 1e3 / f64::from(frames),
+    );
+    if let Some(line) = crate::list::defer_line(f64::from(frames)) {
+        println!("{line}");
+    }
+    // What the last frame's lists left for their submission, to compare
+    // the two ways of recording: host lists, and the submission-time steps
+    // of each.
+    let steps: Vec<Vec<usize>> = lists
+        .iter()
+        .map(|&l| {
+            crate::list::segments(l)
+                .iter()
+                .map(|h| h.deferred_steps())
+                .collect()
+        })
+        .collect();
+    println!("host lists of the last frame, steps each: {steps:?}");
     assert_eq!(
         ran,
         u64::from(threads * frames * draws),

@@ -18,6 +18,26 @@ use crate::object::{
 use crate::queue::Written;
 use crate::resource::PAGEABLE_IIDS;
 
+#[cfg(windows)]
+mod defer;
+#[cfg(windows)]
+use defer::Cmd;
+#[cfg(all(windows, test))]
+pub(crate) use defer::take_stats as defer_stats;
+#[cfg(windows)]
+pub(crate) use defer::{line as defer_line, settle};
+
+/// With `VICTORY_DEFER_RECORD=1` (`defer`): the call is written down for
+/// the list's translation, made from `f(arena)`, and the method returns.
+macro_rules! deferred {
+    ($this:expr, $f:expr) => {
+        #[cfg(windows)]
+        if $crate::list::defer::record($this, $f) {
+            return Default::default();
+        }
+    };
+}
+
 const ALLOCATOR_IIDS: [Iid; 4] = [
     guid(
         0x6102dee4,
@@ -126,6 +146,8 @@ struct List {
     segment: std::sync::atomic::AtomicUsize,
     #[cfg(windows)]
     state: std::sync::Mutex<crate::draw::State>,
+    #[cfg(windows)]
+    defer: defer::Deferred,
     /// The native Metal producer when `VICTORY_BACKEND=metal` (ADR-008):
     /// this list records Wire v3 submissions instead of host D3D12 work.
     #[cfg(windows)]
@@ -167,6 +189,8 @@ pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
     if this.is_null() {
         return None;
     }
+    // What was written down is translated first (`defer`).
+    settle(this);
     // SAFETY: the title passes one of our lists.
     let list = unsafe { &*this.cast::<List>() };
     let k = list.segment.load(std::sync::atomic::Ordering::Relaxed);
@@ -184,6 +208,7 @@ pub(crate) fn segments(this: This) -> Vec<std::sync::Arc<crate::host::HostList>>
     if this.is_null() {
         return Vec::new();
     }
+    settle(this);
     // SAFETY: the title passes one of our lists.
     let list = unsafe { &*this.cast::<List>() };
     let k = list.segment.load(std::sync::atomic::Ordering::Relaxed);
@@ -3558,9 +3583,11 @@ pub(crate) fn take_cuts() -> (u64, u64) {
 /// `crate::hold`); bottom-of-pipe writes recorded before it land when the
 /// part before it has run.
 extern "system" fn wait32(this: This, address: u64, comparison: u32, reference: u32, mask: u32, _flags: u32) {
+    deferred!(this, |_| Cmd::Wait32(address, comparison, reference, mask, _flags));
     wait(this, crate::hold::ValueWait { address, bytes: 4, comparison, reference: u64::from(reference), mask: u64::from(mask) });
 }
 pub(crate) extern "system" fn wait64(this: This, address: u64, comparison: u32, reference: u64, _flags: u32) {
+    deferred!(this, |_| Cmd::Wait64(address, comparison, reference, _flags));
     wait(this, crate::hold::ValueWait { address, bytes: 8, comparison, reference, mask: u64::MAX });
 }
 
@@ -3773,6 +3800,8 @@ fn new_list(
             std::sync::Mutex::new(state)
         },
         #[cfg(windows)]
+        defer: Default::default(),
+        #[cfg(windows)]
         metal: std::sync::Mutex::new(if metal_selected {
             match crate::native_metal::producer::MetalList::new(metal_list_id()) {
                 Ok(metal) => Some(metal),
@@ -3794,6 +3823,9 @@ fn new_list(
     let hr = object::hand_out(LIST, list, iid, &LIST_IIDS, out);
     if hr == S_OK {
         crate::pipeline::bound(pipeline);
+        #[cfg(windows)]
+        // SAFETY: the successful hand-out wrote the new list.
+        defer::pin(unsafe { *out }, pipeline);
     }
     hr
 }
@@ -3817,7 +3849,10 @@ extern "system" fn list_release(this: This) -> u32 {
     // A queue may still hold some of its host lists; they are its own, and
     // the last of them takes what the list owned.
     #[cfg(windows)]
-    if !this.is_null() && object::refs(this) == 1 {
+    return object::release_boxed_with::<List>(this, |this| {
+        // Its translation reads it.
+        settle(this);
+        defer::forget(this);
         // SAFETY: the title passes one of our lists.
         let list = unsafe { &*this.cast::<List>() };
         let held = list.hosts.lock().unwrap_or_else(|e| e.into_inner()).iter().rfind(|h| std::sync::Arc::strong_count(h) > 1).cloned();
@@ -3828,7 +3863,8 @@ extern "system" fn list_release(this: This) -> u32 {
             let state = std::mem::take(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()));
             leave(held, uploads, state);
         }
-    }
+    });
+    #[cfg(not(windows))]
     object::release_boxed::<List>(this)
 }
 extern "system" fn list_type(this: This) -> u32 {
@@ -3858,14 +3894,26 @@ extern "system" fn close(this: This) -> HRESULT {
         }
     }
     #[cfg(windows)]
+    if !defer::close(this) {
+        close_now(this);
+    }
+    S_OK
+}
+
+#[cfg(windows)]
+fn close_now(this: This) {
     if let Some(host) = host_list(this) {
         host.close();
     }
-    S_OK
 }
 extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT {
     if allocator.is_null() {
         return E_INVALIDARG;
+    }
+    #[cfg(windows)]
+    {
+        settle(this);
+        defer::restart(this);
     }
     // A queue may still hold what the list recorded (`restart`, `leave`).
     // SAFETY: the title passes one of our lists.
@@ -3891,6 +3939,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         state.reset(pipeline);
         drop(state);
         leave(held, uploads, old);
+        defer::pin(this, pipeline);
     }
     #[cfg(not(windows))]
     drop(uploads);
@@ -3997,6 +4046,7 @@ fn read_only_transition(b: &Barrier) -> bool {
 
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
+    deferred!(this, |a| Cmd::Barrier(count, a.values(barriers, count)));
     let _record = crate::guest_timing::guard(crate::guest_timing::Bucket::ListRecord);
     #[cfg(windows)]
     if crate::backend::GpuBackend::from_env() == crate::backend::GpuBackend::Metal {
@@ -4156,6 +4206,9 @@ extern "system" fn copy_buffer_region(
     src_offset: u64,
     len: u64,
 ) {
+    deferred!(this, |_| Cmd::CopyBuffer(
+        dst, dst_offset, src, src_offset, len
+    ));
     let _record = crate::guest_timing::guard(crate::guest_timing::Bucket::ListRecord);
     #[cfg(windows)]
     if crate::backend::GpuBackend::from_env() == crate::backend::GpuBackend::Metal {
@@ -4310,6 +4363,7 @@ fn texel_box_bytes(extent: [u32; 3], format: u32) -> u64 {
 }
 
 extern "system" fn copy_resource(this: This, dst: This, src: This) {
+    deferred!(this, |_| Cmd::CopyResource(dst, src));
     let _record = crate::guest_timing::guard(crate::guest_timing::Bucket::ListRecord);
     #[cfg(windows)]
     if crate::backend::GpuBackend::from_env() == crate::backend::GpuBackend::Metal {
@@ -4532,6 +4586,13 @@ extern "system" fn copy_texture_region(
     src: *const CopyLocation,
     source_box: *const [u32; 6],
 ) {
+    deferred!(this, |a| defer::copy_texture(
+        a,
+        dst,
+        [x, y, z],
+        src,
+        source_box
+    ));
     let _record = crate::guest_timing::guard(crate::guest_timing::Bucket::ListRecord);
     #[cfg(windows)]
     if crate::backend::GpuBackend::from_env() == crate::backend::GpuBackend::Metal {
@@ -4973,6 +5034,7 @@ extern "system" fn resolve(
     src_sub: u32,
     format: u32,
 ) {
+    deferred!(this, |_| Cmd::Resolve(dst, dst_sub, src, src_sub, format));
     let _record = crate::guest_timing::guard(crate::guest_timing::Bucket::ListRecord);
     #[cfg(windows)]
     if crate::backend::GpuBackend::from_env() == crate::backend::GpuBackend::Metal {
@@ -5056,6 +5118,7 @@ extern "system" fn resolve(
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub(crate) struct Rect {
     left: i32,
     top: i32,
@@ -5070,6 +5133,7 @@ extern "system" fn clear_rtv(
     count: u32,
     rects: *const Rect,
 ) {
+    deferred!(this, |a| defer::clear_rtv(a, handle, color, count, rects));
     let _record = crate::guest_timing::guard(crate::guest_timing::Bucket::ListRecord);
     #[cfg(windows)]
     if metal_list(this) {
@@ -5178,6 +5242,9 @@ extern "system" fn clear_dsv(
     count: u32,
     rects: *const Rect,
 ) {
+    deferred!(this, |a| defer::clear_dsv(
+        a, handle, flags, depth, stencil, count, rects
+    ));
     let _record = crate::guest_timing::guard(crate::guest_timing::Bucket::ListRecord);
     #[cfg(windows)]
     if metal_list(this) {
@@ -5274,6 +5341,7 @@ extern "system" fn clear_dsv(
 /// an unmapped source page reads as zeros). Overlapping ranges move with
 /// `memmove` when both ranges are committed.
 extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags: u32) {
+    deferred!(this, |_| Cmd::CopyMemory(dst, src, len, _flags));
     #[cfg(windows)]
     if crate::backend::GpuBackend::from_env() == crate::backend::GpuBackend::Metal {
         // Wire v3 has no CopyMemoryToMemoryX command, but it does carry the
@@ -5391,6 +5459,7 @@ extern "system" fn driver_hint(_: This, _feature: u64, _value: u64) -> u64 {
 /// `DispatchX(x, y, z, flags)`: a dispatch with console flags, which the
 /// host has no use for (the ray-tracing builder dispatches this way).
 extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, _flags: u32) {
+    deferred!(this, |_| Cmd::DispatchX(x, y, z, _flags));
     let _record = crate::guest_timing::guard(crate::guest_timing::Bucket::ListRecord);
     #[cfg(windows)]
     state::dispatch(this, x, y, z);
@@ -5421,6 +5490,9 @@ extern "system" fn resolve_queries(
     buffer: This,
     offset: u64,
 ) {
+    deferred!(this, |_| Cmd::ResolveQueries(
+        _heap, kind, _first, count, buffer, offset
+    ));
     const OCCLUSION: u32 = 0;
     const BINARY: u32 = 1;
     const TIMESTAMP: u32 = 2;
@@ -5464,6 +5536,9 @@ static ALLOCATOR_FUNCTIONS: Table<24> = {
 };
 
 extern "system" fn set_pipeline(this: This, pipeline: This) {
+    #[cfg(windows)]
+    defer::pin(this, pipeline);
+    deferred!(this, |_| Cmd::Pipeline(pipeline));
     let _record = crate::guest_timing::guard(crate::guest_timing::Bucket::ListRecord);
     crate::pipeline::bound(pipeline);
     #[cfg(windows)]
@@ -5748,6 +5823,7 @@ extern "system" fn ignored_state(_: This) {
 }
 
 extern "system" fn depth_bounds(this: This, min: f32, max: f32) {
+    deferred!(this, |_| Cmd::DepthBounds(min, max));
     #[cfg(windows)]
     with_state(this, |list, s| s.set_depth_bounds(list, min, max));
     #[cfg(not(windows))]
@@ -5906,6 +5982,7 @@ mod state {
     }
 
     pub(super) extern "system" fn topology(this: This, topology: u32) {
+        deferred!(this, |_| super::Cmd::Topology(topology));
         let _record = crate::guest_timing::guard(crate::guest_timing::Bucket::ListRecord);
         if metal() {
             with_metal(this, |p| p.set_topology_value(topology));
@@ -5917,7 +5994,12 @@ mod state {
         this: This,
         count: u32,
         viewports: *const D3D12_VIEWPORT,
-    ) {        let _record = crate::guest_timing::guard(crate::guest_timing::Bucket::ListRecord);
+    ) {
+        deferred!(this, |a| super::Cmd::Viewports(
+            count,
+            a.values(viewports, count)
+        ));
+        let _record = crate::guest_timing::guard(crate::guest_timing::Bucket::ListRecord);
 
         if metal() {
             let views = items(viewports, count);
@@ -5940,6 +6022,10 @@ mod state {
         with_state(this, |list, s| s.viewports(list, items(viewports, count)));
     }
     pub(super) extern "system" fn scissors(this: This, count: u32, rects: *const RECT) {
+        deferred!(this, |a| super::Cmd::Scissors(
+            count,
+            a.values(rects, count)
+        ));
         let _record = crate::guest_timing::guard(crate::guest_timing::Bucket::ListRecord);
         if metal() {
             let rects = items(rects, count);
@@ -5955,6 +6041,7 @@ mod state {
         with_state(this, |list, s| s.scissors(list, items(rects, count)));
     }
     pub(super) extern "system" fn blend_factor(this: This, factor: *const [f32; 4]) {
+        deferred!(this, |a| super::Cmd::BlendFactor(a.values(factor, 1)));
         let _record = crate::guest_timing::guard(crate::guest_timing::Bucket::ListRecord);
         // SAFETY: the title passes four floats or null.
         with_state(this, |list, s| {
@@ -5962,10 +6049,12 @@ mod state {
         });
     }
     pub(super) extern "system" fn stencil_ref(this: This, reference: u32) {
+        deferred!(this, |_| super::Cmd::StencilRef(reference));
         let _record = crate::guest_timing::guard(crate::guest_timing::Bucket::ListRecord);
         with_state(this, |list, s| s.stencil_ref(list, reference));
     }
     pub(super) extern "system" fn heaps(this: This, count: u32, heaps: *const This) {
+        deferred!(this, |a| super::Cmd::Heaps(count, a.values(heaps, count)));
         let _record = crate::guest_timing::guard(crate::guest_timing::Bucket::ListRecord);
         let slots = items(heaps, count);
         // The native backend has no host D3D12 list, so `with_state` returns
@@ -6124,7 +6213,11 @@ mod state {
         values: *const [u32; 4],
         count: u32,
         rects: *const RECT,
-    ) {        let _record = crate::guest_timing::guard(crate::guest_timing::Bucket::ListRecord);
+    ) {
+        deferred!(this, |a| super::defer::clear_uav(
+            a, false, _gpu, cpu, _resource, values, count, rects
+        ));
+        let _record = crate::guest_timing::guard(crate::guest_timing::Bucket::ListRecord);
 
         clear_unordered(this, cpu, values, false, items(rects, count));
     }
@@ -6137,7 +6230,11 @@ mod state {
         values: *const [u32; 4],
         count: u32,
         rects: *const RECT,
-    ) {        let _record = crate::guest_timing::guard(crate::guest_timing::Bucket::ListRecord);
+    ) {
+        deferred!(this, |a| super::defer::clear_uav(
+            a, true, _gpu, cpu, _resource, values, count, rects
+        ));
+        let _record = crate::guest_timing::guard(crate::guest_timing::Bucket::ListRecord);
 
         clear_unordered(this, cpu, values, true, items(rects, count));
     }
@@ -6162,6 +6259,7 @@ mod state {
         });
     }
     pub(super) extern "system" fn compute_table(this: This, slot: u32, handle: u64) {
+        deferred!(this, |_| super::Cmd::Table(true, slot, handle));
         let _record = crate::guest_timing::guard(crate::guest_timing::Bucket::ListRecord);
         let _table = crate::guest_timing::guard(crate::guest_timing::Bucket::DescriptorXlate);
         if metal() {
@@ -6176,6 +6274,7 @@ mod state {
     /// records the Wire v3 entry. A table whose layout cannot be determined
     /// is refused, never guessed.
     pub(super) extern "system" fn graphics_table(this: This, slot: u32, handle: u64) {
+        deferred!(this, |_| super::Cmd::Table(false, slot, handle));
         let _record = crate::guest_timing::guard(crate::guest_timing::Bucket::ListRecord);
         let _table = crate::guest_timing::guard(crate::guest_timing::Bucket::DescriptorXlate);
         if metal() {
@@ -6185,6 +6284,7 @@ mod state {
         with_state(this, |_, s| s.set_table(false, slot, handle));
     }
     pub(super) extern "system" fn compute_constant(this: This, slot: u32, value: u32, offset: u32) {
+        deferred!(this, |_| super::Cmd::Constant(true, slot, value, offset));
         if metal() {
             with_metal(this, |p| {
                 p.set_compute_root_constants_at(
@@ -6204,6 +6304,7 @@ mod state {
         value: u32,
         offset: u32,
     ) {
+        deferred!(this, |_| super::Cmd::Constant(false, slot, value, offset));
         if metal() {
             let mut recorded = None;
             with_metal(this, |p| {
@@ -6232,6 +6333,13 @@ mod state {
         values: *const u32,
         offset: u32,
     ) {
+        deferred!(this, |a| super::Cmd::Constants(
+            true,
+            slot,
+            a.values(values, count),
+            count,
+            offset
+        ));
         if metal() {
             let values = items(values, count);
             with_metal(this, |p| {
@@ -6255,6 +6363,13 @@ mod state {
         values: *const u32,
         offset: u32,
     ) {
+        deferred!(this, |a| super::Cmd::Constants(
+            false,
+            slot,
+            a.values(values, count),
+            count,
+            offset
+        ));
         if metal() {
             let values = items(values, count);
             let mut recorded = None;
@@ -6281,6 +6396,7 @@ mod state {
     }
     /// Root constant buffer, shader resource and unordered access views.
     pub(super) extern "system" fn compute_view(this: This, slot: u32, address: u64) {
+        deferred!(this, |_| super::Cmd::View(true, slot, address));
         if metal() {
             super::bind_compute_root_view(this, slot, address);
             return;
@@ -6288,6 +6404,7 @@ mod state {
         with_state(this, |_, s| s.set_view(true, slot, address));
     }
     pub(super) extern "system" fn graphics_view(this: This, slot: u32, address: u64) {
+        deferred!(this, |_| super::Cmd::View(false, slot, address));
         if metal() {
             super::bind_graphics_root_view(this, slot, address);
             return;
@@ -6295,6 +6412,7 @@ mod state {
         with_state(this, |_, s| s.set_view(false, slot, address));
     }
     pub(super) extern "system" fn index_buffer(this: This, view: *const IndexView) {
+        deferred!(this, |a| super::Cmd::IndexBuffer(a.values(view, 1)));
         if metal() {
             // SAFETY: the title passes a view or null; `MetalIndexView` has
             // the same `repr(C)` layout.
@@ -6319,7 +6437,13 @@ mod state {
         start: u32,
         count: u32,
         views: *const VertexView,
-    ) {        let _record = crate::guest_timing::guard(crate::guest_timing::Bucket::ListRecord);
+    ) {
+        deferred!(this, |a| super::Cmd::VertexBuffers(
+            start,
+            count,
+            a.values(views, count)
+        ));
+        let _record = crate::guest_timing::guard(crate::guest_timing::Bucket::ListRecord);
 
         if metal() {
             if views.is_null() {
@@ -6350,7 +6474,11 @@ mod state {
         handles: *const u64,
         one_range: i32,
         depth: *const u64,
-    ) {        let _record = crate::guest_timing::guard(crate::guest_timing::Bucket::ListRecord);
+    ) {
+        deferred!(this, |a| super::defer::targets(
+            a, count, handles, one_range, depth
+        ));
+        let _record = crate::guest_timing::guard(crate::guest_timing::Bucket::ListRecord);
 
         let handles: Vec<u64> = if one_range != 0 && !handles.is_null() {
             // SAFETY: the title passes the first handle.
@@ -6429,7 +6557,14 @@ mod state {
         instances: u32,
         first: u32,
         first_instance: u32,
-    ) {        let _record = crate::guest_timing::guard(crate::guest_timing::Bucket::ListRecord);
+    ) {
+        deferred!(this, |_| super::Cmd::Draw(
+            vertices,
+            instances,
+            first,
+            first_instance
+        ));
+        let _record = crate::guest_timing::guard(crate::guest_timing::Bucket::ListRecord);
 
         let _record = crate::guest_timing::guard(crate::guest_timing::Bucket::ListRecord);
         super::count_draw();
@@ -6459,6 +6594,7 @@ mod state {
         });
     }
     pub(super) extern "system" fn dispatch(this: This, x: u32, y: u32, z: u32) {
+        deferred!(this, |_| super::Cmd::Dispatch(x, y, z));
         let _record = crate::guest_timing::guard(crate::guest_timing::Bucket::ListRecord);
         super::count_dispatch();
         if metal() {
@@ -6482,6 +6618,7 @@ mod state {
     /// `DispatchMesh(x, y, z)` (the PC method of List6); the title's mesh
     /// programs take `x` groups only.
     pub(super) extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
+        deferred!(this, |_| super::Cmd::DispatchMesh(x, y, z));
         let _record = crate::guest_timing::guard(crate::guest_timing::Bucket::ListRecord);
         super::count_draw();
         if y * z != 1 {
@@ -6516,6 +6653,9 @@ mod state {
         indirect: u64,
         _payload: u64,
     ) {
+        deferred!(this, |_| super::Cmd::DispatchMeshX(
+            x, _flags, indirect, _payload
+        ));
         super::count_draw();
         if metal() {
             let entry = super::census::enter(
@@ -6559,6 +6699,13 @@ mod state {
         base: i32,
         first_instance: u32,
     ) {
+        deferred!(this, |_| super::Cmd::DrawIndexed(
+            indices,
+            instances,
+            first,
+            base,
+            first_instance
+        ));
         let _record = crate::guest_timing::guard(crate::guest_timing::Bucket::ListRecord);
         super::count_draw();
         if metal() {
@@ -6674,6 +6821,14 @@ extern "system" fn execute_indirect(
     count: This,
     count_offset: u64,
 ) {
+    deferred!(this, |_| Cmd::Indirect {
+        signature,
+        max,
+        arguments,
+        offset,
+        count,
+        count_offset
+    });
     let _record = crate::guest_timing::guard(crate::guest_timing::Bucket::ListRecord);
     count_draw();
     #[cfg(windows)]
@@ -7052,6 +7207,7 @@ pub(crate) fn count_barrier_groups(count: u32, scanned: u32, class: &BarrierClas
 /// [`count_barrier_groups`]: a known batch is a no-op with its reason, an
 /// unrecognised group kind is still lost work and stays a drop.
 extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
+    deferred!(this, |a| defer::barrier_groups(a, count, _groups));
     let _record = crate::guest_timing::guard(crate::guest_timing::Bucket::ListRecord);
     #[cfg(windows)]
     if crate::backend::GpuBackend::from_env() == crate::backend::GpuBackend::Metal {
@@ -7076,12 +7232,11 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
         // Which kinds of barriers (0 global, 1 texture, 2 buffer) and how many.
         #[cfg(feature = "diagnostics")]
         if !_groups.is_null() {
-            // SAFETY: the title passes `count` groups of 16 bytes: kind, count, pointer.
-            let groups = unsafe { std::slice::from_raw_parts(_groups.cast::<[u32; 4]>(), count as usize) };
-            list.note_op(|| format!("barrier groups {:?}", groups.iter().map(|g| (g[0], g[1])).collect::<Vec<_>>()));
+            let headers = || (0..count).map(|i| barrier_group_header(_groups, i));
+            list.note_op(|| format!("barrier groups {:?}", headers().map(|g| (g.kind, g.count)).collect::<Vec<_>>()));
             crate::copystat::add(
                 crate::copystat::C::GroupBarriers,
-                groups.iter().map(|g| u64::from(g[1])).sum(),
+                headers().map(|g| u64::from(g.count)).sum(),
             );
         }
         #[cfg(feature = "diagnostics")]
@@ -7101,9 +7256,11 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
 /// 64 bits: done when the list has run, as the GPU would. Flag 1 writes the
 /// GPU timestamp instead (64-bit form), flag 2 the system timestamp.
 extern "system" fn write32(this: This, address: u64, value: u32, _flush: u32, _flags: u32) {
+    deferred!(this, |_| Cmd::Write32(address, value, _flush, _flags));
     defer_write(this, address, Written::Value(u64::from(value)), 4);
 }
 pub(crate) extern "system" fn write64(this: This, address: u64, value: u64, _flush: u32, flags: u32) {
+    deferred!(this, |_| Cmd::Write64(address, value, _flush, flags));
     const GPU_TIMESTAMP: u32 = 1;
     const SYSTEM_TIMESTAMP: u32 = 2;
     let what = match flags {

@@ -166,8 +166,10 @@ fn render_with_depth_bounds(host: &crate::host::Host, shader: Arc<Shader>, ps: O
         crate::list::create_list(null, 0, 0, allocator, null, &iid(ID3D12GraphicsCommandList::IID), &mut list),
         S_OK
     );
-    let commands = crate::list::host_list(list).unwrap();
-    let l = &commands.list;
+    // Asked again at each use: with `VICTORY_DEFER_RECORD=1` the title
+    // calls before are translated into it first.
+    let commands = || crate::list::host_list(list).unwrap();
+    let l = || &commands().list;
     let newer = crate::list::has_newer_table(list);
     let bounds = slot::<extern "system" fn(This, f32, f32)>(list, if newer { 0x230 } else { 0x220 });
     let scissors = slot::<extern "system" fn(This, u32, *const RECT)>(list, 0xb0);
@@ -219,7 +221,7 @@ fn render_with_depth_bounds(host: &crate::host::Host, shader: Arc<Shader>, ps: O
     let dsv = host.dsv(&depth, None);
     let bind = || {
         // SAFETY: an open list and the live depth buffer's descriptor.
-        unsafe { l.OMSetRenderTargets(0, None, false, Some(&dsv)) };
+        unsafe { l().OMSetRenderTargets(0, None, false, Some(&dsv)) };
         slot::<extern "system" fn(This, This)>(list, 0xc8)(list, pso);
         if !mesh {
             slot::<extern "system" fn(This, u32)>(list, 0xa0)(list, 4); // triangle list
@@ -230,10 +232,10 @@ fn render_with_depth_bounds(host: &crate::host::Host, shader: Arc<Shader>, ps: O
     };
     let submit = || {
         assert_eq!(slot::<extern "system" fn(This) -> HRESULT>(list, 0x48)(list), S_OK);
-        host.execute(&[commands]);
+        host.execute(&[commands()]);
     };
     // SAFETY: the list is open; the depth buffer is in DEPTH_WRITE.
-    unsafe { l.ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 0.5, 0, None) };
+    unsafe { l().ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 0.5, 0, None) };
     bind();
     draw_pixel(0); // Default bounds on a fresh list.
     bounds(list, 0.0, 0.25);
@@ -270,8 +272,12 @@ fn render_with_depth_bounds(host: &crate::host::Host, shader: Arc<Shader>, ps: O
     unsafe {
         from.pResource = std::mem::transmute_copy(&depth);
         to.pResource = std::mem::transmute_copy(&readback);
-        l.ResourceBarrier(&[crate::host::transition(&depth, D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
-        l.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+        l().ResourceBarrier(&[crate::host::transition(
+            &depth,
+            D3D12_RESOURCE_STATE_DEPTH_WRITE,
+            D3D12_RESOURCE_STATE_COPY_SOURCE,
+        )]);
+        l().CopyTextureRegion(&to, 0, 0, 0, &from, None);
     }
     submit();
     let mut mapped = std::ptr::null_mut();

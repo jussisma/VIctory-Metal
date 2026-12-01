@@ -5242,6 +5242,10 @@ mod tests {
     }
 
     type Release = extern "system" fn(This) -> u32;
+    #[cfg(windows)]
+    mod defer_record {
+        include!("resource/defer_record_tests.rs");
+    }
     type Map = extern "system" fn(This, u32, *const c_void, *mut *mut u8) -> HRESULT;
     type Address = extern "system" fn(This) -> u64;
 

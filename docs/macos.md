@@ -163,6 +163,12 @@ The merge of VIctory's changes up to 70564ae on 25 November 2026 brought new sha
 
 Run-time compute shaders are built with explicit root signatures (`compute.rs`, PR #6), which Wine's compiler can build. The one exception is the memory test's shader, which needs shader model 5.1 resource arrays, so that test skips under Wine.
 
+## Ordered command-list translation
+
+On the D3D12 backend, `VICTORY_DEFER_RECORD=1` lets the title write its list calls and arguments into a recording. Closing the list schedules translation on a worker. Lists closed by one recording thread translate in order. Submitting, resetting, or releasing a list waits for its translation. The normal setting is off. The native Metal producer keeps its existing recording path.
+
+The frame report counts translated calls and lists, time spent translating across all workers, and time spent waiting for a translation. Compare rendered frame intervals in the same scene when evaluating a change in worker time. This port follows [VIctory-macOS #924](https://github.com/pragyaangaur/VIctory-macOS/pull/924).
+
 ## Host view heaps are filled with other threads' submissions held off
 
 Under Wine on D3DMetal, a list that one thread submits while another thread fills a new host view heap can lose its views: its shaders' writes are dropped and its reads give zeros, whatever heap the list binds (issue #31). Each host view heap has 2,359,296 slots, and `HostHeap::fill_null` makes every one null with 36 copies of 65,536 null views. On an M5 Pro with D3DMetal 4.0 beta 3 that takes 30 to 50 ms, and the victory-gpu tests fill several at once when they start.

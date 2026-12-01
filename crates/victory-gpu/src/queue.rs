@@ -129,6 +129,10 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
     if crate::host::host().is_some() {
         // SAFETY: the title passes `count` lists.
         let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
+        // Replay can use the queue; join before acquiring its lock.
+        for &list in lists {
+            crate::list::settle(list);
+        }
         let mut held = held();
         for &l in lists {
             for segment in crate::list::segments(l) {
