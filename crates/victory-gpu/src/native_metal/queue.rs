@@ -2536,19 +2536,30 @@ impl GuestRangeResolver for CreatedRangeResolver {
                 note_live_binding_range(guest_address, len);
                 Ok(range)
             }
-            Err(error) => {
-                let branch = crate::resource::guest_range_branch(guest_address, len);
-                let reason = created_range_refusal_reason(branch, &error);
-                created_range_refusals::note(reason);
-                let Some(refusal) = branch.refusal() else {
-                    // The share table's own refusal is already named; still
-                    // count it once per distinct range and by class.
-                    note_refused_guest_range(guest_address, len, branch, &error);
-                    return Err(error);
-                };
-                note_refused_guest_range(guest_address, len, branch, &error);
-                Err(ResolveError::Unsupported(refusal))
+            Err(error) => Err(created_range_refusal(guest_address, len, error)),
+        }
+    }
+
+    /// A descriptor's bounds claim, clamped by the inner provider (the share
+    /// provider's one page walk, not this wrapper's binary-search default).
+    ///
+    /// The refusal is renamed only when the clamp itself failed, i.e. when
+    /// the descriptor's *first byte* has no share backing. Before Cycle 60 an
+    /// unbounded (4 GiB) descriptor whose base lies in a share-backed resource
+    /// at a title-mapped address failed its full-length resolve and was
+    /// renamed `title-mapped address has no host-visible backing`, though the
+    /// backing existed and only the claimed length passed it.
+    fn resolve_clamped(
+        &self,
+        guest_address: u64,
+        len: u64,
+    ) -> Result<(GuestRange, u64), ResolveError> {
+        match self.inner.resolve_clamped(guest_address, len) {
+            Ok((range, clamped)) => {
+                note_live_binding_range(guest_address, clamped);
+                Ok((range, clamped))
             }
+            Err(error) => Err(created_range_refusal(guest_address, len, error)),
         }
     }
 
@@ -2566,6 +2577,24 @@ impl GuestRangeResolver for CreatedRangeResolver {
 
     fn retire(&self, token: u64) -> Result<(), ResolveError> {
         self.inner.retire(token)
+    }
+}
+
+/// Counts one refused range and names it by the table that created it.
+///
+/// A range inside a heap or title-mapped resource this backend created is
+/// renamed to that table's refusal; a range neither table covers keeps the
+/// share resolver's own error.
+#[cfg(any(windows, test, target_os = "macos"))]
+fn created_range_refusal(guest_address: u64, len: u64, error: ResolveError) -> ResolveError {
+    let branch = crate::resource::guest_range_branch(guest_address, len);
+    let reason = created_range_refusal_reason(branch, &error);
+    created_range_refusals::note(reason);
+    // Count it once per distinct range and by class either way.
+    note_refused_guest_range(guest_address, len, branch, &error);
+    match branch.refusal() {
+        Some(refusal) => ResolveError::Unsupported(refusal),
+        None => error,
     }
 }
 
@@ -6220,6 +6249,83 @@ mod tests {
         );
         assert_eq!(guest_range_refusal_counts().3, 0, "nothing was refused");
         crate::resource::clear_created_ranges_for_test();
+    }
+
+    /// Cycle 60: the `unsupported guest binding: title-mapped address has no
+    /// host-visible backing` drop. A resource the title created at an address
+    /// it mapped through `xmem` *is* share-backed; only the unbounded (4 GiB)
+    /// descriptor's claimed end passes it. The full-length resolve fails, and
+    /// before the fix the wrapper renamed that failure as if the memory had no
+    /// backing at all, dropping the table. The bounds claim now clamps to the
+    /// allocation and binds; a title-mapped address with genuinely no share
+    /// backing still refuses by its own name.
+    #[test]
+    fn an_unbounded_descriptor_in_a_shared_title_mapped_resource_binds() {
+        use crate::native_metal::bindings::{self, DescriptorEntry, GuestBinding};
+        use victory_metal::wire::MAX_RESOURCE_LEN;
+        use victory_metal::wire_v3::{DescriptorKind, DescriptorTableEntryV3};
+
+        let _serial = serialized();
+        reset_guest_range_refusals();
+        crate::resource::clear_created_ranges_for_test();
+        let base = 0x44a0_0000;
+        let len = 0x4_0000;
+        crate::resource::note_created_range_for_test(
+            base,
+            len,
+            crate::resource::CreatedRangeOrigin::AtAddress,
+        );
+        let resolver = CreatedRangeResolver {
+            inner: Arc::new(RangeMapResolver::new(&[(base, len, 53)])),
+        };
+        // The pre-fix path: the full claim is renamed as unbacked.
+        assert_eq!(
+            resolver.resolve(base, MAX_RESOURCE_LEN).unwrap_err(),
+            ResolveError::Unsupported("title-mapped address has no host-visible backing")
+        );
+        reset_guest_range_refusals();
+
+        let unbounded = GuestBinding {
+            address: base + 0x100,
+            len: MAX_RESOURCE_LEN,
+        };
+        let (table, tokens) = bindings::descriptor_table_typed(
+            &resolver,
+            0xd00d_0000,
+            8,
+            8,
+            DescriptorKind::Srv,
+            &[DescriptorEntry::Buffer(unbounded)],
+        )
+        .expect("a share-backed title-mapped resource binds its remaining bytes")
+        .into_parts();
+        let DescriptorTableEntryV3::Buffer(binding) = table.bindings[0] else {
+            panic!("a buffer entry");
+        };
+        assert_eq!(binding.allocation_id, 53);
+        assert_eq!(binding.offset, 0x100);
+        assert_eq!(binding.length, len - 0x100, "the allocation's remaining bytes");
+        bindings::retire_all(&resolver, &tokens);
+        assert_eq!(guest_range_refusal_counts().3, 0, "nothing was refused");
+
+        // Genuinely unbacked title-mapped memory keeps its named refusal.
+        let unbacked = CreatedRangeResolver {
+            inner: Arc::new(RangeMapResolver::new(&[])),
+        };
+        assert_eq!(
+            bindings::descriptor_table_typed(
+                &unbacked,
+                0xd00d_0000,
+                8,
+                8,
+                DescriptorKind::Srv,
+                &[DescriptorEntry::Buffer(unbounded)],
+            )
+            .unwrap_err(),
+            ResolveError::Unsupported("title-mapped address has no host-visible backing")
+        );
+        crate::resource::clear_created_ranges_for_test();
+        reset_guest_range_refusals();
     }
 
     /// A range no table here covers keeps the share resolver's own name.

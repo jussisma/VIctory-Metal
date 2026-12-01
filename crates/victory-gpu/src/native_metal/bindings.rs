@@ -116,6 +116,52 @@ pub trait GuestRangeResolver: Send + Sync {
         self.resolve(guest_address, 1)
     }
 
+    /// Resolves the longest prefix of `[guest_address, guest_address + len)`
+    /// that one share allocation backs contiguously, returning the range and
+    /// the prefix's byte length (`1..=len`).
+    ///
+    /// This is for a *bounds* claim, not an access: a console buffer
+    /// descriptor's `NUM_RECORDS × STRIDE` is the hardware's clamp, and an
+    /// unbounded one saturates at the wire's 4 GiB cap
+    /// ([`MAX_RESOURCE_LEN`]). Its base lies inside a registered allocation;
+    /// its claimed end does not. Binding the allocation's remaining bytes is
+    /// exactly what the shader can reach without faulting, so the table entry
+    /// resolves instead of refusing the whole table.
+    ///
+    /// The first byte must still resolve: an address no share allocation
+    /// backs keeps the provider's own refusal, never a fabricated range. The
+    /// returned range must come from a final [`resolve`](Self::resolve) of
+    /// the clamped length, so [`retain`](Self::retain) pins exactly it.
+    ///
+    /// The default is a binary search over [`resolve`](Self::resolve), which
+    /// any provider whose resolution is monotone in `len` satisfies; the share
+    /// provider overrides it with one page walk.
+    fn resolve_clamped(
+        &self,
+        guest_address: u64,
+        len: u64,
+    ) -> Result<(GuestRange, u64), ResolveError> {
+        let refusal = match self.resolve(guest_address, len) {
+            Ok(range) => return Ok((range, len)),
+            Err(error) => error,
+        };
+        if len <= 1 || self.resolve(guest_address, 1).is_err() {
+            return Err(refusal);
+        }
+        // Invariant: `good` resolves, `bad` does not.
+        let (mut good, mut bad) = (1u64, len);
+        while bad - good > 1 {
+            let mid = good + (bad - good) / 2;
+            if self.resolve(guest_address, mid).is_ok() {
+                good = mid;
+            } else {
+                bad = mid;
+            }
+        }
+        let range = self.resolve(guest_address, good)?;
+        Ok((range, good))
+    }
+
     /// Pins the backing window named by `range` until [`retire`](Self::retire).
     fn retain(&self, range: &GuestRange) -> Result<u64, ResolveError>;
 
@@ -676,6 +722,27 @@ pub fn null_leading_table_count() -> u64 {
 /// Count of tables bound as null because every slot held no live descriptor.
 pub fn all_null_table_count() -> u64 {
     ALL_NULL_TABLE.load(Ordering::Relaxed)
+}
+
+/// Buffer table entries whose claimed length passed their allocation's end
+/// and were bound to the allocation's remaining bytes.
+static CLAMPED_DESCRIPTOR: AtomicU64 = AtomicU64::new(0);
+
+/// Count of buffer table entries bound clamped to their allocation's end.
+pub fn clamped_descriptor_count() -> u64 {
+    CLAMPED_DESCRIPTOR.load(Ordering::Relaxed)
+}
+
+/// Counts one clamped entry; names the first of each power-of-two count.
+fn note_clamped_descriptor() {
+    let count = CLAMPED_DESCRIPTOR.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+    if count.is_power_of_two() {
+        tracing::debug!(
+            counter = "clamped_descriptor",
+            count,
+            "a buffer descriptor's bounds passed its allocation; bound to the allocation's end"
+        );
+    }
 }
 
 /// Counts and names one table outcome.
@@ -1837,12 +1904,25 @@ fn resolve_descriptor(
     if descriptor.len > MAX_RESOURCE_LEN {
         return Err(ResolveError::Unsupported("a descriptor range is too large"));
     }
-    let range = {
+    // A table entry's length is the descriptor's bounds clamp, not an access:
+    // an unbounded console descriptor (`NUM_RECORDS × STRIDE` saturated at the
+    // 4 GiB wire cap) or one whose claimed end passes its allocation binds the
+    // allocation's remaining bytes (`resolve_clamped`). Its base must still be
+    // share-backed, so an unmapped address keeps its named refusal.
+    let (range, len) = {
         let _resolve = crate::guest_timing::guard(crate::guest_timing::Bucket::SeamResolve);
-        resolver.resolve(descriptor.address, descriptor.len)?
+        resolver.resolve_clamped(descriptor.address, descriptor.len)?
     };
+    if len == 0 || len > descriptor.len {
+        return Err(ResolveError::Invalid(
+            "the clamped descriptor range is empty or grew past its descriptor",
+        ));
+    }
+    if len < descriptor.len {
+        note_clamped_descriptor();
+    }
     checked_range(&range)?;
-    let offset = binding_offset(&range, descriptor.address, descriptor.len)?;
+    let offset = binding_offset(&range, descriptor.address, len)?;
     let token = {
         let _retain = crate::guest_timing::guard(crate::guest_timing::Bucket::SeamRetain);
         resolver.retain(&range)?
@@ -1852,7 +1932,7 @@ fn resolve_descriptor(
             allocation_id: range.allocation_id,
             generation: range.generation,
             offset,
-            length: descriptor.len,
+            length: len,
         },
         token,
     ))
@@ -2950,6 +3030,96 @@ mod tests {
         ));
         assert_eq!(resolver.live(), 0, "the first entry's pin was released");
         assert_eq!(resolver.retires.load(Ordering::Relaxed), 1);
+    }
+
+    /// Cycle 60: an unbounded console buffer descriptor (the decoded V#'s
+    /// `NUM_RECORDS × STRIDE` saturated at the 4 GiB wire cap) whose base is
+    /// inside a registered allocation binds the allocation's remaining bytes
+    /// instead of refusing the table as `no shared xmem range for
+    /// <addr>+4294967296`; a base outside every allocation still refuses with
+    /// the full requested pair, and a root view stays exact.
+    #[test]
+    fn an_unbounded_descriptor_binds_its_allocations_remaining_bytes() {
+        fn v_sharp(address: u64, stride: u64, records: u64) -> [u32; 8] {
+            let mut words = [0u32; 8];
+            words[0] = address as u32;
+            words[1] = ((address >> 32) as u32 & 0xFFFF) | ((stride as u32) & 0x3FFF) << 16;
+            words[2] = records as u32;
+            words
+        }
+        let resolver = FakeResolver::new();
+        let base = resolver.page_address(1) + 0x40;
+        let DescriptorSlot::Live(kind, unbounded) =
+            rdna2_view_descriptor_slot(&v_sharp(base, 4, u64::from(u32::MAX)))
+        else {
+            panic!("an unbounded V# decodes live");
+        };
+        assert_eq!(unbounded.len, MAX_RESOURCE_LEN, "the decode saturates at the cap");
+        assert_eq!(
+            resolver.resolve(base, unbounded.len).unwrap_err().to_string(),
+            format!("no shared xmem range for {base:#x}+4294967296"),
+            "the full claim is the boot's refusal pair"
+        );
+
+        let before = clamped_descriptor_count();
+        let resolved = descriptor_table_typed(
+            &resolver,
+            0xbeef_0000,
+            1,
+            0,
+            kind,
+            &[DescriptorEntry::Buffer(GuestBinding {
+                address: resolver.page_address(0) + 0x10,
+                len: 0x20,
+            }), DescriptorEntry::Buffer(unbounded)],
+        )
+        .expect("an unbounded descriptor inside an allocation resolves");
+        assert!(clamped_descriptor_count() > before, "the clamp is counted");
+        let (table, tokens) = resolved.into_parts();
+        assert_eq!(tokens.len(), 2, "both entries are pinned");
+        let DescriptorTableEntryV3::Buffer(bounded) = table.bindings[0] else {
+            panic!("a buffer entry");
+        };
+        assert_eq!((bounded.offset, bounded.length), (0x10, 0x20), "a bounded entry is untouched");
+        let DescriptorTableEntryV3::Buffer(clamped) = table.bindings[1] else {
+            panic!("a buffer entry");
+        };
+        assert_eq!(clamped.allocation_id, resolver.allocation_id);
+        assert_eq!(clamped.offset, PAGE + 0x40, "the exact in-allocation offset");
+        assert_eq!(
+            clamped.length,
+            resolver.pages * PAGE - (PAGE + 0x40),
+            "exactly the allocation's remaining bytes"
+        );
+        retire_all(&resolver, &tokens);
+        assert_eq!(resolver.live(), 0);
+
+        // An unbacked base refuses with the full pair, never a fabricated range.
+        let outside = resolver.page_address(resolver.pages) + 0x40;
+        assert_eq!(
+            descriptor_table_typed(
+                &resolver,
+                0xbeef_0000,
+                1,
+                0,
+                kind,
+                &[DescriptorEntry::Buffer(GuestBinding {
+                    address: outside,
+                    len: MAX_RESOURCE_LEN,
+                })],
+            )
+            .unwrap_err(),
+            ResolveError::Unmapped {
+                address: outside,
+                len: MAX_RESOURCE_LEN
+            }
+        );
+        // A root view is an access, not a bounds claim: no clamp.
+        assert!(matches!(
+            root_buffer_view(&resolver, 0, base, PAGE * 8),
+            Err(ResolveError::Unmapped { .. })
+        ));
+        assert_eq!(resolver.live(), 0);
     }
 
     #[test]

@@ -1831,6 +1831,72 @@ pub(crate) fn resolve_guest_range(at: usize, len: usize) -> Result<Lease, Resolv
     })
 }
 
+/// The bytes from `at` (at most `len`) that one share file backs
+/// contiguously: the length [`resolve_guest_range`] can accept for a bounds
+/// claim that may run past its allocation (Cycle 60).
+///
+/// Walks the tracked views page by page exactly as [`resolve_guest_range`]
+/// does, but stops at the first page that would refuse instead of failing:
+/// an untracked page, a second share file, a page with no share file, a gap
+/// in the file's page order, or the end of the section's real size. Zero
+/// means the first byte itself is not share-backed. The answer is only an
+/// upper bound; the caller still resolves it through the full validator.
+pub(crate) fn shared_extent(at: usize, len: usize) -> usize {
+    let end = at.saturating_add(len);
+    if len == 0 || at == 0 {
+        return 0;
+    }
+    let physical = super::physical();
+    let mut page = at & !(PAGE - 1);
+    let mut first: Option<Arc<Section>> = None;
+    let mut next_index: Option<usize> = None;
+    // The guest address one past the last byte the walk accepted.
+    let mut reach = at;
+    while page < end {
+        let Some((base, _size, slice)) = view_at(&physical, page) else {
+            break;
+        };
+        let Some(index) = slice.index.checked_add((page - base) / PAGE) else {
+            break;
+        };
+        match &first {
+            None => first = Some(slice.section.clone()),
+            Some(section) if !Arc::ptr_eq(section, &slice.section) => {
+                match (section.share.as_ref(), slice.section.share.as_ref()) {
+                    (Some(a), Some(b)) if same_share_file(a, b) => {}
+                    _ => break,
+                }
+            }
+            Some(_) => {}
+        }
+        if next_index.is_some_and(|next| next != index) {
+            break;
+        }
+        if slice.section.share.is_none() {
+            break;
+        }
+        let Some(page_offset) = index.checked_mul(PAGE) else {
+            break;
+        };
+        // Only the section's real size is guest-visible: the padding tail of
+        // a round-up-trimmed last page never resolves.
+        let valid = slice.section.size.saturating_sub(page_offset).min(PAGE);
+        if valid == 0 || page_offset.saturating_add(PAGE) > slice.section.map_size {
+            break;
+        }
+        reach = reach.max(page.saturating_add(valid));
+        if valid < PAGE {
+            break;
+        }
+        next_index = index.checked_add(1);
+        let Some(next) = page.checked_add(PAGE) else {
+            break;
+        };
+        page = next;
+    }
+    reach.min(end).saturating_sub(at)
+}
+
 // Pages the walk visited on this thread: what a refusal cost. Tests read it
 // to show a memo hit costs no walk at all.
 #[cfg(test)]
@@ -1928,6 +1994,30 @@ impl GuestRangeResolver for ShareResolver {
         };
         remember(range, lease);
         Ok(range)
+    }
+
+    /// One page walk ([`shared_extent`]) finds how far the share file backs
+    /// the claim, then the full validator resolves exactly that prefix. A
+    /// first byte with no share backing keeps the full request's own refusal.
+    fn resolve_clamped(
+        &self,
+        guest_address: u64,
+        len: u64,
+    ) -> Result<(GuestRange, u64), SeamError> {
+        let full = len;
+        let extent = match (usize::try_from(guest_address), usize::try_from(len)) {
+            (Ok(at), Ok(len)) => shared_extent(at, len) as u64,
+            _ => 0,
+        };
+        if extent == 0 || extent >= full {
+            return self.resolve(guest_address, full).map(|range| (range, full));
+        }
+        match self.resolve(guest_address, extent) {
+            Ok(range) => Ok((range, extent)),
+            // The walk's bound did not validate (it never should): keep the
+            // full request's refusal rather than a second, unrelated one.
+            Err(_) => self.resolve(guest_address, full).map(|range| (range, full)),
+        }
     }
 
     fn retain(&self, range: &GuestRange) -> Result<u64, SeamError> {

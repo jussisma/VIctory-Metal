@@ -856,6 +856,108 @@ fn wine_guest_draws_and_computes_through_native_frame_gate() {
     drop(graphics_lease);
 }
 
+/// Cycle 60: an unbounded console buffer descriptor (`NUM_RECORDS × STRIDE`
+/// saturated at the wire's 4 GiB cap) whose base lies inside a committed,
+/// share-backed region resolves to the region's remaining bytes instead of
+/// `no shared xmem range for <addr>+4294967296`, and the clamped window names
+/// exactly the bytes the guest wrote. An address with no share backing still
+/// refuses by name with its full requested length.
+#[test]
+fn an_unbounded_descriptor_inside_a_shared_commit_clamps_to_its_remaining_bytes() {
+    let _serial = serial();
+    let directory = tempfile::tempdir().expect("a temporary directory");
+    let _share = share::test_directory(directory.path());
+    share::install_for_test();
+
+    let size = 4 * PAGE;
+    let at = super::XMemVirtualAlloc(
+        std::ptr::null_mut(),
+        size,
+        MEM_RESERVE | MEM_COMMIT | PAGES_64K,
+        0,
+        PAGE_READWRITE,
+    );
+    assert!(!at.is_null(), "the committed region failed");
+    let reserved = super::XMemVirtualAlloc(
+        std::ptr::null_mut(),
+        size,
+        MEM_RESERVE | PAGES_64K,
+        0,
+        PAGE_READWRITE,
+    );
+    assert!(!reserved.is_null(), "the reservation failed");
+
+    let offset = PAGE + 0x80;
+    let marker: Vec<u8> = (0..64u8).map(|index| index.wrapping_mul(13) ^ 0x5a).collect();
+    // SAFETY: inside the committed, writable region.
+    unsafe {
+        std::ptr::copy_nonoverlapping(
+            marker.as_ptr(),
+            at.cast::<u8>().wrapping_add(offset),
+            marker.len(),
+        );
+    }
+    let address = at as u64 + offset as u64;
+    let unbounded = victory_metal::wire::MAX_RESOURCE_LEN;
+    let resolver = victory_gpu::native_metal::bindings::resolver()
+        .expect("device creation installs the share resolver");
+
+    // The full claim cannot resolve: it is the boot's exact refusal pair.
+    let error = resolver
+        .resolve(address, unbounded)
+        .expect_err("a 4 GiB claim passes the 256 KiB commit");
+    assert_eq!(
+        error.to_string(),
+        format!("no shared xmem range for {address:#x}+4294967296")
+    );
+
+    // The bounds claim clamps to the commit's remaining bytes, in one window.
+    let (range, len) = resolver
+        .resolve_clamped(address, unbounded)
+        .expect("the descriptor's base is share-backed");
+    assert_eq!(len, (size - offset) as u64, "exactly the remaining bytes");
+    assert_eq!(range.byte_offset, PAGE as u64, "the base's own page starts the window");
+    assert_eq!(range.size, (size - PAGE) as u64, "the window ends at the commit's end");
+    let path = directory
+        .path()
+        .join(format!("{:016x}.bin", range.allocation_id));
+    let bytes = std::fs::read(&path).expect("the share file bytes");
+    let start = range.byte_offset as usize + (offset - PAGE);
+    assert_eq!(&bytes[start..start + marker.len()], &marker[..], "the guest's own bytes");
+    let token = resolver.retain(&range).expect("the clamped window pins");
+    resolver.retire(token).expect("the clamped window retires");
+
+    // A bounded claim inside the commit is untouched by the clamp.
+    let (_, exact) = resolver
+        .resolve_clamped(address, 0x100)
+        .expect("a bounded claim resolves");
+    assert_eq!(exact, 0x100);
+
+    // An unbacked base never clamps into a fabricated range.
+    let error = resolver
+        .resolve_clamped(reserved as u64, unbounded)
+        .expect_err("a reservation has no share backing");
+    assert_eq!(
+        error,
+        victory_gpu::native_metal::bindings::ResolveError::Unmapped {
+            address: reserved as u64,
+            len: unbounded,
+        }
+    );
+
+    assert_eq!(
+        super::XMemMapPhysicalPages(at, 4, std::ptr::null()),
+        at,
+        "unmapping the share view failed"
+    );
+    // SAFETY: the placeholder left by the unmap, and the reservation.
+    unsafe {
+        assert_ne!(VirtualFree(at, 0, MEM_RELEASE), 0, "releasing the region failed");
+        assert_ne!(VirtualFree(reserved, 0, MEM_RELEASE), 0, "releasing the reservation failed");
+    }
+    share::uninstall_for_test();
+}
+
 /// The title's own GPU-memory allocator commits a whole region through
 /// `XMemVirtualAlloc` (no 64 KiB placeholder, no physical-page section), then
 /// hands buffers inside it to `IASetVertexBuffers`/`IASetIndexBuffer`. Before
