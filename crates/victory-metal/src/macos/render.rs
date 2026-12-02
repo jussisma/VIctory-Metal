@@ -176,17 +176,41 @@ pub enum PixelFormat {
     /// sRGB sibling in the handoff; Metal's own enum makes 13 `R8Uint` and 31
     /// `RG8Unorm_sRGB`, so this row is the one the live texture needs.
     R8Uint,
+    /// `MTLPixelFormatR8Snorm`, an eight-bit signed-normalized target.
+    R8Snorm,
+    /// `MTLPixelFormatR8Sint`, an eight-bit signed integer target.
+    R8Sint,
     /// `MTLPixelFormatA8Unorm`.
     A8Unorm,
     /// `MTLPixelFormatR16Float`, a 16-bit float colour target.
     R16Float,
     /// `MTLPixelFormatR16Unorm`, a 16-bit normalized colour target.
     R16Unorm,
+    /// `MTLPixelFormatR16Snorm`, a 16-bit signed-normalized colour target.
+    R16Snorm,
+    /// `MTLPixelFormatR16Uint`, a 16-bit unsigned integer colour target.
+    R16Uint,
+    /// `MTLPixelFormatR16Sint`, a 16-bit signed integer colour target.
+    R16Sint,
+    /// `MTLPixelFormatRGBA8Snorm`, a four-channel signed-normalized target.
+    Rgba8Snorm,
+    /// `MTLPixelFormatRGBA8Uint`, a four-channel unsigned integer target.
+    Rgba8Uint,
+    /// `MTLPixelFormatRGBA8Sint`, a four-channel signed integer target.
+    Rgba8Sint,
     /// `MTLPixelFormatRG8Unorm`, a two-channel 8-bit colour target.
     Rg8Unorm,
     /// `MTLPixelFormatRG8Unorm_sRGB`, the Metal-only sRGB sibling of
     /// [`Self::Rg8Unorm`] (raw value 31, not 13).
     Rg8UnormSrgb,
+    /// `MTLPixelFormatRG8Snorm`, a two-channel signed-normalized target.
+    Rg8Snorm,
+    /// `MTLPixelFormatRG8Uint`, a two-channel unsigned integer target.
+    Rg8Uint,
+    /// `MTLPixelFormatRG8Sint`, a two-channel signed integer target.
+    Rg8Sint,
+    /// `MTLPixelFormatB5G6R5Unorm`, a packed 16-bit colour target.
+    B5g6r5Unorm,
     /// `MTLPixelFormatBGR5A1Unorm`, a packed 16-bit colour target.
     Bgr5a1Unorm,
     /// `MTLPixelFormatABGR4Unorm`, the packed 4-4-4-4 colour target that
@@ -210,6 +234,8 @@ pub enum PixelFormat {
     Rg16Float,
     /// `MTLPixelFormatRGB10A2Unorm`, a packed 10-10-10-2 colour target.
     Rgb10a2Unorm,
+    /// `MTLPixelFormatRGB10A2Uint`, its unsigned-integer sibling.
+    Rgb10a2Uint,
     /// `MTLPixelFormatRG11B10Float`, the packed HDR colour target.
     Rg11b10Float,
     /// `MTLPixelFormatRG32Uint`.
@@ -222,6 +248,10 @@ pub enum PixelFormat {
     Rgba16Unorm,
     /// `MTLPixelFormatRGBA16Snorm`.
     Rgba16Snorm,
+    /// `MTLPixelFormatRGBA16Uint`, a four-channel 16-bit unsigned target.
+    Rgba16Uint,
+    /// `MTLPixelFormatRGBA16Sint`, a four-channel 16-bit signed target.
+    Rgba16Sint,
     /// `MTLPixelFormatRGBA16Float`, the common HDR colour target.
     Rgba16Float,
     /// `MTLPixelFormatRGBA32Uint`.
@@ -246,7 +276,7 @@ pub enum PixelFormat {
 
 impl PixelFormat {
     /// Every attachment format, for round-trip lookups and tests.
-    pub const ALL: [Self; 36] = [
+    pub const ALL: [Self; 51] = [
         Self::Bgra8Unorm,
         Self::Bgra8Srgb,
         Self::Rgba8Unorm,
@@ -254,11 +284,23 @@ impl PixelFormat {
         Self::R8Unorm,
         Self::R8UnormSrgb,
         Self::R8Uint,
+        Self::R8Snorm,
+        Self::R8Sint,
         Self::A8Unorm,
         Self::R16Float,
         Self::R16Unorm,
+        Self::R16Snorm,
+        Self::R16Uint,
+        Self::R16Sint,
         Self::Rg8Unorm,
         Self::Rg8UnormSrgb,
+        Self::Rg8Snorm,
+        Self::Rg8Uint,
+        Self::Rg8Sint,
+        Self::Rgba8Snorm,
+        Self::Rgba8Uint,
+        Self::Rgba8Sint,
+        Self::B5g6r5Unorm,
         Self::Bgr5a1Unorm,
         Self::Abgr4Unorm,
         Self::R32Uint,
@@ -270,12 +312,15 @@ impl PixelFormat {
         Self::Rg16Sint,
         Self::Rg16Float,
         Self::Rgb10a2Unorm,
+        Self::Rgb10a2Uint,
         Self::Rg11b10Float,
         Self::Rg32Uint,
         Self::Rg32Sint,
         Self::Rg32Float,
         Self::Rgba16Unorm,
         Self::Rgba16Snorm,
+        Self::Rgba16Uint,
+        Self::Rgba16Sint,
         Self::Rgba16Float,
         Self::Rgba32Uint,
         Self::Rgba32Sint,
@@ -299,11 +344,23 @@ impl PixelFormat {
             Self::R8Unorm => TextureFormat::R8Unorm,
             Self::R8UnormSrgb => TextureFormat::R8UnormSrgb,
             Self::R8Uint => TextureFormat::R8Uint,
+            Self::R8Snorm => TextureFormat::R8Snorm,
+            Self::R8Sint => TextureFormat::R8Sint,
             Self::A8Unorm => TextureFormat::A8Unorm,
             Self::R16Float => TextureFormat::R16Float,
             Self::R16Unorm => TextureFormat::R16Unorm,
+            Self::R16Snorm => TextureFormat::R16Snorm,
+            Self::R16Uint => TextureFormat::R16Uint,
+            Self::R16Sint => TextureFormat::R16Sint,
             Self::Rg8Unorm => TextureFormat::Rg8Unorm,
             Self::Rg8UnormSrgb => TextureFormat::Rg8UnormSrgb,
+            Self::Rg8Snorm => TextureFormat::Rg8Snorm,
+            Self::Rg8Uint => TextureFormat::Rg8Uint,
+            Self::Rg8Sint => TextureFormat::Rg8Sint,
+            Self::Rgba8Snorm => TextureFormat::Rgba8Snorm,
+            Self::Rgba8Uint => TextureFormat::Rgba8Uint,
+            Self::Rgba8Sint => TextureFormat::Rgba8Sint,
+            Self::B5g6r5Unorm => TextureFormat::B5g6r5Unorm,
             Self::Bgr5a1Unorm => TextureFormat::Bgr5a1Unorm,
             Self::Abgr4Unorm => TextureFormat::Bgra4Unorm,
             Self::R32Uint => TextureFormat::R32Uint,
@@ -315,12 +372,15 @@ impl PixelFormat {
             Self::Rg16Sint => TextureFormat::Rg16Sint,
             Self::Rg16Float => TextureFormat::Rg16Float,
             Self::Rgb10a2Unorm => TextureFormat::Rgb10a2Unorm,
+            Self::Rgb10a2Uint => TextureFormat::Rgb10a2Uint,
             Self::Rg11b10Float => TextureFormat::Rg11g11b10Float,
             Self::Rg32Uint => TextureFormat::Rg32Uint,
             Self::Rg32Sint => TextureFormat::Rg32Sint,
             Self::Rg32Float => TextureFormat::Rg32Float,
             Self::Rgba16Unorm => TextureFormat::Rgba16Unorm,
             Self::Rgba16Snorm => TextureFormat::Rgba16Snorm,
+            Self::Rgba16Uint => TextureFormat::Rgba16Uint,
+            Self::Rgba16Sint => TextureFormat::Rgba16Sint,
             Self::Rgba16Float => TextureFormat::Rgba16Float,
             Self::Rgba32Uint => TextureFormat::Rgba32Uint,
             Self::Rgba32Sint => TextureFormat::Rgba32Sint,
@@ -357,6 +417,16 @@ impl PixelFormat {
             self,
             Self::R32Uint
                 | Self::R8Uint
+                | Self::R8Sint
+                | Self::R16Uint
+                | Self::R16Sint
+                | Self::Rg8Uint
+                | Self::Rg8Sint
+                | Self::Rgba8Uint
+                | Self::Rgba8Sint
+                | Self::Rgba16Uint
+                | Self::Rgba16Sint
+                | Self::Rgb10a2Uint
                 | Self::R32Sint
                 | Self::Rg16Uint
                 | Self::Rg16Sint
@@ -406,11 +476,23 @@ impl PixelFormat {
             Self::R8Unorm => "r8unorm",
             Self::R8UnormSrgb => "r8unorm-srgb",
             Self::R8Uint => "r8uint",
+            Self::R8Snorm => "r8snorm",
+            Self::R8Sint => "r8sint",
             Self::A8Unorm => "a8unorm",
             Self::R16Float => "r16float",
             Self::R16Unorm => "r16unorm",
+            Self::R16Snorm => "r16snorm",
+            Self::R16Uint => "r16uint",
+            Self::R16Sint => "r16sint",
             Self::Rg8Unorm => "rg8unorm",
             Self::Rg8UnormSrgb => "rg8unorm-srgb",
+            Self::Rg8Snorm => "rg8snorm",
+            Self::Rg8Uint => "rg8uint",
+            Self::Rg8Sint => "rg8sint",
+            Self::Rgba8Snorm => "rgba8snorm",
+            Self::Rgba8Uint => "rgba8uint",
+            Self::Rgba8Sint => "rgba8sint",
+            Self::B5g6r5Unorm => "b5g6r5unorm",
             Self::Bgr5a1Unorm => "bgr5a1unorm",
             Self::Abgr4Unorm => "abgr4unorm",
             Self::R32Uint => "r32uint",
@@ -422,12 +504,15 @@ impl PixelFormat {
             Self::Rg16Sint => "rg16sint",
             Self::Rg16Float => "rg16float",
             Self::Rgb10a2Unorm => "rgb10a2unorm",
+            Self::Rgb10a2Uint => "rgb10a2uint",
             Self::Rg11b10Float => "rg11b10float",
             Self::Rg32Uint => "rg32uint",
             Self::Rg32Sint => "rg32sint",
             Self::Rg32Float => "rg32float",
             Self::Rgba16Unorm => "rgba16unorm",
             Self::Rgba16Snorm => "rgba16snorm",
+            Self::Rgba16Uint => "rgba16uint",
+            Self::Rgba16Sint => "rgba16sint",
             Self::Rgba16Float => "rgba16float",
             Self::Rgba32Uint => "rgba32uint",
             Self::Rgba32Sint => "rgba32sint",
@@ -9620,6 +9705,38 @@ mod tests {
         }
     }
 
+    /// Every uncompressed colour row of the canonical `TextureFormat` table
+    /// must resolve through the attachment-facing `PixelFormat`.
+    ///
+    /// This is the guard against the class that cost Cycle 65 and 66 one
+    /// unknown-handle refusal family each: the registry could create a texture
+    /// (RG8_SNORM at MTL 32, R8_UINT at 13) that the attachment enum did not
+    /// name, so the render pass collapsed into `UnknownHandle` and the real
+    /// cause stayed hidden for a whole cycle.
+    #[test]
+    fn every_renderable_canonical_colour_format_has_an_attachment_row() {
+        use crate::macos::registry::{FormatKind, TextureFormat};
+        let mut checked = 0;
+        for format in TextureFormat::ALL {
+            if format.kind() != FormatKind::Colour || format.is_block_compressed() {
+                continue;
+            }
+            // R9G9B9E5 (shared exponent) is a colour *sample* format only:
+            // Metal does not accept it as a colour attachment, so it has no
+            // attachment row and must not be given one.
+            if format == TextureFormat::Rg9b9e5Float {
+                continue;
+            }
+            let mtl = format.mtl_pixel_format();
+            assert!(
+                PixelFormat::from_mtl_pixel_format(mtl).is_some(),
+                "{format:?} maps to MTL {mtl} but has no PixelFormat attachment row"
+            );
+            checked += 1;
+        }
+        assert!(checked >= 20, "the census must cover the real table, saw {checked}");
+    }
+
     /// Integer planes name their write semantics separately from float ones,
     /// because D3D12 clamps and rounds integer colour writes differently.
     #[test]
@@ -9629,6 +9746,16 @@ mod tests {
                 format,
                 PixelFormat::R32Uint
                     | PixelFormat::R8Uint
+                    | PixelFormat::R8Sint
+                    | PixelFormat::R16Uint
+                    | PixelFormat::R16Sint
+                    | PixelFormat::Rg8Uint
+                    | PixelFormat::Rg8Sint
+                    | PixelFormat::Rgba8Uint
+                    | PixelFormat::Rgba8Sint
+                    | PixelFormat::Rgba16Uint
+                    | PixelFormat::Rgba16Sint
+                    | PixelFormat::Rgb10a2Uint
                     | PixelFormat::R32Sint
                     | PixelFormat::Rg16Uint
                     | PixelFormat::Rg16Sint
