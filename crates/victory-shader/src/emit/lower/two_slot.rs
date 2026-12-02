@@ -142,18 +142,35 @@
 //! A program that writes keeps saying no unless the write is proven disjoint
 //! from every read **in address**, which holds in any block order and any
 //! control flow — this is *not* a "store before the load" proof, which would
-//! need the structured CFG's order in loops, branches and joins. Two buffer
-//! accesses are compared only when both name the same descriptor (the same
-//! [`Source`]), the same `offen`/`idxen` shape, the same offset VGPR value and
-//! the same scalar offset, and their byte windows `[imm, imm + 4 * count)`
-//! both lie inside one per-lane window of a common stride `S`, and do not
-//! overlap. Then no lane of the first pass writes a byte any lane of the
-//! second pass reads. A `ds_*` write is another memory space and cannot alias
-//! a buffer read. A raw `global`/`flat` read or an `image_bvh` ray query reads
-//! title memory at a computed address that no write can be shown disjoint
-//! from, and an `idxen` address is scaled by the descriptor's own stride
-//! (which the pass does not know): those keep [`LOAD`] unless the program is
-//! write-free. A scalar or descriptor read that needs a VGPR stays [`INDEX`].
+//! need the structured CFG's order in loops, branches and joins.
+//!
+//! * **Buffer reads.** Two buffer accesses are compared only when both name
+//!   the same descriptor (the same [`Source`]), the same `offen`/`idxen`
+//!   shape, the same index or offset VGPR *form* (`uniform + constant +
+//!   stride * lane`, [`Form`]) and the same scalar offset, and their byte
+//!   windows `[imm, imm + 4 * count)` both lie inside one per-lane window of
+//!   a common stride `S`, and do not overlap. Then no lane of the first pass
+//!   writes a byte any lane of the second pass reads. An `idxen` read is
+//!   admitted only when its scale is a compile-time constant the program
+//!   declares — the descriptor's own stride field for a descriptor the
+//!   program builds ([`Source::Built`]) or the used-resource entry's stride
+//!   for a structured table view — because the emitter scales the index by
+//!   exactly that constant ([`buffer_scale`]). A different or unknown scale
+//!   keeps [`LOAD`].
+//! * **Raw `global`/`flat`/`scratch` reads.** A raw read reuses [`Form`] on
+//!   its computed byte address and is admitted only when every write to the
+//!   *same* memory space has the same proven base and form and a byte window
+//!   the read's does not overlap. A raw store whose address form is not
+//!   proven, in another space, or through a buffer descriptor keeps [`LOAD`].
+//! * **Everything else.** An `image_bvh` ray query, an image read, a byte or
+//!   half raw read, or any address form the proof does not name keeps
+//!   [`LOAD`] unless the program is write-free.
+//!
+//! A `ds_*` write is another memory space and cannot alias a buffer or raw
+//! read. A read beside an admitted atomic keeps [`LOAD`] too: a read after
+//! the atomic would see one pass's update where the console's one instruction
+//! shows both, so the admitted atomic class is read-free by construction.
+//! A scalar or descriptor read that needs a VGPR stays [`INDEX`].
 //!
 //! ## An atomic ([`ATOMIC`])
 //!
@@ -677,21 +694,113 @@ fn buffer_width(name: &str) -> Option<i64> {
 struct Access<'a> {
     /// The descriptor the instruction reads (equal sources are one entry).
     source: &'a Source,
-    /// The offset VGPR (`offen`): the per-lane byte offset.
-    value: Value,
-    /// The scalar offset, or `None` for zero.
-    soffset: Option<Value>,
-    /// The immediate byte offset.
+    /// The byte offset from the descriptor's base, as
+    /// `uniform + constant + stride * lane`.
+    form: Form,
+    /// The immediate byte offset (part of the address, not of the form).
     imm: i64,
     /// The bytes the access touches.
     bytes: i64,
 }
 
+/// `f * scale`, for a form with no per-wave addend: the byte stride a
+/// descriptor's index is scaled by.
+fn scale_form(f: Form, scale: i64) -> Option<Form> {
+    if f.uniform.is_some() || scale <= 0 {
+        return None;
+    }
+    Some(Form {
+        uniform: None,
+        constant: f.constant.checked_mul(scale)?,
+        stride: f.stride.checked_mul(scale)?,
+        lane: f.lane,
+    })
+}
+
+/// The used-resource entry a descriptor source falls in (the same lookup the
+/// emitter's `used_kind` makes).
+fn descriptor_used<'a>(x: &'a Parts<'a>, src: &'a Source) -> Option<&'a UsedResource> {
+    match src {
+        Source::Phi { args, .. } | Source::Select { args, .. } | Source::Lanes { args, .. } => {
+            descriptor_used(x, args.first()?)
+        }
+        Source::LanePhi { args, .. } => args.iter().flatten().find_map(|a| descriptor_used(x, a)),
+        Source::Built { address, .. } => {
+            let rp = x.native.layout.get(address.param)?;
+            x.native
+                .used
+                .iter()
+                .find(|u| u.root == RootType::Descriptor && u.user_data == rp.user_data)
+        }
+        Source::Loaded { load, first } | Source::Fetched { load, first } => {
+            let a = x
+                .res
+                .scalar
+                .iter()
+                .find(|(s, _)| s == load)
+                .map(|&(_, a)| a)?;
+            let rp = x.native.layout.get(a.param)?;
+            if rp.root != RootType::Table {
+                return None;
+            }
+            let dword = (a.offset / 4) + u32::from(*first);
+            x.native
+                .used
+                .iter()
+                .filter(|u| {
+                    u.root == RootType::Table
+                        && u.user_data == rp.user_data
+                        && u.table_offset_dwords <= dword
+                })
+                .max_by_key(|u| u.table_offset_dwords)
+        }
+        _ => None,
+    }
+}
+
+/// The byte stride an `idxen` buffer access's index is scaled by, when the
+/// program declares it as a compile-time constant: the descriptor's own stride
+/// field for a built descriptor, or the used-resource entry's stride for a
+/// structured table view. `None` for an unknown scale, which keeps [`LOAD`].
+fn buffer_scale(x: &Parts<'_>, site: Site) -> Option<i64> {
+    let source = x
+        .res
+        .descriptors
+        .iter()
+        .find(|d| d.site == site && d.role == Role::Resource)
+        .map(|d| &d.source)?;
+    match source {
+        // The emitter's own condition for a built descriptor it scales
+        // (`Lower::buffer`): no swizzle, no record limit, stride in bits
+        // 16-29.
+        Source::Built {
+            address,
+            bits,
+            words,
+        } if address.param < x.native.layout.len() => {
+            if bits >> 30 != 0 || words[0] != u32::MAX {
+                return None;
+            }
+            let stride = i64::from(bits >> 16 & 0x3FFF);
+            (stride > 0).then_some(stride)
+        }
+        _ => {
+            let stride = i64::from(descriptor_used(x, source)?.stride);
+            (stride >= 4 && stride % 4 == 0).then_some(stride)
+        }
+    }
+}
+
 /// The comparable address of a plain buffer load or store at `site`, or
-/// `None` when its address is not the one shape the proof names: a byte
-/// offset in a VGPR (`offen`), no index scaled by the descriptor's stride, a
-/// scalar offset that is a value or zero, and a dword-wide access.
-fn buffer_access<'a>(x: &'a Parts<'a>, site: Site, load: bool) -> Option<Access<'a>> {
+/// `None` when its address is not the one shape the proof names: a scalar
+/// offset that is a value or zero, an `offen` byte offset and/or an `idxen`
+/// index whose scale is a declared constant, and a dword-wide access.
+fn buffer_access<'a>(
+    x: &'a Parts<'a>,
+    site: Site,
+    load: bool,
+    uniform: &HashSet<Value>,
+) -> Option<Access<'a>> {
     let inst = &x.p.blocks[site.0].insts[site.1];
     let Fields::Buffer {
         addr,
@@ -707,7 +816,7 @@ fn buffer_access<'a>(x: &'a Parts<'a>, site: Site, load: bool) -> Option<Access<
     else {
         return None;
     };
-    if *lds || *tfe || format.is_some() || !*offen || *idxen {
+    if *lds || *tfe || format.is_some() {
         return None;
     }
     let bytes = buffer_width(inst.name())?;
@@ -717,13 +826,29 @@ fn buffer_access<'a>(x: &'a Parts<'a>, site: Site, load: bool) -> Option<Access<
     let Operand::Vector { reg, .. } = addr else {
         return None;
     };
-    let value = inst.read(Reg::V(*reg))?;
+    let mut forms = Forms::new(x, uniform);
+    let mut form = Form::plain(0);
+    if *idxen {
+        // The index is the first address VGPR (the byte offset, if any, the
+        // second). A scale the program does not declare as a constant leaves
+        // the stride unknown.
+        let scale = buffer_scale(x, site)?;
+        let index = inst.read(Reg::V(*reg))?;
+        form = add(form, scale_form(forms.form(index)?, scale)?, false)?;
+    }
+    if *offen {
+        let off = inst.read(Reg::V(*reg + u8::from(*idxen)))?;
+        form = add(form, forms.form(off)?, false)?;
+    }
     let soffset = match soffset {
         Operand::Scalar { code, .. } if *code != NULL => Some(inst.read(Reg::S(*code))?),
         Operand::Scalar { .. } | Operand::Const(128) => None,
         Operand::Literal(0) => None,
         _ => return None,
     };
+    if let Some(s) = soffset {
+        form = add(form, Form::uniform(s), false)?;
+    }
     let source = x
         .res
         .descriptors
@@ -732,8 +857,134 @@ fn buffer_access<'a>(x: &'a Parts<'a>, site: Site, load: bool) -> Option<Access<
         .map(|d| &d.source)?;
     Some(Access {
         source,
-        value,
-        soffset,
+        form,
+        imm: i64::from(*offset),
+        bytes,
+    })
+}
+
+/// The raw memory space a `global_*`/`flat_*`/`scratch_*` instruction names.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Space {
+    Global,
+    Flat,
+    Scratch,
+}
+
+/// The memory space of a raw instruction's name.
+fn raw_space(name: &str) -> Option<Space> {
+    if name.starts_with("global_") {
+        Some(Space::Global)
+    } else if name.starts_with("flat_") {
+        Some(Space::Flat)
+    } else if name.starts_with("scratch_") {
+        Some(Space::Scratch)
+    } else {
+        None
+    }
+}
+
+/// The bytes a plain raw dword access touches, or `None` for any other raw
+/// instruction (a byte or half form, an atomic, an `addtid`).
+fn raw_width(name: &str) -> Option<i64> {
+    let rest = name
+        .split_once("_load_")
+        .map(|(_, r)| r)
+        .or_else(|| name.split_once("_store_").map(|(_, r)| r))?;
+    Some(match rest {
+        "dword" => 4,
+        "dwordx2" => 8,
+        "dwordx3" => 12,
+        "dwordx4" => 16,
+        _ => return None,
+    })
+}
+
+/// One raw access's address, as two instructions' addresses compare.
+struct RawAccess {
+    space: Space,
+    /// The scalar base the offset is relative to (an SGPR pair's low dword),
+    /// or `None` when the address is a computed VGPR pair (FLAT, or scratch
+    /// with no SGPR base).
+    base: Option<Value>,
+    /// The per-lane byte form, without the instruction's immediate offset.
+    form: Form,
+    imm: i64,
+    bytes: i64,
+}
+
+/// The comparable address of a plain raw `global`/`flat`/`scratch` load or
+/// store at `site`.
+fn raw_access<'a>(
+    x: &'a Parts<'a>,
+    site: Site,
+    load: bool,
+    uniform: &HashSet<Value>,
+) -> Option<RawAccess> {
+    let inst = &x.p.blocks[site.0].insts[site.1];
+    let name = inst.name();
+    let space = raw_space(name)?;
+    if load != name.contains("_load_") || name.contains("_atomic_") {
+        return None;
+    }
+    let Fields::Flat {
+        addr,
+        saddr,
+        offset,
+        lds,
+        ..
+    } = &inst.fields
+    else {
+        return None;
+    };
+    if *lds {
+        return None;
+    }
+    let bytes = raw_width(name)?;
+    let mut forms = Forms::new(x, uniform);
+    let mut base = None;
+    let mut form = Form::plain(0);
+    match space {
+        Space::Global => {
+            // `s[base:base+1] + vaddr + offset`; with no SGPR base the
+            // address is a VGPR pair.
+            if let Some(Operand::Scalar { code, .. }) = saddr
+                && *code != NULL
+            {
+                base = Some(inst.read(Reg::S(*code))?);
+            }
+            if let Some(Operand::Vector { reg, .. }) = addr {
+                let v = inst.read(Reg::V(*reg))?;
+                form = forms.form(v)?;
+            } else {
+                return None;
+            }
+        }
+        Space::Flat => {
+            // A 64-bit VGPR pair: its low dword is the computed address.
+            let Some(Operand::Vector { reg, .. }) = addr else {
+                return None;
+            };
+            let v = inst.read(Reg::V(*reg))?;
+            form = forms.form(v)?;
+        }
+        Space::Scratch => {
+            if let Some(Operand::Vector { reg, .. }) = addr {
+                let v = inst.read(Reg::V(*reg))?;
+                form = forms.form(v)?;
+            } else if let Some(Operand::Scalar { code, .. }) = saddr
+                && *code != NULL
+            {
+                base = Some(inst.read(Reg::S(*code))?);
+            } else {
+                return None;
+            }
+        }
+    }
+    Some(RawAccess {
+        space,
+        base,
+        form,
         imm: i64::from(*offset),
         bytes,
     })
@@ -774,6 +1025,11 @@ struct Memory {
     /// Whether every per-lane memory read is exact: the program writes no
     /// memory at all, or every write is proven disjoint from every read.
     loads_ok: bool,
+    /// The load and write sites, for the refused-read diagnostic.
+    #[cfg(test)]
+    loads: Vec<Site>,
+    #[cfg(test)]
+    writes: Vec<Site>,
 }
 
 impl Memory {
@@ -839,14 +1095,21 @@ impl Memory {
         };
         let lds_ok = !permutes && Self::lds_lane_local(x, &lds, &uniform);
         let atomics_ok = Self::atomics_commute(x, &atomics);
-        let loads_ok = write_free
-            || loads
-                .iter()
-                .all(|&site| Self::read_disjoint(x, site, &writes, &uniform));
+        // A read beside an atomic would see one pass's update where the
+        // console's one instruction shows both, so no atomic may be present.
+        let loads_ok = atomics.is_empty()
+            && (write_free
+                || loads
+                    .iter()
+                    .all(|&site| Self::read_disjoint(x, site, &writes, &uniform)));
         Self {
             atomics_ok,
             lds_ok,
             loads_ok,
+            #[cfg(test)]
+            loads,
+            #[cfg(test)]
+            writes,
         }
     }
 
@@ -943,16 +1206,16 @@ impl Memory {
         uniform: &HashSet<Value>,
     ) -> bool {
         let p = x.p;
-        let Some(load) = buffer_access(x, site, true) else {
-            // A raw `global`/`flat` read, an image read or a ray query: no
-            // write can be shown disjoint from the address it computes.
+        let inst = &p.blocks[site.0].insts[site.1];
+        if raw_space(inst.name()).is_some() {
+            return Self::raw_read_disjoint(x, site, writes, uniform);
+        }
+        let Some(load) = buffer_access(x, site, true, uniform) else {
+            // An image read or a ray query: no write can be shown disjoint
+            // from the address it computes.
             return false;
         };
-        let mut forms = Forms::new(x, uniform);
-        let Some(form) = forms.form(load.value) else {
-            return false;
-        };
-        let Some(window) = form.window(load.imm, load.bytes) else {
+        let Some(window) = load.form.window(load.imm, load.bytes) else {
             return false;
         };
         for &(b, i) in writes {
@@ -962,22 +1225,13 @@ impl Memory {
             if matches!(write.fields, Fields::Ds { .. }) {
                 continue;
             }
-            let Some(store) = buffer_access(x, (b, i), false) else {
+            let Some(store) = buffer_access(x, (b, i), false, uniform) else {
                 return false;
             };
-            if store.source != load.source
-                || store.soffset != load.soffset
-                || store.value != load.value
-            {
+            if store.source != load.source || store.form != load.form {
                 return false;
             }
-            let Some(other) = forms.form(store.value) else {
-                return false;
-            };
-            if other != form {
-                return false;
-            }
-            let Some(store_window) = other.window(store.imm, store.bytes) else {
+            let Some(store_window) = store.form.window(store.imm, store.bytes) else {
                 return false;
             };
             if window.0 < store_window.1 && store_window.0 < window.1 {
@@ -986,6 +1240,95 @@ impl Memory {
         }
         true
     }
+
+    /// Whether every write is proven not to touch the bytes a raw
+    /// `global`/`flat`/`scratch` read touches: a write in the *same* space
+    /// with the same base and address form and a disjoint byte window.
+    fn raw_read_disjoint(
+        x: &Parts<'_>,
+        site: Site,
+        writes: &[Site],
+        uniform: &HashSet<Value>,
+    ) -> bool {
+        let p = x.p;
+        let Some(read) = raw_access(x, site, true, uniform) else {
+            return false;
+        };
+        let Some(window) = read.form.window(read.imm, read.bytes) else {
+            return false;
+        };
+        for &(b, i) in writes {
+            let write = &p.blocks[b].insts[i];
+            // LDS is another memory space: an LDS write cannot change what a
+            // global, flat or scratch read sees.
+            if matches!(write.fields, Fields::Ds { .. }) {
+                continue;
+            }
+            let Some(store) = raw_access(x, (b, i), false, uniform) else {
+                return false;
+            };
+            if store.space != read.space || store.base != read.base || store.form != read.form {
+                return false;
+            }
+            let Some(store_window) = store.form.window(store.imm, store.bytes) else {
+                return false;
+            };
+            if window.0 < store_window.1 && store_window.0 < window.1 {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// The read family a refused per-lane read belongs to: the instruction and
+/// address shape whose proof the two-slot gate could not complete. This is
+/// the diagnostic the memory census prints, one bounded line per distinct
+/// shape (no title input).
+#[cfg(test)]
+fn read_family(x: &Parts<'_>, site: Site) -> &'static str {
+    let inst = &x.p.blocks[site.0].insts[site.1];
+    let name = inst.name();
+    match &inst.fields {
+        Fields::Buffer { idxen, .. } => {
+            if *idxen {
+                if buffer_scale(x, site).is_some() {
+                    "buffer_load/idxen-constant"
+                } else {
+                    "buffer_load/idxen-unknown"
+                }
+            } else if matches!(&inst.fields, Fields::Buffer { offen: true, .. }) {
+                "buffer_load/offen"
+            } else {
+                "buffer_load/other"
+            }
+        }
+        Fields::Image { .. } => "image_load",
+        _ if name.starts_with("global_load") => "global_load",
+        _ if name.starts_with("flat_load") => "flat_load",
+        _ if name.starts_with("scratch_load") => "scratch_load",
+        _ => "other_read",
+    }
+}
+
+/// Count the read families of `x` whose address proof failed, for the
+/// refusal diagnostic: one entry per distinct family, in first-seen order.
+#[cfg(test)]
+pub(super) fn refused_read_families(x: &Parts<'_>) -> Vec<(&'static str, usize)> {
+    let mem = Memory::of(x);
+    let uniform = super::halves::lane_uniform(x);
+    let mut out: Vec<(&'static str, usize)> = Vec::new();
+    for &site in &mem.loads {
+        if Memory::read_disjoint(x, site, &mem.writes, &uniform) {
+            continue;
+        }
+        let family = read_family(x, site);
+        match out.iter_mut().find(|(name, _)| *name == family) {
+            Some((_, count)) => *count += 1,
+            None => out.push((family, 1)),
+        }
+    }
+    out
 }
 
 impl Lower<'_> {
@@ -2423,8 +2766,7 @@ mod memory_tests {
         lower(&Parts {
             native: &n,
             p: &p,
-            st: &st,
-            io: &raised,
+            st: &st,            io: &raised,
             res: &res,
             inputs: Vec::new(),
             outputs: Vec::new(),
@@ -2646,5 +2988,204 @@ mod memory_tests {
         assert!(
             refusal(&program(&body), 512).is_some_and(|t| t.contains("permutation through LDS"))
         );
+    }
+
+    // ----- Cycle 63B: the refused read families ---------------------------
+
+    /// `global_load_dword v2, v3, s[40:41]` and `global_store_dword v1, v3,
+    /// s[40:41]`: the read and a write in the same space and window.
+    const RAW_GLOBAL: [u32; 4] = [
+        0x3406_0085, // v_lshlrev_b32 v3, 5, v0
+        0xDC00_0000 | 0x00C << 18 | 2 << 14 | 40 << 16 | 2 << 24,
+        0xDC00_0000 | 0x01C << 18 | 2 << 14 | 40 << 16 | 1 << 8,
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+    ];
+    /// `flat_load_dword v2, v3` (a FLAT-encoded private read).
+    const FLAT_LOAD: [u32; 2] = [0xDC00_0000 | 0x00C << 18, 2 << 24 | 3];
+    /// `scratch_load_dword v2, off, s0` (a SCRATCH-encoded private read).
+    const SCRATCH_LOAD: [u32; 2] = [0xDC00_0000 | 1 << 14 | 0x00C << 18, 2 << 24];
+    /// `buffer_load_dword v1, v0, s[40:43], 0 idxen` (an unknown scale: the
+    /// used-resource entry declares stride 0).
+    const IDXEN_LOAD: [u32; 2] = [0xE030_2000, 0x800A_0110];
+    /// `buffer_load_dword v1, v0, s[40:43], 0` (neither offen nor idxen: an
+    /// address form the proof does not name).
+    const PLAIN_LOAD: [u32; 2] = [0xE030_0000, 0x800A_0110];
+
+    /// The refused read families of a program, through the gate.
+    fn families(words: &[u32], lds_bytes: u32) -> Vec<(&'static str, usize)> {
+        let n = native(words, 64, lds_bytes);
+        let p = ir::build(&n.code, n.wave64, n.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &n.layout, n.stage, Some(&st)).expect("track");
+        let raised = io::raise(&p, &n).expect("io::raise");
+        super::refused_read_families(&Parts {
+            native: &n,
+            p: &p,
+            st: &st,
+            io: &raised,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+            view_marks: false,
+            atomic_locks: false,
+            atomic_lock_rounds: false,
+            atomic_umax: false,
+            bias_as_gradients: false,
+            narrow_waves: false,
+            host_wave32: true,
+            two_slot: true,
+            bvh_no_hit: false,
+        })
+    }
+
+    /// The diagnostic names the read family that stopped each refused
+    /// program: a raw global read against an overlapping store, a flat read,
+    /// a scratch read, an `idxen` descriptor read with no declared scale, and
+    /// a buffer read whose address is not the proven form. One bounded line
+    /// per distinct shape, printed so a later boot count can be compared
+    /// without any title input.
+    #[test]
+    fn the_refused_read_families_are_named() {
+        let mut global = RAW_GLOBAL.to_vec();
+        global.push(0x7E04_0280); // v_mov_b32 v2, 0 (keep the loaded value live)
+        let mut flat = FLAT_LOAD.to_vec();
+        flat.extend(store(1, 24));
+        let mut scratch = SCRATCH_LOAD.to_vec();
+        scratch.extend(store(1, 24));
+        let mut idxen = IDXEN_LOAD.to_vec();
+        idxen.extend(store(1, 0));
+        let mut plain = PLAIN_LOAD.to_vec();
+        plain.extend(store(1, 24));
+
+        let cases = [
+            ("global", program(&global), 0),
+            ("flat", program(&flat), 0),
+            ("scratch", program(&scratch), 0),
+            ("idxen", program(&idxen), 0),
+            ("plain", program(&plain), 0),
+        ];
+        let mut seen = Vec::new();
+        for (label, words, lds_bytes) in cases {
+            let families = families(&words, lds_bytes);
+            assert!(!families.is_empty(), "{label}: a refused read is classified");
+            for (family, loads) in families {
+                println!("c63b refused-read program={label} family={family} loads={loads}");
+                seen.push(family);
+            }
+        }
+        for family in [
+            "global_load",
+            "flat_load",
+            "scratch_load",
+            "buffer_load/idxen-unknown",
+            "buffer_load/other",
+        ] {
+            assert!(seen.contains(&family), "the diagnostic names {family}: {seen:?}");
+        }
+    }
+
+    /// A raw layout: `s[2:3]` is a root UAV descriptor (the program's raw
+    /// address); no table. The 64-thread group reads and writes it.
+    fn native_raw(words: &[u32]) -> NativeProgram {
+        NativeProgram {
+            stage: HwStage::Cs,
+            wave64: true,
+            vgprs: 32,
+            layout: vec![RootParam {
+                root: RootType::Descriptor,
+                table_offset_dwords: 0,
+                sgprs: 2,
+                base_register: 0,
+                user_data: 2,
+                slot: 0,
+            }],
+            used: vec![UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Descriptor,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 0,
+                user_data: 2,
+                slot: 0,
+            }],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 1 << 1,
+                threads: [64, 1, 1],
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        }
+    }
+
+    /// A wave program of the raw layout: the mask read (so two slots is
+    /// selected), `body`, end.
+    fn raw_program(body: &[u32]) -> Vec<u32> {
+        let mut w = WAVE_PROBE.to_vec();
+        w.extend_from_slice(body);
+        w.push(0xBF81_0000); // s_endpgm
+        w
+    }
+
+    fn lowered_raw(words: &[u32]) -> Result<super::super::Lowered, String> {
+        let n = native_raw(words);
+        let p = ir::build(&n.code, n.wave64, n.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &n.layout, n.stage, Some(&st)).expect("track");
+        let raised = io::raise(&p, &n).expect("io::raise");
+        lower(&Parts {
+            native: &n,
+            p: &p,
+            st: &st,
+            io: &raised,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+            view_marks: false,
+            atomic_locks: false,
+            atomic_lock_rounds: false,
+            atomic_umax: false,
+            bias_as_gradients: false,
+            narrow_waves: false,
+            host_wave32: true,
+            two_slot: true,
+            bvh_no_hit: false,
+        })
+        .map_err(|e| e.to_string())
+    }
+
+    /// `global_load_dword v2, v3, s[2:3]` and `global_store_dword v2, v3,
+    /// s[2:3] offset:4`, with `v3 = v0 << 5`: one per-lane window of 32 bytes,
+    /// read at `[0, 4)` and written at `[4, 8)`. The read is admitted and the
+    /// two slot passes each emit their own load.
+    #[test]
+    fn a_disjoint_raw_global_read_lowers_both_slots() {
+        let mut body = vec![0x3406_0085]; // v_lshlrev_b32 v3, 5, v0
+        // global_load_dword v2, v3, s[2:3]
+        body.extend([
+            0xDC00_0000 | 0x00C << 18 | 2 << 14 | 2 << 16 | 2 << 24,
+            0x0202_0003,
+        ]);
+        // global_store_dword v2, v3, s[2:3] offset:4
+        body.extend([
+            0xDC00_0000 | 0x01C << 18 | 2 << 14 | 4 | 2 << 16,
+            0x0002_0203,
+        ]);
+        let l = lowered_raw(&raw_program(&body)).expect("the disjoint raw read lowers");
+        assert_eq!(l.shape.loads, 2, "one raw load per slot: {:#?}", l.shape);
+        assert_eq!(l.split_barriers, 0, "no group barrier");
+        assert_eq!(super::tests::calls(&l.dxil, "dx.op.barrier"), 0);
+    }
+
+    /// An `idxen` buffer read through a used-resource entry with no stride:
+    /// the scale is unknown, so the gate keeps the exact [`LOAD`] text.
+    #[test]
+    fn an_idxen_read_with_an_unknown_scale_refuses_by_name() {
+        let mut body = IDXEN_LOAD.to_vec();
+        body.extend(store(1, 0));
+        assert_eq!(refusal(&program(&body), 0), Some(exact(LOAD)));
     }
 }

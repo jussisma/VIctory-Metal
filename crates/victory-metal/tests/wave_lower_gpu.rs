@@ -136,13 +136,21 @@ fn emitted_dxil(
         }),
         code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
     };
+    emitted_dxil_native(&native, options)
+}
+
+/// [`emitted_dxil`] for a program with its own layout (a raw root UAV).
+fn emitted_dxil_native(
+    native: &NativeProgram,
+    options: Options,
+) -> Result<Vec<u8>, victory_shader::ShaderError> {
     let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
     let st = structure::structure(&p).expect("structure");
     let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("track");
-    let raised = io::raise(&p, &native).expect("io::raise");
+    let raised = io::raise(&p, native).expect("io::raise");
     let bytes = empty_container();
     let c = dxbc::Container::parse(&bytes).expect("empty container");
-    let host = emit::emit_with(&c, &native, &p, &st, &raised, &res, options)?;
+    let host = emit::emit_with(&c, native, &p, &st, &raised, &res, options)?;
     assert!(
         host.dxil.windows(4).any(|w| w == b"DXIL"),
         "emitted container has no DXIL part"
@@ -697,6 +705,20 @@ fn dispatch_filled(
     lanes: u32,
     fill: Option<&dyn Fn(usize) -> u32>,
 ) -> Vec<u32> {
+    dispatch_filled_root(converted, grid, group, lanes, fill, None)
+}
+
+/// [`dispatch_filled`] with the user data of a raw root UAV: user-data dword
+/// 2 takes `root_view` (a descriptor heap index) and dword 3 its byte offset
+/// in that view (zero).
+fn dispatch_filled_root(
+    converted: &Converted,
+    grid: u32,
+    group: u32,
+    lanes: u32,
+    fill: Option<&dyn Fn(usize) -> u32>,
+    root_view: Option<u32>,
+) -> Vec<u32> {
     let gpu = Gpu::new();
     let _pool = AutoreleasePool::new();
     let library = new_library(&gpu, &converted.metallib);
@@ -715,6 +737,11 @@ fn dispatch_filled(
         std::ptr::write_bytes(contents(uav), 0, lanes as usize * 32);
         std::ptr::write_bytes(contents(heap), 0, DESCRIPTOR_BYTES * (DESCRIPTOR_INDEX + 1));
         std::ptr::write_bytes(contents(user_data), 0, 16);
+    }
+    if let Some(index) = root_view {
+        // User-data dwords 2 and 3: the heap index of the host's raw UAV view
+        // of the root address, and its byte offset in that view.
+        write_u64(user_data, 8, u64::from(index));
     }
     if let Some(f) = fill {
         // SAFETY: `uav` is `lanes * 32` bytes of shared storage and the fill
@@ -2311,6 +2338,152 @@ fn a_two_slot_read_runs_lane_tagged_on_metal() {
             "c63 gpu two-slot read: lane={lane} loaded=0x{:x} stored=0x{:x}",
             got[lane as usize * 8],
             got[lane as usize * 8 + 1]
+        );
+    }
+}
+
+// ----- Cycle 63B: a raw global read shared by the two passes ----------------
+
+/// `v3` = this console lane's 32-byte row of the raw root UAV.
+const C63B_V_LSHL_V3_5_V0: u32 = 0x3406_0085;
+/// `global_load_dword v2, v3, s[2:3]`.
+const C63B_RAW_LOAD: [u32; 2] = [
+    0xDC00_0000 | 0x00C << 18 | 2 << 14 | 2 << 16 | 2 << 24,
+    0x0202_0003,
+];
+
+/// `global_store_dword v<data>, v3, s[2:3] offset:<off>`.
+const fn c63b_raw_store(data: u8, off: u32) -> [u32; 2] {
+    [
+        0xDC00_0000 | 0x01C << 18 | 2 << 14 | (off & 0xFFF) | 2 << 16,
+        (data as u32) << 8 | 3 | 2 << 16,
+    ]
+}
+
+/// A console program that reads a raw global dword at `s[2:3] + 32 * lane`
+/// and stores it at `+4` and it plus two at `+8`, all in one per-lane 32-byte
+/// window. The mask and a lane-local LDS access sit inside a per-lane region,
+/// so halves refuses before the raw access and two slots is the lowering
+/// under test. The stored values depend on the read alone: the region's mask
+/// count is a per-slot quantity under two slots and is never asserted.
+fn two_slot_raw_read_fixture() -> Vec<u32> {
+    let mut w = vec![
+        V_CMP_BELOW_40,
+        TWO_SLOT_SAVE_EXEC,
+        0xBF88_0009, // s_cbranch_execz +9 (the nine region words)
+        V_CMP_BELOW_40,
+        S_BCNT1_S12_VCC,
+        V_MOV_V1_S12,
+        0x340A_0082, // v_lshlrev_b32 v5, 2, v0 (this lane's LDS dword)
+        0xD834_0000, // ds_write_b32 v5, v1
+        0x0000_0105,
+        S_WAITCNT_LGKM,
+        0xD8D8_0000, // ds_read_b32 v6, v5
+        0x0600_0005,
+        TWO_SLOT_RESTORE_EXEC,
+        C63B_V_LSHL_V3_5_V0,
+    ];
+    w.extend(C63B_RAW_LOAD);
+    w.push(S_WAITCNT_LGKM);
+    w.extend(c63b_raw_store(2, 4)); // the read itself
+    w.push(0x4A04_0482); // v_add_nc_u32 v2, v2, 2: src0 0x82 is the inline constant 2
+    w.extend(c63b_raw_store(2, 8)); // the read plus two
+    w.push(S_ENDPGM);
+    w
+}
+
+/// Lowers `words` as a two-slot raw root UAV, converts and dispatches 32 host
+/// threads (64 console lanes) with the UAV pre-filled, returning its rows.
+fn run_two_slot_raw(words: &[u32], fill: &dyn Fn(usize) -> u32) -> Vec<u32> {
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: true,
+        vgprs: 32,
+        layout: vec![RootParam {
+            root: RootType::Descriptor,
+            table_offset_dwords: 0,
+            sgprs: 2,
+            base_register: 0,
+            user_data: 2,
+            slot: 0,
+        }],
+        used: vec![UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Descriptor,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 0,
+            user_data: 2,
+            slot: 0,
+        }],
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: 1 << 1 | 512u32.div_ceil(512) << 15,
+            threads: [64, 1, 1],
+        }),
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let dxil = emitted_dxil_native(
+        &native,
+        Options {
+            host_wave32: true,
+            wave64_two_slot: true,
+            ..Options::default()
+        },
+    )
+    .expect("the raw fixture lowers as two slots");
+    assert!(
+        !names(&dxil, "dx.op.barrier"),
+        "the two-slot raw fixture must be halves-refused (no barrier)"
+    );
+    println!("c63b raw two-slot: emitted {} bytes, converting", dxil.len());
+    let converted = convert(&dxil).expect("IRConverter conversion");
+    // User-data dword 2 is the heap index of the host's raw view of the root
+    // UAV (dword 3 is its byte offset, zero).
+    dispatch_filled_root(
+        &converted,
+        32,
+        32,
+        64,
+        Some(fill),
+        Some(DESCRIPTOR_INDEX as u32),
+    )
+}
+
+/// Cycle 63B's hardware proof of a raw global read: every console lane reads
+/// *its own* dword at `s[2:3] + 32 * lane` and stores a value derived from it,
+/// read back from one threadgroup of **32 host threads** (each carries console
+/// lane `h` in slot 0 and `h + 32` in slot 1). A pass that read the wrong
+/// slot's lane, or ran the read once and reused it, shows another lane's value.
+#[test]
+#[ignore = "GPU: run with --ignored --test-threads=1"]
+fn a_two_slot_raw_read_runs_lane_tagged_on_metal() {
+    let _ = converter().expect("IRConverter worker and library");
+
+    // Dword 0 of lane `k`'s row (index `8 k`) holds `0x2000 + k`.
+    let fill = |n: usize| {
+        if n % 8 == 0 {
+            0x2000 + (n / 8) as u32
+        } else {
+            0xdead_0000u32.wrapping_add(n as u32)
+        }
+    };
+    let got = run_two_slot_raw(&two_slot_raw_read_fixture(), &fill);
+    // Row dword 0: the fill (read but not written); dword 1: the read;
+    // dword 2: the read plus two.
+    let want: Vec<u32> = (0..64u32)
+        .flat_map(|l| {
+            let read = 0x2000 + l;
+            [read, read, read + 2]
+        })
+        .collect();
+    assert_lanes("c63b two-slot raw read", &got, &want, 3);
+    for lane in [0u32, 1, 31, 32, 63] {
+        println!(
+            "c63b gpu two-slot raw: lane={lane} loaded=0x{:x} stored=0x{:x} plus_two=0x{:x}",
+            got[lane as usize * 8],
+            got[lane as usize * 8 + 1],
+            got[lane as usize * 8 + 2]
         );
     }
 }
