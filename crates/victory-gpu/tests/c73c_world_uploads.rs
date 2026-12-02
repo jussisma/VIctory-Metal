@@ -67,8 +67,8 @@ fn an_indirect_dispatch_after_a_refused_pso_names_the_translation() {
         .execute_indirect_dispatch(arguments())
         .expect_err("a refused compute PSO must not run a dispatch");
     assert!(
-        matches!(error, ProducerError::Unsupported { .. }),
-        "the drop is a named unsupported call, not a bare missing pipeline: {error:?}"
+        matches!(error, ProducerError::ComputePipelineUnavailable { .. }),
+        "the drop is a named pipeline-unavailable refusal, not a bare missing pipeline: {error:?}"
     );
     assert!(
         !matches!(error, ProducerError::MissingPipeline { .. }),
@@ -91,7 +91,10 @@ fn an_indirect_dispatch_with_no_compute_bind_names_the_list_generation() {
     let error = producer
         .execute_indirect_dispatch(arguments())
         .expect_err("no compute PSO was ever bound on this list");
-    assert!(matches!(error, ProducerError::Unsupported { .. }));
+    assert!(matches!(
+        error,
+        ProducerError::ComputePipelineUnavailable { .. }
+    ));
     assert_eq!(
         error.operation(),
         Some("ExecuteIndirect(dispatch): no compute pipeline was bound on this list generation")

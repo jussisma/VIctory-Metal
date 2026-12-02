@@ -1166,6 +1166,9 @@ pub mod command_drop_census {
             ProducerError::Unregistered { .. } => UNREGISTERED,
             ProducerError::Unresolved { .. } => UNRESOLVED,
             ProducerError::MissingPipeline { .. } => MISSING_PIPELINE,
+            // A compute command whose PSO never became a host pipeline is a
+            // *named* refusal, not the generic missing-pipeline class.
+            ProducerError::ComputePipelineUnavailable { .. } => UNSUPPORTED,
             ProducerError::NoRenderTargets { .. } => NO_RENDER_TARGETS,
             ProducerError::InvalidResource { .. } | ProducerError::InvalidListIdentity => {
                 INVALID_RESOURCE
@@ -1221,6 +1224,7 @@ fn compute_dispatch_refusal(error: &ProducerError, named: &'static str) -> &'sta
             crate::native_metal::telemetry::dispatch_refusals::CAPACITY
         }
         ProducerError::MissingPipeline { .. }
+        | ProducerError::ComputePipelineUnavailable { .. }
         | ProducerError::Unsupported { .. }
         | ProducerError::InvalidResource { .. } => named,
         _ => crate::native_metal::telemetry::dispatch_refusals::WIRE,
@@ -1401,6 +1405,20 @@ pub enum ProducerError {
         /// Stage the command needs (`graphics`, `compute`, `mesh`).
         stage: &'static str,
     },
+    /// A compute command had no pipeline because the last compute PSO bind
+    /// could not be registered, or no compute PSO was ever bound on this list
+    /// generation.
+    ///
+    /// The operation names the exact mechanism (the translation/host refusal
+    /// class, or the list-generation fact), so the command-drop census never
+    /// collapses this into the generic [`MissingPipeline`] class. It is a named
+    /// failure (`E_FAIL`), not an unsupported operation: the title did ask for
+    /// work the backend supports, but the PSO it named never became a host
+    /// pipeline.
+    ComputePipelineUnavailable {
+        /// Operation and the exact reason no pipeline is bound.
+        operation: &'static str,
+    },
     /// A draw was recorded with no render targets bound.
     NoRenderTargets {
         /// Operation that needed them.
@@ -1484,6 +1502,7 @@ impl ProducerError {
             | Self::Unsupported { operation, .. }
             | Self::Unregistered { operation }
             | Self::Unresolved { operation }
+            | Self::ComputePipelineUnavailable { operation }
             | Self::NoRenderTargets { operation } => Some(operation),
             _ => None,
         }
@@ -1506,6 +1525,7 @@ impl ProducerError {
             Self::Unregistered { .. } => names::PRODUCER_UNREGISTERED,
             Self::Unresolved { .. } => names::PRODUCER_UNRESOLVED,
             Self::MissingPipeline { .. } => names::PRODUCER_MISSING_PIPELINE,
+            Self::ComputePipelineUnavailable { .. } => names::PRODUCER_MISSING_PIPELINE,
             Self::NoRenderTargets { .. } => names::PRODUCER_NO_RENDER_TARGETS,
             Self::TooManyColorAttachments(_) => names::PRODUCER_TOO_MANY_COLOR_ATTACHMENTS,
             Self::TooManyBarriers(_) => names::PRODUCER_TOO_MANY_BARRIERS,
@@ -1550,6 +1570,7 @@ impl fmt::Display for ProducerError {
                 "{operation}: the binding could not be resolved to a guest allocation"
             ),
             Self::MissingPipeline { stage } => write!(f, "a {stage} command has no pipeline"),
+            Self::ComputePipelineUnavailable { operation } => write!(f, "{operation}"),
             Self::NoRenderTargets { operation } => {
                 write!(f, "{operation} has no render targets bound")
             }
@@ -4742,10 +4763,9 @@ impl MetalProducer {
             return Ok(());
         }
         let Some(pipeline_id) = self.compute.pipeline else {
-            return Err(ProducerError::unsupported_opcode(
-                self.missing_compute_operation(true),
-                OP_EXECUTE_INDIRECT_DISPATCH,
-            ));
+            return Err(ProducerError::ComputePipelineUnavailable {
+                operation: self.missing_compute_operation(true),
+            });
         };
         let Some(threads_per_group) = self.compute.local_size else {
             return Err(ProducerError::unsupported_opcode(
@@ -4857,10 +4877,9 @@ impl MetalProducer {
             } else {
                 crate::native_metal::telemetry::dispatch_refusals::MISSING_PSO
             };
-            return Err(ProducerError::unsupported_opcode(
-                self.missing_compute_operation(false),
-                OP_DISPATCH_3D,
-            ));
+            return Err(ProducerError::ComputePipelineUnavailable {
+                operation: self.missing_compute_operation(false),
+            });
         };
         let Some(threads_per_group) = self.compute.local_size else {
             *reason = crate::native_metal::telemetry::dispatch_refusals::THREADGROUP_UNSET;
@@ -8051,7 +8070,7 @@ mod tests {
             .dispatch(1, 1, 1)
             .expect_err("a dispatch with no compute pipeline is refused");
         assert!(
-            matches!(error, ProducerError::Unsupported { .. }),
+            matches!(error, ProducerError::ComputePipelineUnavailable { .. }),
             "a dispatch with no compute PSO names the generation, not a bare missing pipeline: {error:?}"
         );
         assert_eq!(
@@ -8202,10 +8221,10 @@ mod tests {
         };
         assert_eq!(
             producer.execute_indirect_dispatch(arguments),
-            Err(ProducerError::unsupported_opcode(
-                "ExecuteIndirect(dispatch): no compute pipeline was bound on this list generation",
-                victory_metal::wire_v3::OP_EXECUTE_INDIRECT_DISPATCH,
-            )),
+            Err(ProducerError::ComputePipelineUnavailable {
+                operation:
+                    "ExecuteIndirect(dispatch): no compute pipeline was bound on this list generation",
+            }),
         );
 
         producer.set_pipeline_refused(RefusedStage::Compute);
@@ -8340,7 +8359,7 @@ mod tests {
             .dispatch(1, 1, 1)
             .expect_err("a refused PSO refuses the dispatch");
         assert!(
-            matches!(error, ProducerError::Unsupported { .. }),
+            matches!(error, ProducerError::ComputePipelineUnavailable { .. }),
             "a refused PSO names the registration failure: {error:?}"
         );
         assert_eq!(
@@ -8767,6 +8786,7 @@ mod tests {
             ProducerError::unregistered("test"),
             ProducerError::unresolved("test"),
             ProducerError::MissingPipeline { stage: "compute" },
+            ProducerError::ComputePipelineUnavailable { operation: "test" },
             ProducerError::NoRenderTargets { operation: "test" },
             ProducerError::TooManyColorAttachments(9),
             ProducerError::TooManyBarriers(9),
@@ -8815,6 +8835,21 @@ mod tests {
                 crate::native_metal::telemetry::submit_refusals::HOST_REFUSED,
                 crate::native_metal::telemetry::submit_refusals::SEQUENCE_MISMATCH,
             ]
+        );
+    }
+
+    /// A compute command without a pipeline is a *named* failure the title sees
+    /// as `E_FAIL`, not `E_NOTIMPL`: the operation is supported; the PSO it
+    /// named never became a host pipeline.
+    #[test]
+    fn a_compute_pipeline_unavailable_is_e_fail_not_e_notimpl() {
+        let error = ProducerError::ComputePipelineUnavailable {
+            operation: "ExecuteIndirect(dispatch): no compute pipeline was bound",
+        };
+        assert_eq!(error.hresult(), 0x8000_4005_u32 as i32);
+        assert_eq!(
+            error.operation(),
+            Some("ExecuteIndirect(dispatch): no compute pipeline was bound")
         );
     }
 
