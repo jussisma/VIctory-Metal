@@ -1276,6 +1276,58 @@ pub struct ScissorRect {
     pub height: u32,
 }
 
+/// Clamps a viewport to a render pass's render-target extent.
+///
+/// Metal validates a viewport against the pass's `renderTargetWidth` /
+/// `renderTargetHeight` and refuses the pass at commit when it extends past
+/// them (`invalid argument: viewport exceeds the render pass attachment
+/// extent`). D3D12, in contrast, clips a viewport at the render target's bounds
+/// and runs the pass. Cycle 66 sizes a pass whose attachments disagree to the
+/// *smallest* bound extent, so a title's full-surface viewport legitimately
+/// exceeds it: clamping is the D3D12 rasterisation result, and the alternative
+/// is a refused pass that also poisons the command buffer behind it.
+///
+/// The result is always a legal rectangle: the origin lands inside the extent
+/// and the size stays at least one pixel, because Metal rejects a zero or
+/// negative viewport. A viewport entirely outside the extent becomes the
+/// single pixel at the clamped corner, which writes at most one fragment of a
+/// pass that D3D12 would have scissored away.
+pub(crate) fn clamp_viewport_to_extent(viewport: Viewport, extent: (u32, u32)) -> Viewport {
+    let width = f64::from(extent.0.max(1));
+    let height = f64::from(extent.1.max(1));
+    let origin_x = viewport.origin_x.clamp(0.0, width - 1.0);
+    let origin_y = viewport.origin_y.clamp(0.0, height - 1.0);
+    Viewport {
+        origin_x,
+        origin_y,
+        width: viewport.width.min(width - origin_x).max(1.0),
+        height: viewport
+            .height
+            .min(height - origin_y)
+            .max(1.0),
+        znear: viewport.znear,
+        zfar: viewport.zfar,
+    }
+}
+
+/// Clamps a scissor rectangle to a render pass's render-target extent.
+///
+/// Same rule as [`clamp_viewport_to_extent`]: Metal validates the scissor
+/// against the pass extent, D3D12 clips it. The result keeps a nonzero width
+/// and height because Metal rejects an empty scissor.
+pub(crate) fn clamp_scissor_to_extent(rect: ScissorRect, extent: (u32, u32)) -> ScissorRect {
+    let width = extent.0.max(1);
+    let height = extent.1.max(1);
+    let x = rect.x.min(width - 1);
+    let y = rect.y.min(height - 1);
+    ScissorRect {
+        x,
+        y,
+        width: rect.width.min(width - x).max(1),
+        height: rect.height.min(height - y).max(1),
+    }
+}
+
 /// Owning handle to a retained `MTLTexture` used as a render attachment.
 pub struct RenderTarget {
     texture: ObjcObject,
@@ -2750,6 +2802,10 @@ impl<'a> RenderEncoder<'a> {
             ));
         }
         self.ensure_encoder()?;
+        // D3D12 clips a viewport at the render target; Metal refuses the pass.
+        // A pass sized to its smallest attachment (Cycle 66) makes a full
+        // surface viewport exceed it, so clamp to the pass extent.
+        let viewport = clamp_viewport_to_extent(viewport, self.extent);
         let viewport = MTLViewport {
             origin_x: viewport.origin_x,
             origin_y: viewport.origin_y,
@@ -2772,6 +2828,9 @@ impl<'a> RenderEncoder<'a> {
             ));
         }
         self.ensure_encoder()?;
+        // Same clamp as the viewport: Metal validates the scissor against the
+        // pass extent, D3D12 clips it there.
+        let rect = clamp_scissor_to_extent(rect, self.extent);
         let rect = MTLScissorRect {
             x: rect.x as usize,
             y: rect.y as usize,
@@ -9188,6 +9247,96 @@ pub mod state_trace {
 mod tests {
     use super::*;
     use crate::transport::MetalTransport;
+
+    /// A pass sized to its smallest attachment (Cycle 66) makes a title's
+    /// full-surface viewport exceed the pass extent; Metal refuses the pass at
+    /// commit unless the viewport is clipped the way D3D12 clips it. The clamp
+    /// keeps a legal rectangle for every input, including one entirely outside
+    /// the extent.
+    #[test]
+    fn a_viewport_and_scissor_are_clamped_to_the_pass_extent() {
+        let extent = (256, 128);
+        let full = Viewport {
+            origin_x: 0.0,
+            origin_y: 0.0,
+            width: 3840.0,
+            height: 2160.0,
+            znear: 0.0,
+            zfar: 1.0,
+        };
+        let clamped = clamp_viewport_to_extent(full, extent);
+        assert_eq!(
+            (clamped.origin_x, clamped.origin_y),
+            (0.0, 0.0),
+            "an in-bounds origin is kept"
+        );
+        assert_eq!(
+            (clamped.width, clamped.height),
+            (256.0, 128.0),
+            "a larger viewport is clipped to the extent, not refused"
+        );
+        assert_eq!(
+            (clamped.znear, clamped.zfar),
+            (0.0, 1.0),
+            "the depth range is carried, not normalised"
+        );
+        // A smaller viewport is untouched.
+        let small = Viewport {
+            origin_x: 16.0,
+            origin_y: 8.0,
+            width: 32.0,
+            height: 24.0,
+            znear: 0.25,
+            zfar: 0.75,
+        };
+        assert_eq!(clamp_viewport_to_extent(small, extent), small);
+        // A partial overlap is clipped at the far edge.
+        let offset = Viewport {
+            origin_x: 200.0,
+            origin_y: 100.0,
+            width: 200.0,
+            height: 100.0,
+            znear: 0.0,
+            zfar: 1.0,
+        };
+        let clipped = clamp_viewport_to_extent(offset, extent);
+        assert_eq!((clipped.width, clipped.height), (56.0, 28.0));
+        // A viewport beyond the extent still names one legal pixel.
+        let outside = Viewport {
+            origin_x: 9000.0,
+            origin_y: 9000.0,
+            width: 16.0,
+            height: 16.0,
+            znear: 0.0,
+            zfar: 1.0,
+        };
+        let corner = clamp_viewport_to_extent(outside, extent);
+        assert_eq!(
+            (corner.origin_x, corner.origin_y, corner.width, corner.height),
+            (255.0, 127.0, 1.0, 1.0)
+        );
+
+        let scissor = ScissorRect {
+            x: 0,
+            y: 0,
+            width: 3840,
+            height: 2160,
+        };
+        let clamped = clamp_scissor_to_extent(scissor, extent);
+        assert_eq!((clamped.width, clamped.height), (256, 128));
+        let outside = ScissorRect {
+            x: 9000,
+            y: 9000,
+            width: 0,
+            height: 0,
+        };
+        let corner = clamp_scissor_to_extent(outside, extent);
+        assert_eq!(
+            (corner.x, corner.y, corner.width, corner.height),
+            (255, 127, 1, 1),
+            "a zero-sized scissor outside the extent stays legal"
+        );
+    }
 
     /// Every `PrimitiveType` must keep its own `MTLPrimitiveType` value: a
     /// collapsed mapping is exactly what made Boot #33 encode strips, lines and

@@ -42,7 +42,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use victory_metal::VmBufferId;
 use victory_metal::macos::device::{
     DirectMetalTransport, PipelineAbi, pipeline_pass_compatibility_json,
-    reset_pipeline_pass_compatibility,
+    reset_pipeline_pass_compatibility, reset_viewport_clamp_count, viewport_clamp_count,
 };
 use victory_metal::macos::registry::{PipelineStage, PipelineState, TextureFormat};
 use victory_metal::macos::render::{PixelFormat, pass_extent_mismatch_count};
@@ -663,5 +663,156 @@ fn c66_mismatched_extent_passes_render_and_unknown_format_binds() {
         stats.render_encoders,
     );
 
+    reset_pipeline_pass_compatibility();
+}
+
+/// Cycle 67: a title's full-surface viewport over a pass the host sized to its
+/// *smallest* attachment is clipped the way D3D12 clips it, not refused by
+/// Metal with `viewport exceeds the render pass attachment extent`.
+///
+/// The Cycle 66 proof above set the viewport to the minimum extent itself, so
+/// it never exercised the live shape: the title keeps its 64x64 viewport while
+/// the host shrinks the pass to a 32x32 depth plane, and Metal refuses the pass
+/// at commit (the C67 540 s boot answered 839 of those). The clamp makes the
+/// pass legal without changing which fragments D3D12 would have written.
+#[test]
+fn c67_a_viewport_larger_than_the_pass_extent_is_clipped_not_refused() {
+    let dir = TempDir::new("c67-viewport-clamp");
+    let metallib = compile_metallib(dir.path(), "c67_viewport_clamp", MSL);
+    let transport = open_transport();
+    reset_pipeline_pass_compatibility();
+    reset_viewport_clamp_count();
+    transport
+        .register_content_hashed_graphics_pipeline(
+            COLOUR_PSO,
+            &metallib,
+            "c66_vertex",
+            &colour_psos(),
+            PipelineAbi::default(),
+        )
+        .expect("the colour+depth pipeline registers");
+
+    let colour_big = transport
+        .create_render_target_2d(BIG, BIG, PixelFormat::Rgba8Unorm)
+        .expect("the 64x64 colour target is created");
+    let colour_big_id = transport
+        .register_render_target(&colour_big)
+        .expect("the 64x64 colour target registers");
+    let depth_small = transport
+        .create_render_target_2d(SMALL, SMALL, PixelFormat::Depth32Float)
+        .expect("the 32x32 depth target is created");
+    let depth_small_id = transport
+        .register_render_target(&depth_small)
+        .expect("the 32x32 depth target registers");
+    let allocations = HashMap::from([
+        ((colour_big_id.0, GENERATION), VmBufferId(colour_big_id.0)),
+        ((depth_small_id.0, GENERATION), VmBufferId(depth_small_id.0)),
+    ]);
+
+    // Fill the colour target with the kept colour first, so a fragment the draw
+    // never writes is distinguishable from one it paints.
+    let kept = BeginRenderPass {
+        colors: vec![colour_attachment(colour_big_id.0, LoadOp::Clear, KEPT)],
+        depth_stencil: None,
+    };
+    let (reply, _) = transport
+        .submit_v3_with_stats(
+            &SubmissionV3 {
+                sequence: 1,
+                list: None,
+                commands: vec![CommandV3::BeginRenderPass(kept), CommandV3::EndRenderPass],
+            },
+            &allocations,
+        )
+        .expect("the fill pass encodes");
+    assert_eq!(reply.status, ReplyStatus::Ok);
+    transport.wait_for_gpu().expect("the fill completes");
+
+    // The live shape: the pass's smallest attachment is 32x32, the title's
+    // viewport and scissor are the 64x64 surface.
+    let pass = BeginRenderPass {
+        colors: vec![colour_attachment(
+            colour_big_id.0,
+            LoadOp::Load,
+            [0.0, 0.0, 0.0, 0.0],
+        )],
+        depth_stencil: Some(depth_attachment(depth_small_id.0)),
+    };
+    let commands = vec![
+        CommandV3::BeginRenderPass(pass),
+        CommandV3::SetGraphicsPipeline(PipelineRef {
+            pipeline_id: COLOUR_PSO,
+        }),
+        CommandV3::SetDepthStencilState(depth_state()),
+        CommandV3::SetViewport(Viewport {
+            x: 0.0,
+            y: 0.0,
+            width: f64::from(BIG),
+            height: f64::from(BIG),
+            near: 0.0,
+            far: 1.0,
+        }),
+        CommandV3::SetScissor(ScissorRect {
+            x: 0,
+            y: 0,
+            width: BIG,
+            height: BIG,
+        }),
+        CommandV3::SetPrimitiveTopology(PrimitiveTopology::TriangleList),
+        CommandV3::Draw(DrawState {
+            vertex_count: 12,
+            instance_count: 1,
+            start_vertex: 0,
+            start_instance: 0,
+        }),
+        CommandV3::EndRenderPass,
+    ];
+    let (reply, stats) = transport
+        .submit_v3_with_stats(&SubmissionV3 { sequence: 2, list: None, commands }, &allocations)
+        .expect("a 64x64 viewport over a 32x32 pass extent is admitted");
+    assert_eq!(
+        reply.status,
+        ReplyStatus::Ok,
+        "Metal must not refuse the clipped pass"
+    );
+    assert_eq!(stats.render_encoders, 1, "the pass is encoded, not dropped");
+    transport.wait_for_gpu().expect("the clipped pass completes");
+    assert!(
+        viewport_clamp_count() >= 2,
+        "the clipped viewport and scissor are counted, not silently shrunk: {}",
+        viewport_clamp_count()
+    );
+
+    let colour = transport
+        .read_render_target_bytes(&colour_big)
+        .expect("the 64x64 colour target reads back");
+    assert_eq!(
+        rgba_at(&colour, BIG, 8, 8),
+        PAINTED,
+        "inside the pass extent the draw paints"
+    );
+    assert_eq!(rgba_at(&colour, BIG, 24, 24), PAINTED);
+    assert_eq!(
+        rgba_at(&colour, BIG, 48, 48),
+        KEPT_BYTES,
+        "outside the pass extent the clamp leaves the pixel untouched"
+    );
+    let depth = transport
+        .read_render_target_bytes(&depth_small)
+        .expect("the 32x32 depth plane reads back");
+    assert_eq!(
+        depth_at_f32(&depth, SMALL, 8, 8),
+        0.25,
+        "the clamped viewport keeps the left-half depth"
+    );
+    assert_eq!(depth_at_f32(&depth, SMALL, 24, 24), 0.75);
+    eprintln!(
+        "c67 verdict: case=viewport-clipped viewport={BIG}x{BIG} pass={SMALL}x{SMALL} \
+         painted={:?} outside={:?} depth={}/{}",
+        rgba_at(&colour, BIG, 8, 8),
+        rgba_at(&colour, BIG, 48, 48),
+        depth_at_f32(&depth, SMALL, 8, 8),
+        depth_at_f32(&depth, SMALL, 24, 24),
+    );
     reset_pipeline_pass_compatibility();
 }

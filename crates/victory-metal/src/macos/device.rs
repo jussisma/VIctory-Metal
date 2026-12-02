@@ -15405,6 +15405,36 @@ fn flush_compute_abi(
     Ok(summary)
 }
 
+/// Pass viewports and scissors the host clipped to the pass extent (Cycle 67).
+///
+/// A clipped rectangle is the D3D12 rasterisation result, not a lost command,
+/// but it is counted so a boot can tell a title that names oversized rectangles
+/// from one that does not.
+static VIEWPORT_CLAMPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static VIEWPORT_CLAMP_NOTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Counts one clipped viewport or scissor and names the first few.
+fn note_viewport_clamped() {
+    use std::sync::atomic::Ordering;
+    let count = VIEWPORT_CLAMPS.fetch_add(1, Ordering::Relaxed) + 1;
+    if VIEWPORT_CLAMP_NOTES.fetch_add(1, Ordering::Relaxed) < 8 {
+        eprintln!("victory-metal-host: pass_rectangle_clamped count={count} reason=exceeds-pass-extent");
+    }
+}
+
+/// How many viewports or scissors were clipped to their pass extent.
+pub fn viewport_clamp_count() -> u64 {
+    VIEWPORT_CLAMPS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Clears the clip counter (test/diagnostic only).
+#[doc(hidden)]
+pub fn reset_viewport_clamp_count() {
+    use std::sync::atomic::Ordering;
+    VIEWPORT_CLAMPS.store(0, Ordering::Relaxed);
+    VIEWPORT_CLAMP_NOTES.store(0, Ordering::Relaxed);
+}
+
 fn validate_viewport(
     viewport: &crate::wire_v3::Viewport,
     width: u32,
@@ -15429,12 +15459,27 @@ fn validate_viewport(
             "viewport width and height must be positive",
         ));
     }
-    if viewport.x + viewport.width > f64::from(width)
-        || viewport.y + viewport.height > f64::from(height)
+    // D3D12 clips a viewport at the render target's bounds; Metal refuses the
+    // pass instead. A pass whose attachments disagree is sized to the smallest
+    // extent (Cycle 66), so a title's full-surface viewport legitimately
+    // exceeds it. Clip exactly as the rasteriser would, count the admission,
+    // and keep a legal rectangle (Metal rejects a zero or negative viewport).
+    let extent_width = f64::from(width.max(1));
+    let extent_height = f64::from(height.max(1));
+    if viewport.x + viewport.width > extent_width
+        || viewport.y + viewport.height > extent_height
     {
-        return Err(MetalError::InvalidArg(
-            "viewport exceeds the render pass attachment extent",
-        ));
+        note_viewport_clamped();
+        let origin_x = viewport.x.min(extent_width - 1.0);
+        let origin_y = viewport.y.min(extent_height - 1.0);
+        return Ok(RenderViewport {
+            origin_x,
+            origin_y,
+            width: viewport.width.min(extent_width - origin_x).max(1.0),
+            height: viewport.height.min(extent_height - origin_y).max(1.0),
+            znear: viewport.near,
+            zfar: viewport.far,
+        });
     }
     Ok(RenderViewport {
         origin_x: viewport.x,
@@ -15464,10 +15509,20 @@ fn validate_scissor(
         .y
         .checked_add(scissor.height)
         .ok_or(MetalError::InvalidArg("scissor Y extent overflows u32"))?;
-    if end_x > width || end_y > height {
-        return Err(MetalError::InvalidArg(
-            "scissor exceeds the render pass attachment extent",
-        ));
+    // Same rule as the viewport: D3D12 clips a scissor at the render target,
+    // Metal refuses the pass. Clip and keep a nonzero rectangle.
+    let extent_width = width.max(1);
+    let extent_height = height.max(1);
+    if end_x > extent_width || end_y > extent_height {
+        note_viewport_clamped();
+        let x = scissor.x.min(extent_width - 1);
+        let y = scissor.y.min(extent_height - 1);
+        return Ok(RenderScissorRect {
+            x,
+            y,
+            width: scissor.width.min(extent_width - x).max(1),
+            height: scissor.height.min(extent_height - y).max(1),
+        });
     }
     Ok(RenderScissorRect {
         x: scissor.x,
