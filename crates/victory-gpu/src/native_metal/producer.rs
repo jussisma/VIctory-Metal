@@ -4656,10 +4656,7 @@ impl MetalProducer {
     /// executes between `BeginRenderPass` and the matching `EndRenderPass`.
     /// `SetMeshPipeline` is emitted before it unless it is already current.
     ///
-    /// The host drops its graphics pipeline selection at `SetMeshPipeline`, so
-    /// the dirty pipeline is flagged here and a following draw re-emits
-    /// `SetGraphicsPipeline` into the same pass. A pass already open for other
-    /// draws is joined, not split.
+    /// A following draw reselects its graphics pipeline before emitting its state.
     pub fn execute_indirect_dispatch_mesh(
         &mut self,
         pipeline_id: u64,
@@ -4672,20 +4669,7 @@ impl MetalProducer {
             });
         }
         self.open_pass("ExecuteIndirect(mesh)")?;
-        // Reserve the whole mesh group. A split reopens the pass and re-dirties
-        // it, so the continuation first restores the encoder state an earlier
-        // draw in the sealed submission had emitted.
-        let split = self.make_room(2)?;
-        if split && self.dirty.any() {
-            self.flush_graphics_state(2)?;
-        }
-        if self.emitted_mesh_pipeline != Some(pipeline_id) {
-            self.push(CommandV3::SetMeshPipeline(PipelineRef { pipeline_id }))?;
-            self.emitted_mesh_pipeline = Some(pipeline_id);
-        }
-        // The host drops its graphics pipeline selection at `SetMeshPipeline`:
-        // a following draw must re-emit `SetGraphicsPipeline` in this pass.
-        self.dirty.pipeline = true;
+        self.flush_render_state(1, Some(pipeline_id))?;
         self.push(CommandV3::ExecuteIndirectDispatchMesh(
             ExecuteIndirectDispatchMesh {
                 pipeline_id,
@@ -4860,35 +4844,7 @@ impl MetalProducer {
             return Err(ProducerError::MissingPipeline { stage: "mesh" });
         };
         self.open_pass("DispatchMesh")?;
-        // Build the whole mesh group first and reserve it, so a split can only
-        // happen before the group: the continuation reopens the pass and
-        // restores its encoder state (drawn earlier in the sealed submission)
-        // before the mesh pipeline/constants and the dispatch are emitted.
-        let constants = self
-            .staged_constants_commands(RootSignatureStage::Graphics)?
-            .unwrap_or_default();
-        let tables = self.staged_tables(RootSignatureStage::Graphics)?;
-        let needed = constants
-            .len()
-            .saturating_add(tables.len())
-            .saturating_add(2); // mesh pipeline (restated after a split) + dispatch
-        let split = self.make_room(needed)?;
-        if split && self.dirty.any() {
-            self.flush_graphics_state(needed)?;
-        }
-        if self.emitted_mesh_pipeline != Some(pipeline_id) {
-            self.push(CommandV3::SetMeshPipeline(PipelineRef { pipeline_id }))?;
-            self.emitted_mesh_pipeline = Some(pipeline_id);
-        }
-        for command in constants {
-            self.push(CommandV3::SetRootConstants(command))?;
-        }
-        for table in tables {
-            self.push(CommandV3::SetDescriptorTable(table))?;
-        }
-        // The host drops its graphics pipeline selection at `SetMeshPipeline`:
-        // a following draw must re-emit `SetGraphicsPipeline`.
-        self.dirty.pipeline = true;
+        self.flush_render_state(1, Some(pipeline_id))?;
         self.push(CommandV3::DispatchMesh(DispatchMesh {
             pipeline_id,
             group_counts: [x, y, z],
@@ -5789,6 +5745,14 @@ impl MetalProducer {
     /// the wire; here they are the *graphics* root arguments, and only a
     /// dispatch's own preamble carries the compute ones.
     fn flush_graphics_state(&mut self, work: usize) -> Result<(), ProducerError> {
+        self.flush_render_state(work, None)
+    }
+
+    fn flush_render_state(
+        &mut self,
+        work: usize,
+        mesh_pipeline: Option<u64>,
+    ) -> Result<(), ProducerError> {
         if !self.pass_open {
             // Unreachable from the recording entry points: they open the pass
             // before lowering. Refuse instead of emitting encoder state that
@@ -5799,8 +5763,13 @@ impl MetalProducer {
                 OP_BEGIN_RENDER_PASS,
             ));
         }
-        if !self.dirty.any() {
-            return Ok(());
+        let switch_family = self.emitted_mesh_pipeline != mesh_pipeline;
+        if !self.dirty.any() && !switch_family {
+            self.make_room(work)?;
+            // A continuation re-dirties state even when this pass was clean.
+            if !self.dirty.any() {
+                return Ok(());
+            }
         }
         // Reserve an upper bound for the whole state batch and for the `work`
         // commands the caller records after it. `make_room` also reserves the
@@ -5811,16 +5780,20 @@ impl MetalProducer {
         // layout and root bindings, neither of which `make_room`/a split
         // changes, so the same vector is both the reservation count and the
         // emitted commands.
-        let emit_tables = self.dirty.pipeline || self.dirty.user_data;
-        let heap_tables = if emit_tables {
+        let emit_tables = self.dirty.pipeline || self.dirty.user_data || switch_family;
+        let mut heap_tables = if emit_tables {
             self.staged_tables(RootSignatureStage::Graphics)?
         } else {
             Vec::new()
         };
+        let pipeline_slots = usize::from(mesh_pipeline.is_some() && self.graphics.pipeline.is_none());
         let count = graphics_state_count(&self.graphics, &self.root_constant_blocks)
-            .saturating_add(heap_tables.len())
+            .saturating_add(pipeline_slots)
             .saturating_add(work);
-        self.make_room(count)?;
+        if self.make_room(count.saturating_add(heap_tables.len()))? && !emit_tables {
+            heap_tables = self.staged_tables(RootSignatureStage::Graphics)?;
+            self.make_room(count.saturating_add(heap_tables.len()))?;
+        }
         // A split re-dirties every state field; take the dirty set only after
         // the reservation so the continuation re-emits what it needs.
         let dirty = std::mem::take(&mut self.dirty);
@@ -5840,13 +5813,17 @@ impl MetalProducer {
             self.commands
                 .push(CommandV3::SetPrimitiveTopology(topology));
         }
-        if dirty.pipeline
+        if let Some(pipeline_id) = mesh_pipeline {
+            if self.emitted_mesh_pipeline != mesh_pipeline {
+                self.commands
+                    .push(CommandV3::SetMeshPipeline(PipelineRef { pipeline_id }));
+                self.emitted_mesh_pipeline = mesh_pipeline;
+            }
+        } else if (dirty.pipeline || switch_family)
             && let Some(pipeline_id) = self.graphics.pipeline
         {
             self.commands
                 .push(CommandV3::SetGraphicsPipeline(PipelineRef { pipeline_id }));
-            // The host drops its mesh pipeline selection at
-            // `SetGraphicsPipeline`: a following mesh dispatch must re-emit it.
             self.emitted_mesh_pipeline = None;
         }
         if dirty.vertex_buffers {
@@ -5879,6 +5856,7 @@ impl MetalProducer {
         }
         if dirty.user_data
             || dirty.pipeline
+            || (switch_family && (mesh_pipeline.is_none() || self.graphics.stage_user_data.is_some()))
             || dirty.all_constants
             || !dirty.constants.is_empty()
         {
@@ -7185,6 +7163,48 @@ mod tests {
         }
         #[cfg(target_os = "macos")]
         assert_host_planner_accepts(&submission.commands);
+    }
+
+    #[test]
+    fn indirect_mesh_binds_its_user_data_after_selecting_the_mesh_pipeline() {
+        let mut producer = drawable(0xc68);
+        producer.set_mesh_pipeline(0xc682).unwrap();
+        producer.bind_stage_user_data(
+            RootSignatureStage::Graphics,
+            Arc::from(vec![StageUserData {
+                stage: UserDataStage::Mesh,
+                dwords: 1,
+                entries: Vec::new(),
+                title_memory: false,
+                tables: Vec::new(),
+            }]),
+        );
+        producer
+            .execute_indirect_dispatch_mesh(
+                0xc682,
+                IndirectArguments {
+                    allocation_id: 0xc685,
+                    generation: 1,
+                    offset: 0,
+                    max_count: 1,
+                    count: None,
+                },
+            )
+            .unwrap();
+        let submission = producer.flush().unwrap();
+        let commands = &submission.commands;
+        assert!(!commands.iter().any(|command| matches!(command, CommandV3::SetGraphicsPipeline(_))));
+        let state_then_dispatch = commands.windows(3).any(|commands| {
+            matches!(
+                commands,
+                [
+                    CommandV3::SetMeshPipeline(PipelineRef { pipeline_id: 0xc682 }),
+                    CommandV3::SetRootConstants(constants),
+                    CommandV3::ExecuteIndirectDispatchMesh(_),
+                ] if constants.slot == UserDataStage::Mesh as u16
+            )
+        });
+        assert!(state_then_dispatch);
     }
 
     /// An indirect mesh dispatch into an already open pass joins it: no second

@@ -862,13 +862,17 @@ impl RootSignatureLayout {
 
     /// Finds the stage-local translated USER_DATA block and its physical slot.
     pub(crate) fn user_data_parameter(&self) -> Option<(usize, &RootParameter)> {
-        let mut matching = self.parameters.iter().enumerate().filter(|(_, parameter)| {
+        let mut matching = self.user_data_parameters();
+        let parameter = matching.next()?;
+        matching.next().is_none().then_some(parameter)
+    }
+
+    pub(crate) fn user_data_parameters(&self) -> impl Iterator<Item = (usize, &RootParameter)> {
+        self.parameters.iter().enumerate().filter(|(_, parameter)| {
             parameter.kind() == RootParameterKind::Constants
                 && parameter.space() == victory_shader::emit::USER_DATA_SPACE
                 && parameter.register() == 0
-        });
-        let parameter = matching.next()?;
-        matching.next().is_none().then_some(parameter)
+        })
     }
 
     /// One parameter by flattened index.

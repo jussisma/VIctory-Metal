@@ -11574,7 +11574,7 @@ fn root_constants_overrun_refusal(domain: RootDomain) -> &'static str {
 /// The wire command carries no offset: the guest's plan records it. `0` (and a
 /// submission with no plan entry) is the whole-block write.
 fn planned_constants_offset(plan: Option<&RootParameterPlan>, wire_slot: u16) -> u32 {
-    plan.and_then(|plan| plan.entry(wire_slot))
+    plan.and_then(|plan| root_command_plan_entry(plan, wire_slot, PlanArgumentKind::Constants))
         .filter(|entry| entry.kind == PlanArgumentKind::Constants)
         .map_or(0, |entry| entry.offset)
 }
@@ -11611,14 +11611,21 @@ fn stage_user_data_slot(
         ),
         RootDomain::Graphics => matches!(stage, ShaderStage::Vertex | ShaderStage::Fragment),
     };
-    let parameter = valid_domain
-        .then(|| abi.layout(stage))
-        .flatten()
-        .and_then(RootSignatureLayout::user_data_parameter)
-        .map(|(_, parameter)| parameter)
-        .ok_or(MetalError::InvalidArg(
-            "stage USER_DATA has no unique reflected parameter",
-        ))?;
+    if !valid_domain {
+        return Err(MetalError::InvalidArg(
+            "stage USER_DATA does not match the active pipeline family",
+        ));
+    }
+    let layout = abi.layout(stage).ok_or(MetalError::InvalidArg(
+        "stage USER_DATA has no reflected stage layout",
+    ))?;
+    let Some((_, parameter)) = layout.user_data_parameter() else {
+        return Err(MetalError::InvalidArg(if layout.user_data_parameters().next().is_some() {
+            "stage USER_DATA has multiple reflected parameters"
+        } else {
+            "stage USER_DATA is absent from the reflected layout"
+        }));
+    };
     if bytes.len() != parameter.size() {
         return Err(MetalError::InvalidArg(
             "stage USER_DATA size disagrees with reflection",
@@ -12839,6 +12846,17 @@ pub fn reset_dynamic_slot_rows() {
     dynamic_slot_census::reset();
 }
 
+fn root_command_plan_entry(
+    plan: &RootParameterPlan,
+    wire_slot: u16,
+    kind: PlanArgumentKind,
+) -> Option<&RootPlanEntry> {
+    plan.entries()
+        .iter()
+        .find(|entry| entry.root_parameter == wire_slot && entry.kind == kind)
+        .or_else(|| plan.entry(wire_slot))
+}
+
 /// Resolves the wire root-parameter slot `wire_slot` of `site` against the
 /// selected pipeline.
 ///
@@ -12862,7 +12880,7 @@ fn resolve_wire_root_argument(
     wire_slot: u16,
     site: RootArgumentSite,
 ) -> Result<RootParameterSlot, PrepareAbort> {
-    if let Some(entry) = plan.and_then(|plan| plan.entry(wire_slot)) {
+    if let Some(entry) = plan.and_then(|plan| root_command_plan_entry(plan, wire_slot, site.kind)) {
         return planned_root_parameter(transport, abi, entry, pipeline_id, wire_slot, site);
     }
     // Without a plan entry, a translated parameter is still derivable from the
@@ -15053,7 +15071,7 @@ fn root_view_undeclared(
     plan: Option<&RootParameterPlan>,
     wire_slot: u16,
 ) -> bool {
-    plan.and_then(|plan| plan.entry(wire_slot)).is_some_and(|entry| {
+    plan.and_then(|plan| root_command_plan_entry(plan, wire_slot, PlanArgumentKind::RootView)).is_some_and(|entry| {
         entry.kind == PlanArgumentKind::RootView
             && resolve_planned_argument(abi, entry, wire_slot, PlanArgumentKind::RootView)
                 == PlannedArgument::Unresolved
@@ -24043,6 +24061,27 @@ fn query_device_info(device: &ObjcObject) -> VmDeviceInfo {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn root_view_lookup_prefers_the_plan_entry_for_its_opcode() {
+        use super::{PlanArgumentKind, RootParameterPlan, RootPlanEntry, root_command_plan_entry};
+        let table = RootPlanEntry {
+            root_parameter: 2,
+            space: 1,
+            register: 2,
+            kind: PlanArgumentKind::DescriptorTable,
+            offset: 0,
+            size: 1,
+        };
+        let view = RootPlanEntry {
+            kind: PlanArgumentKind::RootView,
+            size: 256,
+            ..table
+        };
+        let plan = RootParameterPlan::from_entries(vec![table, view]).unwrap();
+        assert_eq!(root_command_plan_entry(&plan, 2, PlanArgumentKind::RootView), Some(&view));
+        assert_eq!(root_command_plan_entry(&plan, 2, PlanArgumentKind::DescriptorTable), Some(&table));
+    }
 
     #[test]
     fn attachment_extent_uses_selected_mip_in_each_dimension() {

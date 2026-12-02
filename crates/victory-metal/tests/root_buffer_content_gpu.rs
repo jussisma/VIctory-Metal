@@ -44,6 +44,7 @@ use victory_metal::macos::device::{DirectMetalTransport, PipelineAbi};
 use victory_metal::macos::draw_probe;
 use victory_metal::macos::registry::{PipelineStage, PipelineState, TextureFormat};
 use victory_metal::macos::trace;
+use victory_metal::root_arguments::{PlanArgumentKind, RootParameterPlan, RootPlanEntry};
 use victory_metal::wire::ReplyStatus;
 use victory_metal::wire_v3::{
     BeginRenderPass, ColorAttachment, CommandV3, DrawIndexedState, IndexBufferBinding, IndexFormat,
@@ -592,12 +593,27 @@ fn a_read_root_cbv_carries_the_guest_pack_into_the_vertex_stage() {
     );
 
     eprintln!("case A step: submitting the read draw at the view's own offset");
-    let stats = submit(
-        &fixture,
-        draw_indexed_over(
+    let view = RootPlanEntry {
+        root_parameter: 2,
+        space: 0,
+        kind: PlanArgumentKind::RootView,
+        register: 0,
+        offset: 0,
+        size: CORNER_BYTES as u32,
+    };
+    let table = RootPlanEntry {
+        kind: PlanArgumentKind::DescriptorTable,
+        size: 1,
+        ..view
+    };
+    let plan = RootParameterPlan::from_entries(vec![table, view]).expect("mixed-slot root plan");
+    let submission = SubmissionV3 {
+        sequence: 701,
+        list: None,
+        commands: draw_indexed_over(
             &index_buffer,
             RootBufferView {
-                slot: 0,
+                slot: 2,
                 allocation_id: 0x7200,
                 generation: 1,
                 offset: VIEW_OFFSET,
@@ -605,9 +621,13 @@ fn a_read_root_cbv_carries_the_guest_pack_into_the_vertex_stage() {
             },
             READ_HANDLE,
         ),
-        701,
-        &allocations,
-    );
+    };
+    let (reply, stats) = fixture
+        .transport
+        .submit_v3_with_stats_and_plan(&submission, &allocations, Some(&plan))
+        .expect("the root view binds despite the preceding table plan entry");
+    assert_eq!(reply.status, ReplyStatus::Ok);
+    fixture.transport.wait_for_gpu().expect("GPU completes");
     assert_eq!(stats.render_encoders, 1, "the indexed draw encoded");
 
     eprintln!("case A step: read draw submitted; reading the target");
@@ -630,7 +650,7 @@ fn a_read_root_cbv_carries_the_guest_pack_into_the_vertex_stage() {
     // outside this task's write set); its value is printed, never pinned, so
     // the proof does not encode the defect.
     eprintln!(
-        "case A: root_parameter=0 kind=cbv space=0 register=0 wire_slot=0 \
+        "case A: root_parameter=2 kind=cbv space=0 register=0 wire_slot=2 \
          stage=vertex stage_mask=1 allocation_length={PAGE_BYTES} \
          state={state} root_view_nonzero_bytes={at_offset} \
          view_offset={VIEW_OFFSET} allocation_prefix_nonzero={at_prefix} \
