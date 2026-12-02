@@ -9589,6 +9589,10 @@ struct PendingHeapSlice {
     reset: bool,
     stages: u16,
     sampler: bool,
+    /// C70D: this slice covers the title's whole recorded heap, which the
+    /// converted MSL indexes from entry 0 (`createHandleFromHeap`), so its
+    /// bytes are placed at heap index 0 instead of at a translated root slot.
+    whole: bool,
     bytes: Vec<u8>,
     resources: Vec<(objc::Id, usize)>,
     sampled_textures: Vec<usize>,
@@ -9621,6 +9625,7 @@ impl PendingHeapSlice {
             reset: table.base_register & crate::wire_v3::TRANSLATED_HEAP_RESET != 0,
             stages,
             sampler,
+            whole: false,
             bytes: Vec::with_capacity(table.bindings.len() * TEXTURE_DESCRIPTOR_BYTES),
             resources: Vec::new(),
             sampled_textures: Vec::new(),
@@ -9663,6 +9668,428 @@ impl PendingHeapSlice {
     }
 }
 
+// ----- C70D: the title's whole descriptor heap as an argument buffer ---------
+//
+// The converted MSL of a bindless shader reads a descriptor straight out of the
+// implicit heap argument buffer at Metal `buffer(0)`/`buffer(1)`:
+//
+// ```text
+// %entry = getelementptr i8, i8* <buffer(0)>, i64 index * 24
+// %address = load <T> addrspace(1)*, <T> addrspace(1)** %entry, align 8
+// ```
+//
+// So entry `i` must be the descriptor at title heap index `i`. The guest records
+// the heap's identity, geometry and backing allocation in
+// `DescriptorHeapRefV3`; this block reads those slots out of the registered
+// allocation and converts each into the converter's 24-byte entry, exactly the
+// element `PendingHeapSlice` already carries for a translated table.
+//
+// A slot can hold one of three things:
+//
+// * raw console (RDNA 2) descriptor bytes the title wrote itself, which carry
+//   the resource address and are decoded here;
+// * a runtime view-registry record `[tag, index, generation]`, which names a
+//   view only the guest's registry can resolve, so it is counted as
+//   `guest_record` rather than guessed;
+// * zeros, a legal null slot that stays zero.
+//
+// Buffer addresses are guest virtual addresses. The host can name a buffer only
+// when the address falls inside the heap's own allocation (the descriptors and
+// the data share one backing) or when it is a registered texture handle; any
+// other address is counted `guest_buffer`, never silently turned into a host
+// address the GPU would fault on.
+
+/// Size and stride of one RDNA 2 view (image or buffer) descriptor.
+const RDNA2_VIEW_DESCRIPTOR_BYTES: usize = 32;
+/// Size and stride of one RDNA 2 sampler descriptor.
+const RDNA2_SAMPLER_DESCRIPTOR_BYTES: usize = 16;
+/// Tag the guest runtime writes into a slot it owns (`b"vVIE"` little-endian).
+const GUEST_DESCRIPTOR_RECORD_TAG: u32 = u32::from_le_bytes(*b"vVIE");
+/// Upper bound on one whole-heap argument buffer (2^16 entries, 1.5 MiB).
+///
+/// A heap past this is counted `over_cap` and keeps the empty bind rather than
+/// allocating an argument buffer large enough to stall or exhaust the frame;
+/// the measured world heaps are well below it.
+const MAX_WHOLE_HEAP_DESCRIPTORS: usize = 1 << 16;
+/// First RDNA 2 image descriptor `TYPE`; 8..=15 are images.
+const RDNA2_IMAGE_TYPE_FIRST: u32 = 8;
+/// Last RDNA 2 image descriptor `TYPE`.
+const RDNA2_IMAGE_TYPE_LAST: u32 = 15;
+
+/// Stable, disjoint namespace for sampler states built from raw S# words.
+const WHOLE_HEAP_SAMPLER_TAG: u64 = 0x5348_0000_0000_0000;
+
+/// One decoded heap slot.
+enum WholeHeapSlot {
+    /// A legal null descriptor.
+    Empty,
+    /// A guest view-registry record the host cannot resolve.
+    Record,
+    /// A raw buffer descriptor: guest address and byte length.
+    Buffer { address: u64, length: u64 },
+    /// A registered host texture.
+    Texture(objc::Id),
+    /// A sampler state decoded from the raw S#.
+    Sampler(SamplerDesc),
+    /// A slot this decoder cannot express, with its bounded class.
+    Unresolved(&'static str),
+}
+
+/// Reads `N` little-endian words out of one heap slot.
+fn heap_slot_words<const N: usize>(slot: &[u8]) -> [u32; N] {
+    let mut words = [0u32; N];
+    for (index, chunk) in slot.chunks_exact(4).take(N).enumerate() {
+        words[index] = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+    }
+    words
+}
+
+/// Maps one GFX10 address code to `MTLSamplerAddressMode`.
+fn whole_heap_address_mode(code: u32) -> Option<usize> {
+    Some(match code {
+        0 => 2,     // WRAP -> repeat
+        1 => 3,     // MIRROR -> mirrorRepeat
+        2 | 4 => 0, // CLAMP -> clampToEdge
+        5 => 1,     // MIRROR_ONCE -> mirrorClampToEdge
+        6 => 4,     // BORDER -> clampToZero
+        _ => return None,
+    })
+}
+
+/// Decodes one raw RDNA 2 view-heap descriptor (`32` bytes).
+fn decode_view_heap_slot(slot: &[u8], state: &DeviceState) -> WholeHeapSlot {
+    let words: [u32; 8] = heap_slot_words(slot);
+    if words.iter().all(|&word| word == 0) {
+        return WholeHeapSlot::Empty;
+    }
+    if words[0] == GUEST_DESCRIPTOR_RECORD_TAG {
+        return WholeHeapSlot::Record;
+    }
+    let kind = words[3] >> 28;
+    if (RDNA2_IMAGE_TYPE_FIRST..=RDNA2_IMAGE_TYPE_LAST).contains(&kind) {
+        // BASE_ADDRESS is in 256-byte units, bits 39:8. The guest's texture
+        // handle is the resource's guest memory base, so it resolves through
+        // the ADR-013 registry exactly like a table texture entry.
+        let address = (u64::from(words[0]) | (u64::from(words[1] & 0xFF) << 32)) << 8;
+        if address == 0 {
+            return WholeHeapSlot::Unresolved("guest_texture");
+        }
+        return match resolve_registered_texture(state, address) {
+            Some(texture) => WholeHeapSlot::Texture(texture),
+            None => WholeHeapSlot::Unresolved("guest_texture"),
+        };
+    }
+    let address = u64::from(words[0]) | (u64::from(words[1] & 0xFFFF) << 32);
+    let stride = u64::from((words[1] >> 16) & 0x3FFF);
+    let records = u64::from(words[2]);
+    let length = if stride == 0 {
+        records
+    } else {
+        stride.saturating_mul(records)
+    };
+    if address == 0 || length == 0 {
+        return WholeHeapSlot::Unresolved("guest_buffer");
+    }
+    WholeHeapSlot::Buffer { address, length }
+}
+
+/// Decodes one raw RDNA 2 sampler-heap descriptor (`16` bytes).
+fn decode_sampler_heap_slot(slot: &[u8]) -> WholeHeapSlot {
+    let words: [u32; 4] = heap_slot_words(slot);
+    if words.iter().all(|&word| word == 0) {
+        return WholeHeapSlot::Empty;
+    }
+    // `[14:12]` is the depth-compare function: a comparison sampler has no
+    // shape in the host's reduced `MTLSamplerState`.
+    if (words[0] >> 12) & 7 != 0 {
+        return WholeHeapSlot::Unresolved("sampler_shape");
+    }
+    let (Some(s_address_mode), Some(t_address_mode), Some(r_address_mode)) = (
+        whole_heap_address_mode(words[0] & 7),
+        whole_heap_address_mode((words[0] >> 3) & 7),
+        whole_heap_address_mode((words[0] >> 6) & 7),
+    ) else {
+        return WholeHeapSlot::Unresolved("sampler_shape");
+    };
+    // MAG/MIN filter: 1 (bilinear) and 3 (anisotropic linear) are linear.
+    let mag_filter = usize::from(((words[2] >> 20) & 3) & 1 == 1);
+    let min_filter = usize::from(((words[2] >> 22) & 3) & 1 == 1);
+    WholeHeapSlot::Sampler(SamplerDesc {
+        min_filter,
+        mag_filter,
+        s_address_mode,
+        t_address_mode,
+        r_address_mode,
+    })
+}
+
+/// Content identity of one decoded sampler, disjoint from wire sampler handles.
+fn whole_heap_sampler_id(words: &[u32; 4]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for word in words {
+        hash ^= u64::from(*word);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    WHOLE_HEAP_SAMPLER_TAG | (hash & 0x0000_FFFF_FFFF_FFFF)
+}
+
+/// Creates one `MTLSamplerState` for a raw sampler decoded from a heap.
+fn new_whole_heap_sampler(device: objc::Id, desc: SamplerDesc) -> Result<ObjcObject, MetalError> {
+    let class = objc::class(c"MTLSamplerDescriptor");
+    if class.is_null() {
+        return Err(MetalError::NotSupported(
+            "MTLSamplerDescriptor class is unavailable",
+        ));
+    }
+    let descriptor =
+        ObjcObject::from_retained(unsafe { objc::msg_send_id_0(class, objc::sel(c"new")) })
+            .ok_or_else(|| {
+                MetalError::InternalError("sampler descriptor creation returned null".to_string())
+            })?;
+    let raw = descriptor.as_raw();
+    // SAFETY: `raw` is a live `MTLSamplerDescriptor` and every selector takes the
+    // documented `NSUInteger` argument.
+    unsafe {
+        objc::msg_send_void_usize(raw, objc::sel(c"setMinFilter:"), desc.min_filter);
+        objc::msg_send_void_usize(raw, objc::sel(c"setMagFilter:"), desc.mag_filter);
+        objc::msg_send_void_usize(raw, objc::sel(c"setMipFilter:"), 1);
+        objc::msg_send_void_usize(raw, objc::sel(c"setSAddressMode:"), desc.s_address_mode);
+        objc::msg_send_void_usize(raw, objc::sel(c"setTAddressMode:"), desc.t_address_mode);
+        objc::msg_send_void_usize(raw, objc::sel(c"setRAddressMode:"), desc.r_address_mode);
+        objc::msg_send_void_u8(raw, objc::sel(c"setSupportArgumentBuffers:"), 1);
+    }
+    // SAFETY: `device` and `raw` are live; the returned state is retained.
+    ObjcObject::from_retained(unsafe {
+        objc::msg_send_id_1(device, objc::sel(c"newSamplerStateWithDescriptor:"), raw)
+    })
+    .ok_or_else(|| MetalError::InternalError("sampler state creation returned null".to_string()))
+}
+
+/// Whether a role's whole recorded heap should become its argument buffer.
+///
+/// The per-table path owns a role it already fills (rule 3 of C70D): a heap the
+/// submission fills per table is never replaced by the whole-heap form. Only an
+/// active recorded heap the table path left empty is converted.
+fn should_build_whole_heap(has_slices: bool, declares_heap: bool, heap_active: bool) -> bool {
+    !has_slices && declares_heap && heap_active
+}
+
+/// Writes one converted 24-byte address/texture/sampler entry.
+fn write_whole_heap_entry(out: &mut Vec<u8>, first: u64, second: u64, third: u64) {
+    out.extend_from_slice(&first.to_le_bytes());
+    out.extend_from_slice(&second.to_le_bytes());
+    out.extend_from_slice(&third.to_le_bytes());
+}
+
+impl PendingHeapSlice {
+    /// Builds the whole-heap slice from the recorded heap geometry (C70D).
+    ///
+    /// The backing allocation is resolved through the session's own allocation
+    /// registry (the same one every wire buffer range uses), `count` slots of
+    /// `stride` bytes are read from `offset`, and each slot becomes one 24-byte
+    /// converter entry. Returns the bounded class when the heap cannot be read
+    /// at all; an individual undecodable slot keeps its index as a zero entry
+    /// and is counted, never dropped.
+    fn from_whole_heap(
+        state: &mut DeviceState,
+        device: objc::Id,
+        allocations: &HashMap<(u64, u32), VmBufferId>,
+        heap: &crate::wire_v3::DescriptorHeapRefV3,
+        sampler: bool,
+        stage: ShaderStage,
+    ) -> Result<(Self, usize), &'static str> {
+        if !heap.active {
+            return Err("inactive");
+        }
+        let expected = if sampler {
+            RDNA2_SAMPLER_DESCRIPTOR_BYTES
+        } else {
+            RDNA2_VIEW_DESCRIPTOR_BYTES
+        };
+        let stride = usize::try_from(heap.stride).map_err(|_| "bad_geometry")?;
+        if stride < expected {
+            return Err("bad_geometry");
+        }
+        let count = usize::try_from(heap.count).map_err(|_| "bad_geometry")?;
+        if count == 0 {
+            return Err("bad_geometry");
+        }
+        if count > MAX_WHOLE_HEAP_DESCRIPTORS {
+            return Err("over_cap");
+        }
+        let Some(vm) = allocations
+            .get(&(heap.allocation_id, heap.generation))
+            .copied()
+        else {
+            return Err("no_allocation");
+        };
+        let Some((buffer, buffer_len)) = state
+            .buffers
+            .get(&vm.0)
+            .map(|known| (known.buffer.as_raw(), known.len))
+        else {
+            return Err("no_allocation");
+        };
+        let offset = usize::try_from(heap.offset).map_err(|_| "bad_geometry")?;
+        let length = count.checked_mul(stride).ok_or("over_cap")?;
+        let Some(raw) = copy_readable_bytes(buffer, offset, length) else {
+            return Err("not_shared");
+        };
+
+        let mut bytes = Vec::with_capacity(count * TEXTURE_DESCRIPTOR_BYTES);
+        // One `useResource:` target per distinct resource the entries name.
+        let mut resources: Vec<objc::Id> = Vec::new();
+        let mut seen_resources: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        let mut seen_sampled: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        let mut sampled_textures: Vec<usize> = Vec::new();
+        let mut resolved = 0usize;
+        let mut classes: [usize; 8] = [0; 8];
+        let class_slot = |class: &'static str| {
+            crate::macos::bindings::HEAP_UNRESOLVED_CLASSES
+                .iter()
+                .position(|known| *known == class)
+        };
+        // A raw buffer descriptor names a guest address. The host can name it
+        // only when it lies in the heap's own registered backing (descriptors
+        // and data share one allocation) or when it is a registered texture
+        // handle; the backing is bounded by the allocation's real length, not
+        // by the descriptor array's extent.
+        let backing_len = u64::try_from(buffer_len).unwrap_or(u64::MAX);
+        for index in 0..count {
+            let start = index * stride;
+            let slot = &raw[start..start + stride];
+            if sampler {
+                match decode_sampler_heap_slot(slot) {
+                    WholeHeapSlot::Empty => write_whole_heap_entry(&mut bytes, 0, 0, 0),
+                    WholeHeapSlot::Sampler(desc) => {
+                        let words: [u32; 4] = heap_slot_words(slot);
+                        let id = whole_heap_sampler_id(&words);
+                        if !state.samplers.contains_key(&id) {
+                            let state_object = match new_whole_heap_sampler(device, desc) {
+                                Ok(object) => object,
+                                Err(_) => {
+                                    if let Some(slot) = class_slot("sampler_shape") {
+                                        classes[slot] += 1;
+                                    }
+                                    write_whole_heap_entry(&mut bytes, 0, 0, 0);
+                                    continue;
+                                }
+                            };
+                            state.samplers.insert(id, state_object);
+                        }
+                        write_whole_heap_entry(&mut bytes, id, 0, 0);
+                        resolved += 1;
+                    }
+                    WholeHeapSlot::Unresolved(class) => {
+                        if let Some(slot) = class_slot(class) {
+                            classes[slot] += 1;
+                        }
+                        write_whole_heap_entry(&mut bytes, 0, 0, 0);
+                    }
+                    _ => {
+                        if let Some(slot) = class_slot("sampler_shape") {
+                            classes[slot] += 1;
+                        }
+                        write_whole_heap_entry(&mut bytes, 0, 0, 0);
+                    }
+                }
+                continue;
+            }
+            match decode_view_heap_slot(slot, state) {
+                WholeHeapSlot::Empty => write_whole_heap_entry(&mut bytes, 0, 0, 0),
+                WholeHeapSlot::Record => {
+                    if let Some(slot) = class_slot("guest_record") {
+                        classes[slot] += 1;
+                    }
+                    write_whole_heap_entry(&mut bytes, 0, 0, 0);
+                }
+                WholeHeapSlot::Texture(texture) => {
+                    let id = resource_gpu_id(texture);
+                    write_whole_heap_entry(&mut bytes, id, id, 0);
+                    if seen_resources.insert(texture as usize) {
+                        resources.push(texture);
+                    }
+                    if seen_sampled.insert(texture as usize) {
+                        sampled_textures.push(texture as usize);
+                    }
+                    resolved += 1;
+                }
+                WholeHeapSlot::Buffer { address, length } => {
+                    // The only guest address the host can name without the
+                    // guest's VA map is one inside the heap's own backing.
+                    let in_heap = address >= heap.gpu_base
+                        && (address - heap.gpu_base)
+                            .checked_add(length)
+                            .is_some_and(|end| end <= backing_len);
+                    if in_heap {
+                        let host =
+                            buffer_gpu_address(buffer).saturating_add(address - heap.gpu_base);
+                        write_whole_heap_entry(
+                            &mut bytes,
+                            host,
+                            0,
+                            length.min(u64::from(u32::MAX)),
+                        );
+                        if seen_resources.insert(buffer as usize) {
+                            resources.push(buffer);
+                        }
+                        resolved += 1;
+                    } else {
+                        if let Some(slot) = class_slot("guest_buffer") {
+                            classes[slot] += 1;
+                        }
+                        write_whole_heap_entry(&mut bytes, 0, 0, 0);
+                    }
+                }
+                WholeHeapSlot::Sampler(_) => {
+                    if let Some(slot) = class_slot("guest_buffer") {
+                        classes[slot] += 1;
+                    }
+                    write_whole_heap_entry(&mut bytes, 0, 0, 0);
+                }
+                WholeHeapSlot::Unresolved(class) => {
+                    if let Some(slot) = class_slot(class) {
+                        classes[slot] += 1;
+                    }
+                    write_whole_heap_entry(&mut bytes, 0, 0, 0);
+                }
+            }
+        }
+
+        let kind = if sampler {
+            crate::macos::bindings::HEAP_KIND_SAMPLER
+        } else {
+            crate::macos::bindings::HEAP_KIND_RESOURCE
+        };
+        for (slot, class) in crate::macos::bindings::HEAP_UNRESOLVED_CLASSES
+            .iter()
+            .enumerate()
+        {
+            let count = classes[slot] as u64;
+            if count != 0 {
+                crate::macos::bindings::note_heap_unresolved_count(kind, class, count);
+            }
+        }
+        Ok((
+            Self {
+                slot: 0,
+                first_entry: 0,
+                reset: false,
+                stages: stage.user_data_mask(),
+                sampler,
+                whole: true,
+                bytes,
+                resources: resources
+                    .into_iter()
+                    .map(|resource| (resource, MTL_RESOURCE_USAGE_READ))
+                    .collect(),
+                sampled_textures,
+            },
+            resolved,
+        ))
+    }
+}
+
 fn translated_heap_buffer(
     device: objc::Id,
     slices: &[&PendingHeapSlice],
@@ -9673,9 +10100,15 @@ fn translated_heap_buffer(
         return Ok(title.and_then(|binding| retain_object(binding.heap)));
     }
     let offset = |slice: &PendingHeapSlice| {
-        (crate::wire_v3::translated_heap_index(slice.slot, title_memory) as usize
-            + usize::from(slice.first_entry))
-            * TEXTURE_DESCRIPTOR_BYTES
+        if slice.whole {
+            // C70D: the whole-heap form is the array the converted MSL indexes
+            // directly (`entry i` at `i * 24`), so it starts at heap index 0.
+            0
+        } else {
+            (crate::wire_v3::translated_heap_index(slice.slot, title_memory) as usize
+                + usize::from(slice.first_entry))
+                * TEXTURE_DESCRIPTOR_BYTES
+        }
     };
     let end = slices
         .iter()
@@ -9718,9 +10151,11 @@ struct AbiPending {
     ///
     /// The heaps are D3D12 list state, not encoder state: the guest names both
     /// heaps and the host uses that identity to decide whether a shader-declared
-    /// heap argument buffer is expected on this encode. The table contents
-    /// themselves still arrive as already-resolved translated heap slices; the
-    /// host never decodes raw RDNA descriptor memory.
+    /// heap argument buffer is expected on this encode. A heap the per-table
+    /// path does not fill is converted whole from its recorded backing
+    /// allocation (C70D): raw console view/sampler descriptors are decoded to
+    /// host resources, zero slots stay null, and a slot only the guest's view
+    /// registry can name is counted instead of guessed.
     descriptor_heaps: Option<crate::wire_v3::DescriptorHeapsV3>,
     /// Wire tables accepted inertly for the bound pipeline. D3D12 root state
     /// persists until overwritten, so an inert set stays visible on every
@@ -9899,6 +10334,27 @@ impl AbiPending {
         });
         before - self.bindings.len()
     }
+}
+
+/// The list-wide descriptor heaps active at command `at`.
+///
+/// `SetDescriptorHeaps` is list state with no encoder work of its own, so the
+/// segment planner deliberately keeps it out of every segment's command run.
+/// The C70D whole-heap binding still has to see it: the last `SetDescriptorHeaps`
+/// at or before the segment's last command is the set the segment's draws and
+/// dispatches were encoded under.
+fn list_active_descriptor_heaps(
+    commands: &[CommandV3],
+    at: usize,
+) -> Option<crate::wire_v3::DescriptorHeapsV3> {
+    if commands.is_empty() {
+        return None;
+    }
+    let last = at.min(commands.len() - 1);
+    commands[..=last].iter().rev().find_map(|command| match command {
+        CommandV3::SetDescriptorHeaps(heaps) => Some(*heaps),
+        _ => None,
+    })
 }
 
 /// Allocates a shared `MTLBuffer` and copies `bytes` into it.
@@ -14286,6 +14742,7 @@ fn fragment_stage_inputs_unmeasured(
 fn flush_abi(
     transport: &DirectMetalTransport,
     state: &mut DeviceState,
+    allocations: &HashMap<(u64, u32), VmBufferId>,
     stages: &[(ShaderStage, RootSignatureLayout)],
     manifests: &[(ShaderStage, crate::macos::bindings::BindingManifest)],
     signature: Option<&RootParameterMap>,
@@ -14441,7 +14898,7 @@ fn flush_abi(
         let mut resources: Vec<(objc::Id, usize)> = Vec::new();
         let mut tables: Vec<ObjcObject> = Vec::new();
         let mut sampled_textures: Vec<usize> = Vec::new();
-        let (sampler_slices, resource_slices): (Vec<_>, Vec<_>) = pending
+        let (mut sampler_slices, mut resource_slices): (Vec<_>, Vec<_>) = pending
             .heap_slices
             .iter()
             .filter(|slice| slice.stages & stage.user_data_mask() != 0)
@@ -14485,6 +14942,103 @@ fn flush_abi(
                 crate::macos::bindings::BindingRole::SamplerHeap,
                 crate::macos::bindings::SAMPLER_DESCRIPTOR_HEAP_BUFFER_INDEX,
             );
+        }
+
+
+        // C70D: a bindless shader indexes the heap directly, so no per-table
+        // slice exists for it. When the submission named an active heap and the
+        // per-table path does not already fill that role, convert the *whole*
+        // recorded heap instead of leaving the eight-byte placeholder. A role
+        // the per-table path fills keeps that path unchanged.
+        use crate::macos::bindings::{
+            BindingRole, HEAP_KIND_RESOURCE, HEAP_KIND_SAMPLER,
+            RESOURCE_DESCRIPTOR_HEAP_BUFFER_INDEX, SAMPLER_DESCRIPTOR_HEAP_BUFFER_INDEX,
+        };
+        let mut whole_resource: Option<PendingHeapSlice> = None;
+        let mut whole_sampler: Option<PendingHeapSlice> = None;
+        if let Some(heaps) = pending.descriptor_heaps {
+            let declares_resource = manifest
+                .declared(RESOURCE_DESCRIPTOR_HEAP_BUFFER_INDEX)
+                .is_some_and(|entry| entry.role == BindingRole::ResourceHeap);
+            if let Some(heap) = heaps.cbv_srv_uav.as_ref()
+                && should_build_whole_heap(
+                    !resource_slices.is_empty(),
+                    declares_resource,
+                    heap.active,
+                )
+            {
+                match PendingHeapSlice::from_whole_heap(
+                    state,
+                    device,
+                    allocations,
+                    heap,
+                    false,
+                    *stage,
+                ) {
+                    Ok((slice, resolved)) => {
+                        crate::macos::bindings::note_heap_whole_bound(
+                            HEAP_KIND_RESOURCE,
+                            (slice.bytes.len() / TEXTURE_DESCRIPTOR_BYTES) as u64,
+                        );
+                        crate::macos::bindings::note_heap_bound_descriptors(resolved as u64);
+                        resources.extend(slice.resources.iter().copied());
+                        for &texture in &slice.sampled_textures {
+                            if !sampled_textures.contains(&texture) {
+                                sampled_textures.push(texture);
+                            }
+                        }
+                        manifest.require(
+                            BindingRole::ResourceHeap,
+                            RESOURCE_DESCRIPTOR_HEAP_BUFFER_INDEX,
+                        );
+                        whole_resource = Some(slice);
+                    }
+                    Err(class) => {
+                        crate::macos::bindings::note_heap_unresolved(HEAP_KIND_RESOURCE, class)
+                    }
+                }
+            }
+            let declares_sampler = manifest
+                .declared(SAMPLER_DESCRIPTOR_HEAP_BUFFER_INDEX)
+                .is_some_and(|entry| entry.role == BindingRole::SamplerHeap);
+            if let Some(heap) = heaps.sampler.as_ref()
+                && should_build_whole_heap(
+                    !sampler_slices.is_empty(),
+                    declares_sampler,
+                    heap.active,
+                )
+            {
+                match PendingHeapSlice::from_whole_heap(
+                    state,
+                    device,
+                    allocations,
+                    heap,
+                    true,
+                    *stage,
+                ) {
+                    Ok((slice, resolved)) => {
+                        crate::macos::bindings::note_heap_whole_bound(
+                            HEAP_KIND_SAMPLER,
+                            (slice.bytes.len() / TEXTURE_DESCRIPTOR_BYTES) as u64,
+                        );
+                        crate::macos::bindings::note_heap_bound_descriptors(resolved as u64);
+                        manifest.require(
+                            BindingRole::SamplerHeap,
+                            SAMPLER_DESCRIPTOR_HEAP_BUFFER_INDEX,
+                        );
+                        whole_sampler = Some(slice);
+                    }
+                    Err(class) => {
+                        crate::macos::bindings::note_heap_unresolved(HEAP_KIND_SAMPLER, class)
+                    }
+                }
+            }
+        }
+        if let Some(slice) = whole_resource.as_ref() {
+            resource_slices.push(slice);
+        }
+        if let Some(slice) = whole_sampler.as_ref() {
+            sampler_slices.push(slice);
         }
 
         let mut stage_bytes: Option<(usize, Vec<u8>)> = None;
@@ -15025,6 +15579,14 @@ fn flush_abi(
                 if let Some(object) = retain_object(raw) {
                     heaps[index] = Some(object);
                     resources.push((raw, MTL_RESOURCE_USAGE_READ));
+                    // C70D: an empty bind is counted, so a boot can never read
+                    // "bound a heap" from an eight-byte placeholder.
+                    let kind = if role == crate::macos::bindings::BindingRole::ResourceHeap {
+                        HEAP_KIND_RESOURCE
+                    } else {
+                        HEAP_KIND_SAMPLER
+                    };
+                    crate::macos::bindings::note_heap_empty_bound(kind);
                 }
             }
         }
@@ -15586,9 +16148,11 @@ fn retain_pending_for_compute_layout(
 /// `record` is false for the end-of-sub-pass flush that only re-establishes the
 /// encoder state after the last draw; it never corresponds to encoded work, so
 /// it does not move the process-wide ABI counters.
+#[allow(clippy::too_many_arguments)]
 fn flush_render_abi(
     transport: &DirectMetalTransport,
     state: &mut DeviceState,
+    allocations: &HashMap<(u64, u32), VmBufferId>,
     abi: Option<&PipelineAbi>,
     mesh_family: bool,
     pending: &mut AbiPending,
@@ -15610,6 +16174,7 @@ fn flush_render_abi(
     let (buffers, bytes_ops, summary, argbuf, fragment_stage) = flush_abi(
         transport,
         state,
+        allocations,
         &stages,
         &abi.manifests,
         abi.root_parameters.as_ref(),
@@ -15644,6 +16209,7 @@ fn flush_render_abi(
 fn flush_compute_abi(
     transport: &DirectMetalTransport,
     state: &mut DeviceState,
+    allocations: &HashMap<(u64, u32), VmBufferId>,
     abi: Option<&PipelineAbi>,
     pending: &mut AbiPending,
     ops: &mut Vec<PreparedComputeOp>,
@@ -15662,6 +16228,7 @@ fn flush_compute_abi(
     let (buffers, bytes_ops, summary, _, _) = flush_abi(
         transport,
         state,
+        allocations,
         &stages,
         &abi.manifests,
         abi.root_parameters.as_ref(),
@@ -15891,6 +16458,7 @@ fn prepare_compute_segment(
     commands: &[CommandV3],
     indexes: &[usize],
     root_plan: Option<&RootParameterPlan>,
+    heaps: Option<crate::wire_v3::DescriptorHeapsV3>,
 ) -> Result<Vec<PreparedComputeOp>, PrepareAbort> {
     let device = transport.device_raw();
     if state.trace.is_none() && crate::macos::trace::enabled() {
@@ -15899,6 +16467,9 @@ fn prepare_compute_segment(
     let mut ops = Vec::new();
     let mut abi: Option<PipelineAbi> = None;
     let mut pending = AbiPending::default();
+    if let Some(heaps) = heaps {
+        pending.set_descriptor_heaps(heaps);
+    }
     // Translated heap tables set before the pipeline that declares them.
     let mut pending_heaps: Vec<crate::wire_v3::DescriptorTableV3> = Vec::new();
     // Cycle 52: texture and sampler tables set before the pipeline that
@@ -15999,7 +16570,14 @@ fn prepare_compute_segment(
                     .into());
                 }
                 let abi_bindings =
-                    flush_compute_abi(transport, state, abi.as_ref(), &mut pending, &mut ops)?;
+                    flush_compute_abi(
+                        transport,
+                        state,
+                        allocations,
+                        abi.as_ref(),
+                        &mut pending,
+                        &mut ops,
+                    )?;
                 transport.encode_counters.bump_dispatch();
                 trace_encoded_work(
                     state,
@@ -16043,7 +16621,14 @@ fn prepare_compute_segment(
                     .into());
                 }
                 let abi_bindings =
-                    flush_compute_abi(transport, state, abi.as_ref(), &mut pending, &mut ops)?;
+                    flush_compute_abi(
+                        transport,
+                        state,
+                        allocations,
+                        abi.as_ref(),
+                        &mut pending,
+                        &mut ops,
+                    )?;
                 transport.encode_counters.bump_dispatch();
                 trace_encoded_work(
                     state,
@@ -16118,7 +16703,14 @@ fn prepare_compute_segment(
                 )?;
                 indirect::validate(&arguments)?;
                 let abi_bindings =
-                    flush_compute_abi(transport, state, abi.as_ref(), &mut pending, &mut ops)?;
+                    flush_compute_abi(
+                        transport,
+                        state,
+                        allocations,
+                        abi.as_ref(),
+                        &mut pending,
+                        &mut ops,
+                    )?;
                 transport.encode_counters.bump_indirect();
                 trace_encoded_work(
                     state,
@@ -16567,6 +17159,7 @@ fn prepare_render_segment(    state: &mut DeviceState,
     pass: &BeginRenderPass,
     color_views: &mut HashMap<(usize, usize), ObjcObject>,
     root_plan: Option<&RootParameterPlan>,
+    heaps: Option<crate::wire_v3::DescriptorHeapsV3>,
 ) -> Result<(Vec<PreparedRenderPass>, u32, u32), PrepareAbort> {
     let device = transport.device_raw();
     let mut colors = Vec::with_capacity(pass.colors.len());
@@ -16917,6 +17510,7 @@ fn prepare_render_segment(    state: &mut DeviceState,
             trace_target,
             trace_depth,
             root_plan,
+            heaps,
         )?;
         let (descriptor_colors, descriptor_depth) = if first {
             (colors.clone(), depth)
@@ -16963,6 +17557,7 @@ fn prepare_render_segment(    state: &mut DeviceState,
         trace_target,
         trace_depth,
         root_plan,
+        heaps,
     )?;
     let (final_colors, final_depth) = if first {
         (colors, depth)
@@ -17264,6 +17859,7 @@ fn build_render_ops(
     trace_target: Option<crate::macos::trace::TraceTarget>,
     trace_depth: Option<PassDepthStore>,
     root_plan: Option<&RootParameterPlan>,
+    heaps: Option<crate::wire_v3::DescriptorHeapsV3>,
 ) -> Result<Vec<PreparedRenderOp>, PrepareAbort> {
     // The pass's attachment facts do not change inside one sub-pass, so their
     // stable numeric form is computed once and compared against each pipeline
@@ -17298,6 +17894,9 @@ fn build_render_ops(
     // Root-signature state of the selected pipeline and its collected bindings.
     let mut abi: Option<PipelineAbi> = None;
     let mut pending = AbiPending::default();
+    if let Some(heaps) = heaps {
+        pending.set_descriptor_heaps(heaps);
+    }
     // Translated heap tables set before the pipeline that declares them.
     let mut pending_heaps: Vec<crate::wire_v3::DescriptorTableV3> = Vec::new();
     // Cycle 52: texture and sampler tables set before the pipeline that
@@ -18432,6 +19031,7 @@ fn build_render_ops(
                 let abi_bindings = flush_render_abi(
                     transport,
                     state,
+                    allocations,
                     abi.as_ref(),
                     mesh_pipeline.is_some(),
                     &mut pending,
@@ -18484,6 +19084,7 @@ fn build_render_ops(
                 let abi_bindings = flush_render_abi(
                     transport,
                     state,
+                    allocations,
                     abi.as_ref(),
                     mesh_pipeline.is_some(),
                     &mut pending,
@@ -18593,6 +19194,7 @@ fn build_render_ops(
                 let abi_bindings = flush_render_abi(
                     transport,
                     state,
+                    allocations,
                     abi.as_ref(),
                     mesh_pipeline.is_some(),
                     &mut pending,
@@ -18705,6 +19307,7 @@ fn build_render_ops(
                 let abi_bindings = flush_render_abi(
                     transport,
                     state,
+                    allocations,
                     abi.as_ref(),
                     mesh_pipeline.is_some(),
                     &mut pending,
@@ -18823,6 +19426,7 @@ fn build_render_ops(
                 let abi_bindings = flush_render_abi(
                     transport,
                     state,
+                    allocations,
                     abi.as_ref(),
                     mesh_pipeline.is_some(),
                     &mut pending,
@@ -18986,6 +19590,7 @@ fn build_render_ops(
                         let abi_bindings = flush_render_abi(
                             transport,
                             state,
+                            allocations,
                             abi.as_ref(),
                             mesh_pipeline.is_some(),
                             &mut pending,
@@ -19035,6 +19640,7 @@ fn build_render_ops(
                     let abi_bindings = flush_render_abi(
                         transport,
                         state,
+                        allocations,
                         abi.as_ref(),
                         mesh_pipeline.is_some(),
                         &mut pending,
@@ -19071,6 +19677,7 @@ fn build_render_ops(
                 let abi_bindings = flush_render_abi(
                     transport,
                     state,
+                    allocations,
                     abi.as_ref(),
                     mesh_pipeline.is_some(),
                     &mut pending,
@@ -19189,6 +19796,7 @@ fn build_render_ops(
                     let abi_bindings = flush_render_abi(
                         transport,
                         state,
+                        allocations,
                         abi.as_ref(),
                         mesh_pipeline.is_some(),
                         &mut pending,
@@ -19247,6 +19855,7 @@ fn build_render_ops(
                 let abi_bindings = flush_render_abi(
                     transport,
                     state,
+                    allocations,
                     abi.as_ref(),
                     mesh_pipeline.is_some(),
                     &mut pending,
@@ -19295,6 +19904,7 @@ fn build_render_ops(
                 let abi_bindings = flush_render_abi(
                     transport,
                     state,
+                    allocations,
                     abi.as_ref(),
                     mesh_pipeline.is_some(),
                     &mut pending,
@@ -19337,6 +19947,7 @@ fn build_render_ops(
     flush_render_abi(
         transport,
         state,
+        allocations,
         abi.as_ref(),
         mesh_pipeline.is_some(),
         &mut pending,
@@ -20106,6 +20717,13 @@ fn prepare_v3(
     for segment in plan {
         match &segment.kind {
             SegmentKind::Compute(indexes) => {
+                // `SetDescriptorHeaps` is list state the planner keeps out of
+                // the segment, so the set active at its last command is
+                // carried into the segment's pending state here.
+                let heaps = indexes
+                    .last()
+                    .copied()
+                    .and_then(|at| list_active_descriptor_heaps(commands, at));
                 prepared.push(PreparedSegment::Compute(prepare_compute_segment(
                     state,
                     transport,
@@ -20113,6 +20731,7 @@ fn prepare_v3(
                     commands,
                     indexes,
                     root_plan,
+                    heaps,
                 )?))
             }
             SegmentKind::Render {
@@ -20126,6 +20745,10 @@ fn prepare_v3(
                 // The attachment resolution runs before the body loop, so it
                 // is attributed to the `BeginRenderPass` command that owns it.
                 set_current_command(*pass_index, crate::wire_v3::OP_BEGIN_RENDER_PASS);
+                let heaps = list_active_descriptor_heaps(
+                    commands,
+                    body.end.saturating_sub(1),
+                );
                 let (passes, width, height) = prepare_render_segment(
                     state,
                     transport,
@@ -20136,6 +20759,7 @@ fn prepare_v3(
                     pass,
                     &mut color_views,
                     root_plan,
+                    heaps,
                 )?;
                 prepared.push(PreparedSegment::Render {
                     passes,
@@ -28273,6 +28897,404 @@ fragment float4 vm_host_fragment(VOut in [[stage_in]]) {
         set_current_command(usize::MAX, 0);
         set_current_probe(usize::MAX, 0);
         reset_buffer_range_miss_census();
+    }
+}
+
+/// C70D: whole descriptor-heap argument buffers.
+///
+/// These build the heap slice directly from a recorded `DescriptorHeapRefV3`
+/// against a real registered page, so the decoded device addresses are the ones
+/// Metal would read. They do no GPU work and need no `MTL_DEBUG_LAYER`.
+#[cfg(test)]
+mod whole_heap_tests {
+    use super::*;
+    use crate::macos::bindings;
+    use crate::macos::registry::{TextureDesc, TextureDimension, TextureFormat, TextureUsage};
+    use crate::wire_v3::DescriptorHeapRefV3;
+
+    unsafe extern "C" {
+        fn posix_memalign(memptr: *mut *mut std::ffi::c_void, alignment: usize, size: usize)
+        -> i32;
+        fn free(ptr: *mut std::ffi::c_void);
+    }
+
+    const BYTES: usize = 16 * 1024;
+
+    struct Page(*mut std::ffi::c_void);
+
+    impl Page {
+        fn new() -> Self {
+            let mut raw: *mut std::ffi::c_void = std::ptr::null_mut();
+            // SAFETY: `posix_memalign` writes a 16 KiB-aligned allocation here.
+            let rc = unsafe { posix_memalign(&mut raw, BYTES, BYTES) };
+            assert_eq!(rc, 0, "posix_memalign failed");
+            assert!(!raw.is_null());
+            // SAFETY: the allocation is `BYTES` writable bytes.
+            unsafe { std::ptr::write_bytes(raw.cast::<u8>(), 0, BYTES) };
+            Self(raw)
+        }
+
+        fn bytes(&mut self) -> &mut [u8] {
+            // SAFETY: the page is one live `BYTES`-byte allocation.
+            unsafe { std::slice::from_raw_parts_mut(self.0.cast::<u8>(), BYTES) }
+        }
+
+        fn raw(&self) -> *mut u8 {
+            self.0.cast::<u8>()
+        }
+    }
+
+    impl Drop for Page {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` came from `posix_memalign` and is no longer
+            // registered with the transport when this guard drops.
+            unsafe { free(self.0) };
+        }
+    }
+
+    fn write_words(bytes: &mut [u8], offset: usize, words: &[u32]) {
+        for (index, word) in words.iter().enumerate() {
+            let at = offset + index * 4;
+            bytes[at..at + 4].copy_from_slice(&word.to_le_bytes());
+        }
+    }
+
+    fn read_u64(bytes: &[u8], offset: usize) -> u64 {
+        u64::from_le_bytes(bytes[offset..offset + 8].try_into().expect("eight bytes"))
+    }
+
+    fn loom_texture(transport: &DirectMetalTransport, address: u64) {
+        transport
+            .register_registry_texture(
+                address,
+                TextureDesc {
+                    width: 8,
+                    height: 8,
+                    depth: 1,
+                    mip_levels: 1,
+                    sample_count: 1,
+                    array_layers: 1,
+                    dimension: TextureDimension::D2,
+                    format: TextureFormat::Rgba8Unorm,
+                    usage: TextureUsage::sampled(),
+                    label: None,
+                },
+            )
+            .expect("texture must register");
+    }
+
+    /// One active resource heap of `COUNT` slots: a buffer descriptor, an image
+    /// descriptor, a null slot and a guest record. The buffer and the image
+    /// resolve; the null stays zero; the record is counted, never guessed.
+    #[test]
+    fn a_whole_resource_heap_decodes_its_slots() {
+        bindings::reset_heap_bind_counters();
+        let transport = DirectMetalTransport::new().expect("Metal device should open");
+        let device = transport.device_raw();
+        const GPU_BASE: u64 = 0x0100_0000;
+        const COUNT: usize = 128;
+        const DATA: usize = 0x2000;
+        const TEXTURE: u64 = 0x0020_0000;
+
+        loom_texture(&transport, TEXTURE);
+        let mut page = Page::new();
+        {
+            let bytes = page.bytes();
+            // Slot 0: raw RDNA 2 buffer descriptor -> GPU_BASE + DATA, 4 bytes.
+            let address = GPU_BASE + DATA as u64;
+            write_words(
+                bytes,
+                0,
+                &[
+                    address as u32,
+                    ((address >> 32) as u32) & 0xFFFF,
+                    4,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                ],
+            );
+            // Slot 1: raw RDNA 2 image descriptor naming a registered texture.
+            let packed = TEXTURE >> 8;
+            write_words(
+                bytes,
+                32,
+                &[
+                    packed as u32,
+                    ((packed >> 32) as u32) & 0xFF,
+                    0,
+                    (RDNA2_IMAGE_TYPE_FIRST) << 28,
+                    0,
+                    0,
+                    0,
+                    0,
+                ],
+            );
+            // Slot 3: a guest view-registry record.
+            write_words(
+                bytes,
+                96,
+                &[GUEST_DESCRIPTOR_RECORD_TAG, 7, 3, 0, 0, 0, 0, 0],
+            );
+            // The value the buffer descriptor names.
+            bytes[DATA..DATA + 4].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+        }
+        // SAFETY: the page is 16 KiB aligned, zeroed and outlives the slice.
+        let heap_id = unsafe { transport.register_zerocopy(page.raw(), BYTES) }
+            .expect("heap page must register");
+        let mut allocations = HashMap::new();
+        allocations.insert((7u64, 1u32), heap_id);
+        let heap = DescriptorHeapRefV3 {
+            allocation_id: 7,
+            generation: 1,
+            offset: 0,
+            gpu_base: GPU_BASE,
+            stride: 32,
+            count: COUNT as u32,
+            active: true,
+        };
+        let mut state = transport.lock_state().expect("state");
+        let (slice, resolved) = PendingHeapSlice::from_whole_heap(
+            &mut state,
+            device,
+            &allocations,
+            &heap,
+            false,
+            ShaderStage::Compute,
+        )
+        .expect("the whole heap converts");
+        assert_eq!(slice.bytes.len(), COUNT * TEXTURE_DESCRIPTOR_BYTES);
+        assert_eq!(resolved, 2, "the buffer and the image resolve");
+
+        let buffer = state
+            .buffers
+            .get(&heap_id.0)
+            .expect("registered heap page")
+            .buffer
+            .as_raw();
+        assert_eq!(
+            read_u64(&slice.bytes, 0),
+            buffer_gpu_address(buffer) + DATA as u64,
+            "entry 0 carries the buffer's host device address"
+        );
+        let texture = resolve_registered_texture(&state, TEXTURE).expect("registered texture");
+        let texture_id = resource_gpu_id(texture);
+        assert_eq!(read_u64(&slice.bytes, 24), texture_id);
+        assert_eq!(
+            read_u64(&slice.bytes, 32),
+            texture_id,
+            "the second handle slot repeats the texture id"
+        );
+        assert_eq!(&slice.bytes[48..72], &[0u8; 24], "slot 2 is a null");
+        assert_eq!(&slice.bytes[72..96], &[0u8; 24], "slot 3 is not guessed");
+        assert!(
+            slice.resources.iter().any(|(raw, _)| *raw == buffer),
+            "the buffer is a residency target"
+        );
+        assert!(
+            slice.resources.iter().any(|(raw, _)| *raw == texture),
+            "the texture is a residency target"
+        );
+        assert_eq!(
+            slice.sampled_textures,
+            vec![texture as usize],
+            "the image is a sampled texture"
+        );
+        let census = bindings::heap_bind_census();
+        assert!(
+            census.contains("resource@guest_record:1"),
+            "a guest record is named, not silently dropped: {census}"
+        );
+        drop(state);
+        transport.unregister_buffer(heap_id).expect("unregister");
+    }
+
+    /// A sampler heap is read at the 16-byte sampler stride: two descriptors 16
+    /// bytes apart both decode, which a 32-byte read would miss.
+    #[test]
+    fn a_whole_sampler_heap_uses_the_sampler_stride() {
+        bindings::reset_heap_bind_counters();
+        let transport = DirectMetalTransport::new().expect("Metal device should open");
+        let device = transport.device_raw();
+        const GPU_BASE: u64 = 0x0200_0000;
+        const COUNT: usize = 4;
+
+        let mut page = Page::new();
+        {
+            let bytes = page.bytes();
+            // 0: linear/clamp sampler; 16: a second, distinct sampler.
+            write_words(bytes, 0, &[0b0000_0010, 0, 0b0000_0100_0100_0000, 0]);
+            write_words(bytes, 16, &[0b0000_0001, 0, 0, 0]);
+        }
+        // SAFETY: 16 KiB aligned, zeroed, outlives the slice.
+        let heap_id = unsafe { transport.register_zerocopy(page.raw(), BYTES) }
+            .expect("sampler heap must register");
+        let mut allocations = HashMap::new();
+        allocations.insert((8u64, 1u32), heap_id);
+        let heap = DescriptorHeapRefV3 {
+            allocation_id: 8,
+            generation: 1,
+            offset: 0,
+            gpu_base: GPU_BASE,
+            stride: 16,
+            count: COUNT as u32,
+            active: true,
+        };
+        let mut state = transport.lock_state().expect("state");
+        let (slice, resolved) = PendingHeapSlice::from_whole_heap(
+            &mut state,
+            device,
+            &allocations,
+            &heap,
+            true,
+            ShaderStage::Compute,
+        )
+        .expect("the whole sampler heap converts");
+        assert!(slice.sampler);
+        assert_eq!(slice.bytes.len(), COUNT * TEXTURE_DESCRIPTOR_BYTES);
+        assert_eq!(resolved, 2, "both 16-byte samplers decode");
+        assert_ne!(read_u64(&slice.bytes, 0), 0);
+        assert_ne!(read_u64(&slice.bytes, 24), 0);
+        drop(state);
+        transport.unregister_buffer(heap_id).expect("unregister");
+    }
+
+    /// No record, an inactive heap and a table-filled role never become a whole
+    /// bind; an unreachable heap is counted as an unresolved class.
+    #[test]
+    fn inactive_and_absent_heaps_never_claim_descriptors() {
+        bindings::reset_heap_bind_counters();
+        assert!(
+            !should_build_whole_heap(false, true, false),
+            "no heap record"
+        );
+        assert!(
+            !should_build_whole_heap(false, true, false),
+            "inactive heap"
+        );
+        assert!(
+            !should_build_whole_heap(true, true, true),
+            "the per-table path keeps the role"
+        );
+        assert!(should_build_whole_heap(false, true, true));
+
+        let transport = DirectMetalTransport::new().expect("Metal device should open");
+        let device = transport.device_raw();
+        let page = Page::new();
+        // SAFETY: 16 KiB aligned, zeroed, outlives the call.
+        let heap_id =
+            unsafe { transport.register_zerocopy(page.raw(), BYTES) }.expect("page must register");
+        let mut allocations = HashMap::new();
+        allocations.insert((9u64, 1u32), heap_id);
+        let heap = DescriptorHeapRefV3 {
+            allocation_id: 9,
+            generation: 1,
+            offset: 0,
+            gpu_base: 0x0300_0000,
+            stride: 32,
+            count: 4,
+            active: false,
+        };
+        let mut state = transport.lock_state().expect("state");
+        assert_eq!(
+            match PendingHeapSlice::from_whole_heap(
+                &mut state,
+                device,
+                &allocations,
+                &heap,
+                false,
+                ShaderStage::Compute,
+            ) {
+                Ok(_) => panic!("an inactive heap must not be converted"),
+                Err(class) => class,
+            },
+            "inactive"
+        );
+        let census = bindings::heap_bind_census();
+        assert!(
+            census.contains("heap_whole_descriptors=[resource:0,sampler:0]"),
+            "an inactive heap claims no descriptors: {census}"
+        );
+        bindings::note_heap_empty_bound(bindings::HEAP_KIND_RESOURCE);
+        let census = bindings::heap_bind_census();
+        assert!(
+            census.contains("heap_empty_bound=[resource:1,sampler:0]"),
+            "the empty path is counted: {census}"
+        );
+        drop(state);
+        transport.unregister_buffer(heap_id).expect("unregister");
+    }
+
+    /// A per-table slice and a whole-heap slice occupy distinct heap indices, so
+    /// the merged buffer carries both without truncating either.
+    #[test]
+    fn a_per_table_slice_and_a_whole_heap_merge_without_truncation() {
+        let transport = DirectMetalTransport::new().expect("Metal device should open");
+        let device = transport.device_raw();
+        let table_slice = PendingHeapSlice {
+            slot: 0,
+            first_entry: 0,
+            reset: false,
+            stages: 1,
+            sampler: false,
+            whole: false,
+            bytes: vec![0xAA; TEXTURE_DESCRIPTOR_BYTES],
+            resources: Vec::new(),
+            sampled_textures: Vec::new(),
+        };
+        let whole = PendingHeapSlice {
+            slot: 0,
+            first_entry: 0,
+            reset: false,
+            stages: 1,
+            sampler: false,
+            whole: true,
+            bytes: vec![0xBB; 3 * TEXTURE_DESCRIPTOR_BYTES],
+            resources: Vec::new(),
+            sampled_textures: Vec::new(),
+        };
+        let buffer = translated_heap_buffer(device, &[&whole, &table_slice], false, None)
+            .expect("merge")
+            .expect("a merged buffer");
+        // The per-table slice is placed at translated heap index 32.
+        let table_at =
+            crate::wire_v3::translated_heap_index(0, false) as usize * TEXTURE_DESCRIPTOR_BYTES;
+        let length = unsafe { objc::msg_send_usize_0(buffer.as_raw(), objc::sel(c"length")) };
+        assert_eq!(length, table_at + TEXTURE_DESCRIPTOR_BYTES);
+        let bytes = copy_readable_bytes(buffer.as_raw(), 0, length).expect("readable");
+        assert_eq!(&bytes[..3 * TEXTURE_DESCRIPTOR_BYTES], &[0xBB; 72]);
+        assert_eq!(
+            &bytes[table_at..table_at + TEXTURE_DESCRIPTOR_BYTES],
+            &[0xAA; 24]
+        );
+    }
+
+    /// The four counters report whole/empty/unresolved exactly and by kind.
+    #[test]
+    fn heap_counters_report_whole_empty_and_unresolved_exactly() {
+        bindings::reset_heap_bind_counters();
+        bindings::note_heap_whole_bound(bindings::HEAP_KIND_RESOURCE, 3128);
+        bindings::note_heap_whole_bound(bindings::HEAP_KIND_SAMPLER, 16);
+        bindings::note_heap_bound_descriptors(3000);
+        bindings::note_heap_empty_bound(bindings::HEAP_KIND_RESOURCE);
+        bindings::note_heap_unresolved_count(bindings::HEAP_KIND_SAMPLER, "sampler_shape", 3);
+        let census = bindings::heap_bind_census();
+        assert!(
+            census.contains("heap_whole_bound=[resource:1,sampler:1]"),
+            "{census}"
+        );
+        assert!(
+            census.contains("heap_whole_descriptors=[resource:3128,sampler:16]"),
+            "{census}"
+        );
+        assert!(
+            census.contains("heap_empty_bound=[resource:1,sampler:0]"),
+            "{census}"
+        );
+        assert!(census.contains("heap_bound_descriptors=3000"), "{census}");
+        assert!(census.contains("sampler@sampler_shape:3"), "{census}");
     }
 }
 

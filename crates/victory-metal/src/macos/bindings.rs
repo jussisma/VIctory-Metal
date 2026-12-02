@@ -1649,6 +1649,179 @@ pub fn note_real_heap_binding() {
     REAL_HEAP_BINDINGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
+// ----- C70D: whole-heap argument-buffer binds -------------------------------
+//
+// Three outcomes have to be impossible to confuse, because binding the
+// converter's eight-byte empty heap at a heap index is exactly the GPU address
+// fault that discards the world frame:
+//
+// * [`note_heap_whole_bound`]   -- the whole recorded heap was converted and
+//   bound; `count` descriptors in one argument buffer;
+// * [`note_heap_empty_bound`]   -- the eight-byte placeholder was bound because
+//   no active heap record was available (or the per-table path filled it);
+// * [`note_heap_unresolved`]    -- a recorded heap existed but could not be read
+//   or decoded, with the class that names why. This is *not* a whole bind.
+//
+// Each function also prints the first few events, so a boot log states the
+// outcome even when nothing publishes the census object.
+
+/// Heap kinds the census distinguishes.
+pub const HEAP_KIND_RESOURCE: &str = "resource";
+/// Sampler heap kind.
+pub const HEAP_KIND_SAMPLER: &str = "sampler";
+
+/// Bounded classes of an unresolved recorded heap.
+pub const HEAP_UNRESOLVED_CLASSES: [&str; 8] = [
+    "no_allocation",
+    "not_shared",
+    "bad_geometry",
+    "over_cap",
+    "guest_record",
+    "guest_texture",
+    "guest_buffer",
+    "sampler_shape",
+];
+
+const HEAP_KIND_COUNT: usize = 2;
+const HEAP_CLASS_COUNT: usize = 8;
+
+static HEAP_WHOLE_BOUND: [std::sync::atomic::AtomicU64; HEAP_KIND_COUNT] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; HEAP_KIND_COUNT];
+static HEAP_WHOLE_DESCRIPTORS: [std::sync::atomic::AtomicU64; HEAP_KIND_COUNT] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; HEAP_KIND_COUNT];
+static HEAP_EMPTY_BOUND: [std::sync::atomic::AtomicU64; HEAP_KIND_COUNT] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; HEAP_KIND_COUNT];
+static HEAP_BOUND_DESCRIPTORS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static HEAP_UNRESOLVED: [[std::sync::atomic::AtomicU64; HEAP_CLASS_COUNT]; HEAP_KIND_COUNT] =
+    [const { [const { std::sync::atomic::AtomicU64::new(0) }; HEAP_CLASS_COUNT] }; HEAP_KIND_COUNT];
+
+fn heap_kind_slot(kind: &str) -> Option<usize> {
+    match kind {
+        HEAP_KIND_RESOURCE => Some(0),
+        HEAP_KIND_SAMPLER => Some(1),
+        _ => None,
+    }
+}
+
+fn heap_class_slot(class: &str) -> Option<usize> {
+    HEAP_UNRESOLVED_CLASSES
+        .iter()
+        .position(|known| *known == class)
+}
+
+/// Counts one whole recorded heap converted into its argument buffer.
+///
+/// `count` is the number of descriptor entries the bound buffer carries. It is
+/// separate from [`note_heap_bound_descriptors`] so a caller can also count the
+/// individual entries that resolved to a real resource.
+pub fn note_heap_whole_bound(kind: &str, count: u64) {
+    use std::sync::atomic::Ordering;
+    let Some(slot) = heap_kind_slot(kind) else {
+        return;
+    };
+    HEAP_WHOLE_BOUND[slot].fetch_add(1, Ordering::Relaxed);
+    HEAP_WHOLE_DESCRIPTORS[slot].fetch_add(count, Ordering::Relaxed);
+    static NOTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if NOTES.fetch_add(1, Ordering::Relaxed) < 8 {
+        eprintln!("victory-metal-host: heap_whole_bound kind={kind} count={count}");
+    }
+}
+
+/// Counts one empty (eight-byte placeholder) heap binding.
+pub fn note_heap_empty_bound(kind: &str) {
+    use std::sync::atomic::Ordering;
+    let Some(slot) = heap_kind_slot(kind) else {
+        return;
+    };
+    HEAP_EMPTY_BOUND[slot].fetch_add(1, Ordering::Relaxed);
+    static NOTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if NOTES.fetch_add(1, Ordering::Relaxed) < 8 {
+        eprintln!("victory-metal-host: heap_empty_bound kind={kind}");
+    }
+}
+
+/// Counts one recorded heap that could not be converted, by fixed class.
+pub fn note_heap_unresolved(kind: &str, class: &'static str) {
+    note_heap_unresolved_count(kind, class, 1);
+}
+
+/// Counts `count` slots of one recorded heap that stayed zero, by fixed class.
+pub fn note_heap_unresolved_count(kind: &str, class: &'static str, count: u64) {
+    use std::sync::atomic::Ordering;
+    if count == 0 {
+        return;
+    }
+    let (Some(kind_slot), Some(class_slot)) = (heap_kind_slot(kind), heap_class_slot(class)) else {
+        return;
+    };
+    HEAP_UNRESOLVED[kind_slot][class_slot].fetch_add(count, Ordering::Relaxed);
+    static NOTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if NOTES.fetch_add(1, Ordering::Relaxed) < 16 {
+        eprintln!("victory-metal-host: heap_unresolved kind={kind} class={class} count={count}");
+    }
+}
+
+/// Counts the descriptor entries a whole-heap bind actually resolved.
+pub fn note_heap_bound_descriptors(count: u64) {
+    HEAP_BOUND_DESCRIPTORS.fetch_add(count, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Bounded census of whole/empty/unresolved heap binds.
+pub fn heap_bind_census() -> String {
+    use std::sync::atomic::Ordering;
+    let kinds = [HEAP_KIND_RESOURCE, HEAP_KIND_SAMPLER];
+    let mut whole = Vec::new();
+    let mut whole_entries = Vec::new();
+    let mut empty = Vec::new();
+    for (slot, kind) in kinds.iter().enumerate() {
+        whole.push(format!(
+            "{kind}:{}",
+            HEAP_WHOLE_BOUND[slot].load(Ordering::Relaxed)
+        ));
+        whole_entries.push(format!(
+            "{kind}:{}",
+            HEAP_WHOLE_DESCRIPTORS[slot].load(Ordering::Relaxed)
+        ));
+        empty.push(format!(
+            "{kind}:{}",
+            HEAP_EMPTY_BOUND[slot].load(Ordering::Relaxed)
+        ));
+    }
+    let mut unresolved = Vec::new();
+    for (slot, kind) in kinds.iter().enumerate() {
+        for (class_slot, class) in HEAP_UNRESOLVED_CLASSES.iter().enumerate() {
+            let count = HEAP_UNRESOLVED[slot][class_slot].load(Ordering::Relaxed);
+            if count != 0 {
+                unresolved.push(format!("{kind}@{class}:{count}"));
+            }
+        }
+    }
+    format!(
+        "heap_whole_bound=[{}] heap_whole_descriptors=[{}] heap_empty_bound=[{}] \
+         heap_bound_descriptors={} heap_unresolved=[{}]",
+        whole.join(","),
+        whole_entries.join(","),
+        empty.join(","),
+        HEAP_BOUND_DESCRIPTORS.load(Ordering::Relaxed),
+        unresolved.join(",")
+    )
+}
+
+/// Resets the heap-bind counters (tests only).
+#[cfg(test)]
+pub fn reset_heap_bind_counters() {
+    use std::sync::atomic::Ordering;
+    for slot in 0..HEAP_KIND_COUNT {
+        HEAP_WHOLE_BOUND[slot].store(0, Ordering::Relaxed);
+        HEAP_WHOLE_DESCRIPTORS[slot].store(0, Ordering::Relaxed);
+        HEAP_EMPTY_BOUND[slot].store(0, Ordering::Relaxed);
+        for class in 0..HEAP_CLASS_COUNT {
+            HEAP_UNRESOLVED[slot][class].store(0, Ordering::Relaxed);
+        }
+    }
+    HEAP_BOUND_DESCRIPTORS.store(0, Ordering::Relaxed);
+}
+
 /// Counts and reports one manifest refusal.
 pub fn note_manifest_refusal(refusal: ManifestRefusal) {
     let slot = refusal.stage.slot() * 8 + refusal.role.slot();
@@ -1691,8 +1864,9 @@ pub fn binding_census() -> String {
     }
     format!(
         "manifests={build} manifest_entries={entries} real_heap_bindings={heaps} \
-         bind_index_invalid={invalid} manifest_refusals=[{}]",
-        refusals.join(",")
+         bind_index_invalid={invalid} manifest_refusals=[{}] {}",
+        refusals.join(","),
+        heap_bind_census()
     )
 }
 
