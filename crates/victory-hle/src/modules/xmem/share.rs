@@ -1208,6 +1208,16 @@ pub(crate) fn back_committed_region(at: usize, size: usize) -> CommittedBacking 
         note_commit_outcome(CommitOutcome::Provider);
         return CommittedBacking::Unchanged;
     }
+    // C70: the commit the caller just made is released here and replaced.
+    // The next two events (a map, or a lost restore) say what the title's
+    // range became.
+    victory_gpu::guest_va::record(
+        victory_gpu::guest_va::Op::Release,
+        at,
+        map_size,
+        PAGE_NOACCESS,
+        "xmem.share",
+    );
     // SAFETY: `[at, at + map_size)` is free address space just released: the
     // original allocation was this page-rounded size (`own_commit` proved it).
     let placeholder = unsafe {
@@ -1245,6 +1255,14 @@ pub(crate) fn back_committed_region(at: usize, size: usize) -> CommittedBacking 
         discard(section);
         return restore_or_lost(at, map_size);
     }
+    // C70: the title's committed range is a view of the share file again.
+    victory_gpu::guest_va::record(
+        victory_gpu::guest_va::Op::Map,
+        at,
+        map_size,
+        PAGE_READWRITE,
+        "xmem.share",
+    );
     // The bytes at these addresses are new (a zeroed commit): pages the GPU
     // side guarded for the old contents are stale.
     victory_gpu::title_memory_remapped(at, map_size);
@@ -1346,9 +1364,26 @@ fn restore_or_lost(at: usize, size: usize) -> CommittedBacking {
     };
     if restored as usize == at {
         note_commit_outcome(CommitOutcome::Provider);
+        // C70: the anonymous commit is back at the same address.
+        victory_gpu::guest_va::record(
+            victory_gpu::guest_va::Op::Map,
+            at,
+            size,
+            PAGE_READWRITE,
+            "xmem.share.restore",
+        );
         CommittedBacking::Unchanged
     } else {
         note_commit_outcome(CommitOutcome::Lost);
+        // C70: the caller's commit was released and the restore landed
+        // elsewhere; `at` stays unmapped and `XMemVirtualAlloc` returns null.
+        victory_gpu::guest_va::record(
+            victory_gpu::guest_va::Op::Release,
+            at,
+            size,
+            0,
+            "xmem.share.lost",
+        );
         CommittedBacking::Lost
     }
 }

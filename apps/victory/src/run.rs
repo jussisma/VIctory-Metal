@@ -437,6 +437,20 @@ pub fn run(
     }
     victory_loader::report_crashes();
     victory_loader::log_crashes_to(temp.with_file_name("crashes.log"));
+    // C70: the guest VA ledger (VICTORY_GUEST_VA_TRACE=1) and the probe
+    // address (VICTORY_GUEST_VA_PROBE) print nothing when disarmed.
+    if let Some(line) = victory_gpu::guest_va::startup_line() {
+        println!("{line}");
+        // The ledger's crash-time answer goes through the runtime's
+        // unhandled-exception filter (`set_unhandled_exception_filter`); it
+        // is installed ahead of the loader's own so the dump runs even when
+        // the title never registers a filter. A title that later registers
+        // one still takes its place, as before.
+        victory_hle::modules::kernel::SetUnhandledExceptionFilter(0);
+        for line in victory_gpu::guest_va::probe_lines().unwrap_or_default() {
+            println!("{line}");
+        }
+    }
     victory_hle::runtime::use_console_timers();
     #[cfg(feature = "diagnostics")]
     diagnostics(&image, &cfg);
@@ -457,6 +471,17 @@ pub fn run(
         .join()
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
     println!("title exited with {code}");
+    // C70: what the guest VA ledger and the pipeline-overlap counter saw;
+    // nothing when each is disarmed.
+    if victory_gpu::guest_va::enabled() {
+        println!("{}", victory_gpu::guest_va::summary_line());
+        for line in victory_gpu::guest_va::probe_lines().unwrap_or_default() {
+            println!("{line}");
+        }
+    }
+    if let Some(line) = victory_gpu::native_metal::overlap::summary_line() {
+        println!("{line}");
+    }
     Ok(code)
 }
 

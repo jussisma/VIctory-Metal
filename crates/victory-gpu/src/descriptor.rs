@@ -1514,6 +1514,18 @@ fn create_heap_impl(
     #[cfg(not(windows))]
     let _ = visible;
     let result = object::hand_out(DESCRIPTOR_HEAP, heap, iid, &HEAP_IIDS, out);
+    // C70: a title-placed heap's first descriptor is the address the title
+    // gets as both its CPU and its GPU handle; the runtime's own memory is
+    // recorded by `Memory`, so it is not recorded twice.
+    if placed && result == crate::object::S_OK {
+        crate::guest_va::record(
+            crate::guest_va::Op::Map,
+            start as usize,
+            usize::try_from(size).unwrap_or(usize::MAX),
+            crate::guest_va::PAGE_READWRITE,
+            "gpu.heap.placed",
+        );
+    }
     #[cfg(windows)]
     if visible && result == crate::object::S_OK {
         if placed && desc.kind == VIEWS_KIND {

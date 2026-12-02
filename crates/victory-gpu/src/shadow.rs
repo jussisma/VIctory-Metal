@@ -1105,6 +1105,19 @@ impl Shadow {
 
 impl Drop for Shadow {
     fn drop(&mut self) {
+        // C70: an aliased copy's title range shares physical pages with the
+        // D3D12 buffer this shadow holds; releasing the buffer returns that
+        // range to the system, so a title pointer into it faults from here
+        // on. Recorded before the field is dropped, in this drop's order.
+        if self.aliased {
+            crate::guest_va::record(
+                crate::guest_va::Op::Unmap,
+                self.start as usize,
+                self.len as usize,
+                0,
+                "gpu.alias",
+            );
+        }
         if let Some(slice) = self.slice {
             arena().give_back(slice);
         }

@@ -245,6 +245,27 @@ pub extern "system" fn XMemVirtualAlloc(
             "XMemVirtualAlloc"
         );
     }
+    // C70: the guest-visible events, only for an allocation that landed.
+    if !at.is_null() {
+        if kind & MEM_RESERVE != 0 {
+            victory_gpu::guest_va::record(
+                victory_gpu::guest_va::Op::Reserve,
+                at as usize,
+                size,
+                protect,
+                "xmem.alloc",
+            );
+        }
+        if kind & MEM_COMMIT != 0 {
+            victory_gpu::guest_va::record(
+                victory_gpu::guest_va::Op::Commit,
+                at as usize,
+                size,
+                protect,
+                "xmem.alloc",
+            );
+        }
+    }
     at
 }
 
@@ -450,11 +471,29 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
     unsafe {
         if attributes & ALLOC_32BIT != 0 {
             victory_gpu::unalias_region(address as usize);
+            // C70: the title's 32-bit range goes away; the ledger names the
+            // extent when this allocation's map is still retained.
+            let len = victory_gpu::guest_va::extent_at(address as usize).unwrap_or(0);
+            victory_gpu::guest_va::record(
+                victory_gpu::guest_va::Op::Free,
+                address as usize,
+                len,
+                0,
+                "xmem.free",
+            );
             VirtualFree(address, 0, MEM_RELEASE);
             return;
         }
         let user = address.cast::<u8>();
         let [size, align] = user.sub(HEADER).cast::<[usize; 2]>().read();
+        // C70: the header-prefixed block's user range goes away.
+        victory_gpu::guest_va::record(
+            victory_gpu::guest_va::Op::Free,
+            address as usize,
+            size,
+            0,
+            "xmem.free",
+        );
         dealloc(
             user.sub(align),
             Layout::from_size_align_unchecked(size, align),
@@ -1170,6 +1209,15 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
             error = %std::io::Error::last_os_error(),
             "mapping physical pages failed (not a placeholder?)"
         );
+        // C70: the placeholder was released above and the view was never
+        // mapped, so the title's range is gone. The ledger names it.
+        victory_gpu::guest_va::record(
+            victory_gpu::guest_va::Op::Unmap,
+            base,
+            len,
+            0,
+            "xmem.pages.failed",
+        );
         return false;
     }
     let mapped = commit(base, len);
@@ -1191,6 +1239,14 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
     if !mapped {
         // SAFETY: the view just mapped, back to a placeholder.
         unsafe { UnmapViewOfFile2(GetCurrentProcess(), view, MEM_PRESERVE_PLACEHOLDER) };
+        // C70: the bytes were mapped and are now placeholder again.
+        victory_gpu::guest_va::record(
+            victory_gpu::guest_va::Op::Unmap,
+            base,
+            len,
+            0,
+            "xmem.pages.failed",
+        );
         return false;
     }
     // New contents, read-write: the GPU side's copies no longer guard it.
@@ -1203,6 +1259,14 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
     }
     physical.views.insert(base, (len, slice));
     physical.views_changed();
+    // C70: the title's range is mapped again (physical pages or an alias).
+    victory_gpu::guest_va::record(
+        victory_gpu::guest_va::Op::Map,
+        base,
+        len,
+        PAGE_READWRITE,
+        "xmem.pages",
+    );
     true
 }
 
@@ -1345,6 +1409,16 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
                 MEM_PRESERVE_PLACEHOLDER,
             )
         };
+        // C70: record the range the view covered before the head and tail
+        // (if any) are mapped again below, so the ledger's order is the
+        // address space's.
+        victory_gpu::guest_va::record(
+            victory_gpu::guest_va::Op::Unmap,
+            at,
+            size,
+            0,
+            "xmem.pages",
+        );
         if at < base {
             map(physical, at, base - at, slice.clone());
         }

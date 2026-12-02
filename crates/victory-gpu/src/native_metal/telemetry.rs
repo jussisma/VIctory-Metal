@@ -67,6 +67,8 @@ use std::sync::atomic::{AtomicI32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
+use crate::native_metal::overlap;
+
 use victory_metal::wire::ListIdentity;
 
 /// How many recent frames the window keeps (all of them, in order).
@@ -2618,6 +2620,9 @@ pub fn snapshot_and_reset() -> TelemetrySnapshot {
 
 /// Logs the process-wide window as one line and starts a new window.
 pub fn log_frame() {
+    // C70: the frame boundary the pipeline-overlap counter measures from;
+    // one cached boolean read when the counter is off.
+    overlap::note_frame();
     let snapshot = snapshot_and_reset();
     tracing::info!(%snapshot, "native frame telemetry");
 }

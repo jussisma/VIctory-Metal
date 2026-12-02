@@ -3867,6 +3867,7 @@ impl MetalProducer {
         }
         self.graphics.pipeline = Some(pipeline_id);
         self.dirty.pipeline = true;
+        crate::native_metal::overlap::note_pipeline_bind("graphics", pipeline_id);
         Ok(())
     }
 
@@ -4871,6 +4872,7 @@ impl MetalProducer {
             });
         }
         self.mesh_pipeline = Some(pipeline_id);
+        crate::native_metal::overlap::note_pipeline_bind("mesh", pipeline_id);
         Ok(())
     }
 
@@ -4892,6 +4894,7 @@ impl MetalProducer {
         }
         self.compute.pipeline = Some(pipeline_id);
         self.compute.pipeline_refused = false;
+        crate::native_metal::overlap::note_pipeline_bind("compute", pipeline_id);
         match crate::native_metal::pso::compute_threadgroup_for(pipeline_id) {
             Some(size) => {
                 self.compute.local_size = Some(size);

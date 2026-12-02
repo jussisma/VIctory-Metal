@@ -757,6 +757,15 @@ impl Memory {
         };
         // SAFETY: the allocator handed out `layout.size()` bytes.
         unsafe { ptr.as_ptr().write_bytes(0, layout.size()) };
+        // C70: a descriptor heap's memory is a guest-visible range: the
+        // title's CPU handle is this address.
+        crate::guest_va::record(
+            crate::guest_va::Op::Map,
+            ptr.as_ptr() as usize,
+            layout.size(),
+            crate::guest_va::PAGE_READWRITE,
+            "gpu.heap",
+        );
         Ok(Memory {
             ptr,
             layout,
@@ -783,6 +792,14 @@ impl Memory {
             .ok_or(E_INVALIDARG)?;
         // SAFETY: the size is non-zero.
         let ptr = NonNull::new(unsafe { alloc_zeroed(layout) }).ok_or(E_OUTOFMEMORY)?;
+        // C70: a heap or resource's memory is a guest-visible range.
+        crate::guest_va::record(
+            crate::guest_va::Op::Map,
+            ptr.as_ptr() as usize,
+            layout.size(),
+            crate::guest_va::PAGE_READWRITE,
+            "gpu.memory",
+        );
         Ok(Memory {
             ptr,
             layout,
@@ -793,6 +810,14 @@ impl Memory {
 
 impl Drop for Memory {
     fn drop(&mut self) {
+        // C70: the range goes at the release, whatever freed it.
+        crate::guest_va::record(
+            crate::guest_va::Op::Free,
+            self.ptr.as_ptr() as usize,
+            self.layout.size(),
+            0,
+            "gpu.memory.free",
+        );
         match self.title {
             Some((attributes, free)) => free(self.ptr.as_ptr().cast(), attributes),
             // SAFETY: allocated in `new` with this layout.
