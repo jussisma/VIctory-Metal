@@ -1,6 +1,6 @@
-# Native ARM64 Metal Graphics Backend — Engineering Chronicle (Cycles 60–69)
+# Native ARM64 Metal Graphics Backend — Engineering Chronicle (Cycles 60–71)
 
-> **Purpose:** Reproducible, clean-room engineering chronicle of the iterative architecture, experiments, negative results, reverts, and verified Apple Silicon (M4 Max) hardware measurements for `VIctory-Metal` from `cycle-59` (`514e860e`) through `cycle-69` (`60179d17`).
+> **Purpose:** Reproducible, clean-room engineering chronicle of the iterative architecture, experiments, negative results, reverts, and verified Apple Silicon (M4 Max) hardware measurements for `VIctory-Metal` from `cycle-59` (`514e860e`) through `cycle-71` (`3839ae67`).
 > **Scope & Compliance:** All measurements were collected on Apple M4 Max (macOS, `aarch64-apple-darwin` native host + Win64 guest under CrossOver Wine/Rosetta 2) with authorized local test inputs. No proprietary executables, assets, or keys are included.
 
 ---
@@ -32,6 +32,8 @@ Every engineering cycle follows an evidence-driven loop:
 | Cycle 67 | `cycle-67` (`93c69a13`) | `ExecuteIndirect` type-10 (12 B) dispatch, staged byte copy, viewport/scissor clip | 0 crashes (c67-final4) | 855 → **0 / 35** | `ExecuteIndirect` drops **`4,496 → 0`** | **0** | `indirect_encoded` **`140k → 647k`** (4.6×) |
 | Cycle 68 | `cycle-68` (`da06e472`) | Mip-derived pass extents, mesh/root-plan kind matching, compute threadgroup wiring | 0 crashes (`5,841` presents) | **35 → 2** | `missing_threadgroup`: **`174 → 0`** | **0** | `USER_DATA` refusals: **`35 → 0`** |
 | Cycle 69 | `cycle-69` (`60179d17`) | Input latch (`press_observed`), live-texture copy bounds, framegraph probe | 0 crashes (`3,127` presents) | **2 → 0** | **`0`** | **0** | **Full 37-pass deferred 3D renderer enumerated** (`frame 2700`); isolated hidden Metal `SubmissionsIgnored` GPU fault |
+| Cycle 70 | `cycle-70` (`66b7f513`) | Tracing sink, first-GPU-error recorder, guest VA ledger, whole-descriptor-heap binding | 0 crashes (`2,832` presents) | 177 | `0` | `0` | **42-pass / 472-draw world frame encoded**; first GPU fault named (hang on `compute#0`); live opening scene on screen |
+| Cycle 71 | `cycle-71` (`3839ae67`) | Named pipeline/shader attribution, real fence retirement, guest heap-identity seam, whole-heap budget experiment (reverted) | 0 crashes (`2,440` presents) | 128 | `0` | `0` | Hang class **eliminated** (`41,317 → 21,743` faults, all `SubmissionsIgnored` cascade after one named `PageFault`); **47-pass / 330-draw world frame** enumerated; opening-screen frames sample clean (`0` failures) |
 
 ---
 
@@ -138,3 +140,29 @@ Every subsequent cycle (`cycle-70`, `cycle-71`, …) appends a verified section 
   2. `heap_unresolved kind=resource class=over_cap count=1` (`5`) — resource heap exceeds per-bind descriptor cap.
   3. New fault class: `code=2 Caused GPU Hang Error (kIOGPUCommandBufferCallbackErrorHang)` on `compute#0` (requires recording compute pipeline ID at `setComputePipelineState:` in the fault recorder).
   4. Visual observation on the opening scene: intermittent flickering (disappearance + brief correction of geometry/text extrusion), pointing to a CPU↔GPU dynamic buffer/fence synchronization or snapshot retain-evict race (`FRAMES_IN_FLIGHT = 3`, `device.rs:21991`).
+
+### Cycle 71 (`cycle-71`, `66b7f513`..`3839ae67`) — Named Fault Attribution, Real Fence Retirement & the Cost of a Whole Heap
+- **Hypothesis under test:** cycle 70 left three separate defects whose counters were unambiguous but whose *identity* was unknown - an unresolved sampler heap, a resource heap past the per-bind bound, and a GPU fault the recorder could only name as `compute#0 pipe=0`. The cycle's premise was that naming the offending pipeline and making the heap path honest would let the next boot separate a *binding* defect from a *synchronization* defect.
+- **Attribution (root causes proven, not assumed):**
+  - **`pipe=0` was an instrumentation gap, not a driver fact.** Encoders are created before a pipeline exists, so the label was formatted with `pipeline_id = 0`. `note_encoder_pipeline` / `note_encoder_shader` now update the live encoder's label and its `faulted=`/`trail=` row when the real pipeline is set, and the wire id is threaded into every prepared op (`PreparedDispatch`, `PreparedComputeOp::Pipeline`, `PreparedV3Dispatch`, `DispatchIndirect`, the indirect render path) plus the render, registry and indirect kernels. Fault lines now read `pipe=<id>` and `shader=<16 hex>` or an explicit `?`, never a fabricated zero.
+  - **The bound-buffer list is the decisive datum.** The first fault now carries `bufs=<address>@<length>`; the faulting compute binds `…@40`, `…@1680` and **`…@8`**, and the eight-byte binding is the empty whole-descriptor-heap placeholder. The shader dereferences descriptors read from a buffer that holds none.
+  - **The resource heap was refused by a byte budget, not a descriptor cap.** Identity words show `count=1,245,184`, `stride=32`, `gpu_base=0xe1b0000`, `offset=0x9300000`: `1,245,184 × 32 = 39,845,888` source bytes against a `32 MiB` read bound (whole-heap entries are 24 B, so converted is 29.9 MiB).
+  - **The sampler heap is genuinely unshareable in place.** `start=0xd42d240`, `count=128`, `stride=16`, `allocation_matched=false`, no containing mapping among 6,732 registered mappings. Wine/Win64 probes show a mid-64 KiB `at` exists only as a sub-commit of a plain reservation; the window cannot be re-reserved (`87`), the sub-commit cannot be released (`487`), and `MapViewOfFile3` needs a 64 KiB base (`1132`). No page-window share view can reach `Shared` without stealing live neighbouring commits.
+  - **One real synchronization defect was found and fixed.** A live session with no fence page published every pending signal at submit *acceptance* while the transport is asynchronous (ADR-017), so a title could overwrite a buffer the GPU still read. A live session now holds those signals; only a disconnected session completes immediately. The competing hypotheses - global sequence misordering across queues, present ordering, retire lifetimes - were **refuted with tests**, not argued.
+  - **The guest identity seam was dropping information.** `CreatedRangeResolver` did not forward `mappings()` (so the title memory map was never sent and the heap diagnostic read `mappings=0`) and bypassed `resolve_prefix`; both now delegate, and every heap refusal prints the resolver reason, the mapping count, the containing allocation and the registration class.
+- **Reverted experiment (negative result, measured):** sizing the whole-heap budget for the measured heap (`2^21` descriptors, 32 MiB converted, 64 MiB read) removes `over_cap` but converts 39.8 MB and rebuilds 29.9 MB per bind. `c71-armed2` never crossed the consent page: host p95 **226.7 ms** and **16.4 fps** against `4.07 ms` / `123.7 fps` in the same-window control, with 13,246 submissions instead of 64,511. `errors=0` in that boot is a **coverage gap**, not a fix - the same trap cycle 70 documented. Reverted in `3839ae67`; the budget is only viable once a converted heap is cached and invalidated by an explicit guest signal (ADR-C71-5).
+- **Measured on Apple M4 Max (`diag`, 1280×720, 540 s armed boots, `VICTORY_METAL_GPU_FAULT_TRACE=1`, framegraph probe `every:600`):**
+
+  | boot | consent | presenting | host p95 | GPU faults | hang records | first fault | world frame |
+  |---|---|---:|---:|---:|---:|---|---|
+  | `c70-wholeheap1` | crossed | 2,832 | 3.60 ms | 41,317 | 3 | `compute#0 pipe=0` code=2 | 42 passes / 472 draws |
+  | `c71-armed1` | crossed, f2040 | 2,490 | 3.14 ms | 20,876 | **0** | `compute pipe=14969` code=3 | 31 passes, 18 sample-failed |
+  | `c71-armed3` | crossed, f1980 | 2,440 | 3.12 ms | 21,743 | **0** | `compute pipe=14467` code=3 | **47 passes / 330 draws**, 21 sample-failed |
+
+  Opening-screen frames now sample cleanly (`frame 600/1200/1800`: 4 passes, every drawn pass measured, `0` sample failures, `max_rgba=249,249,249` for the UI text). The `SubmissionsIgnored` cascade that follows the single address fault is what empties the world frame's readbacks.
+- **Tests and validation:** `victory-metal --lib` 937, `victory-gpu --lib` 697, `victory-hle --lib` 89; new hardware tests `c71_sampler_heap_gpu` (1), `c71_fault_attribution_gpu` (2), `c71_fence_sync_gpu` (3), `c71_pipe_wire_gpu` (2); new guest tests `c71_heap_identity` (3), `c71_heap_mapping` (3). Full matrix in `.swarm/logs/c71-validation-*.log`.
+- **Open gates (precise, costed):**
+  1. **Cache the converted whole heap.** One conversion of the measured heap costs ~200 ms; it must be built once per heap identity and invalidated by an explicit guest dirty/version signal, otherwise either the budget stays too small (empty heap, address fault) or the host runs at 16 fps.
+  2. **Sampler heap sharing.** Either placeholder-backed reservations (so a sub-commit can be mapped as a share view) or a guest-converted heap field in the wire; the in-place page-window route is proven impossible on this host.
+  3. **Sampler entry identity.** Whole-heap sampler entries carry a content hash; the converter's sampler handle layout was not verified, and it is unreachable while the heap cannot resolve.
+  4. **World readbacks.** With the address fault removed, the 45+ pass world frame must reach `sample_failures=0` and non-zero pixels, which is the cycle-70 gate unchanged.
