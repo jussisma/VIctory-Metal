@@ -113,6 +113,9 @@ pub struct CopyPathTotals {
     pub view_relabel: u64,
     /// Copies through a transient buffer (one texel per 4x4 block).
     pub texel_recast: u64,
+    /// Copies whose two addressed boxes were bridged row-for-row through a
+    /// transient buffer because no single blit can move those formats.
+    pub staged_bytes: u64,
     /// Copies of the float depth plane out of a depth/stencil texture.
     pub depth_plane: u64,
     /// Refused copy format pairs, every one with a named class.
@@ -137,8 +140,13 @@ impl CopyPathTotals {
             .collect::<Vec<_>>()
             .join(",");
         format!(
-            "identical={} view_relabel={} texel_recast={} refused={} classes={{{classes}}} depth_plane={}",
-            self.identical, self.view_relabel, self.texel_recast, self.refused, self.depth_plane
+            "identical={} view_relabel={} texel_recast={} staged_bytes={} refused={} classes={{{classes}}} depth_plane={}",
+            self.identical,
+            self.view_relabel,
+            self.texel_recast,
+            self.staged_bytes,
+            self.refused,
+            self.depth_plane
         )
     }
 
@@ -162,6 +170,11 @@ impl CopyPathTotals {
             CopyRelation::TexelRecast(_) => {
                 let first = self.texel_recast == 0;
                 self.texel_recast = self.texel_recast.saturating_add(1);
+                first
+            }
+            CopyRelation::StagedBytes => {
+                let first = self.staged_bytes == 0;
+                self.staged_bytes = self.staged_bytes.saturating_add(1);
                 first
             }
             CopyRelation::DepthPlane => {
@@ -439,6 +452,11 @@ pub(crate) enum CopyRelation {
     ViewRelabel,
     /// One texel of the uncompressed end is one block of the compressed end.
     TexelRecast(RecastDirection),
+    /// The two addressed boxes hold the same number of bytes in whole rows;
+    /// copy each side's exact rows through one transient buffer. This moves
+    /// bytes only: no channel conversion, no sRGB interpretation, no invented
+    /// compression.
+    StagedBytes,
     /// The float32 depth plane of a packed depth/stencil texture.
     DepthPlane,
     /// A pair no single blit shape can move, refused by this name.
@@ -452,6 +470,7 @@ impl CopyRelation {
             Self::Identical => "identical",
             Self::ViewRelabel => "view-relabel",
             Self::TexelRecast(direction) => direction.name(),
+            Self::StagedBytes => "staged-bytes",
             Self::DepthPlane => "depth-plane",
             Self::Refuse(reason) => reason.name(),
         }
@@ -594,20 +613,57 @@ pub(crate) fn classify_copy(
     if is_srgb_twin(src_mtl, dst_mtl) {
         return even(CopyRelation::ViewRelabel);
     }
-    let (direction, uncompressed_bytes, block_bytes) = match (src, dst) {
+    let recast = match (src, dst) {
         (StorageBytes::Texel(bytes), StorageBytes::Block(block)) => {
-            (RecastDirection::TexelToBlock, bytes, block)
+            Some((RecastDirection::TexelToBlock, bytes, block))
         }
         (StorageBytes::Block(block), StorageBytes::Texel(bytes)) => {
-            (RecastDirection::BlockToTexel, bytes, block)
+            Some((RecastDirection::BlockToTexel, bytes, block))
         }
-        _ => return refuse(CopyRefusal::FormatFamily),
+        _ => None,
     };
-    if uncompressed_bytes != block_bytes {
-        return refuse(CopyRefusal::RecastTexelSize);
+    if let Some((direction, uncompressed_bytes, block_bytes)) = recast {
+        if uncompressed_bytes != block_bytes {
+            // One texel is not one block. A texel -> block pair whose two
+            // storage widths differ has no byte-exact rows either, so it stays
+            // the named refusal the earlier cycles pinned (c63).
+            return refuse(CopyRefusal::RecastTexelSize);
+        }
+        match classify_recast(direction, size, source_level, destination_level) {
+            Ok(plan) => return plan,
+            Err(reason) => {
+                // A box wider than the one-texel-per-block map can still be a
+                // whole-row byte move: the addressed source bytes may fill
+                // whole destination rows under another height.
+                if direction == RecastDirection::TexelToBlock
+                    && let Some(plan) =
+                        staged_bytes_plan(src_mtl, dst_mtl, size, source_level, destination_level)
+                {
+                    return plan;
+                }
+                return refuse(reason);
+            }
+        }
     }
+    // Two uncompressed formats never recast. When the addressed source bytes
+    // fill whole destination rows with an equal total, bridge them through a
+    // transient buffer. Block sources stay out: their addressed box is in
+    // block units and no live title pair needs that direction.
+    if let Some(plan) = staged_bytes_plan(src_mtl, dst_mtl, size, source_level, destination_level) {
+        return plan;
+    }
+    refuse(CopyRefusal::FormatFamily)
+}
+
+/// The legal one-texel-per-block recast, or the named reason it cannot run.
+fn classify_recast(
+    direction: RecastDirection,
+    size: [usize; 3],
+    source_level: [usize; 3],
+    destination_level: [usize; 3],
+) -> Result<CopyPlan, CopyRefusal> {
     if size.contains(&0) {
-        return refuse(CopyRefusal::RecastExtent);
+        return Err(CopyRefusal::RecastExtent);
     }
     let compressed_level = match direction {
         RecastDirection::TexelToBlock => destination_level,
@@ -616,7 +672,7 @@ pub(crate) fn classify_copy(
     let mut block_box = size;
     for axis in 0..2 {
         if size[axis] > compressed_level[axis].div_ceil(4) {
-            return refuse(CopyRefusal::RecastExtent);
+            return Err(CopyRefusal::RecastExtent);
         }
         block_box[axis] = size[axis].saturating_mul(4).min(compressed_level[axis]);
     }
@@ -627,13 +683,82 @@ pub(crate) fn classify_copy(
     if box_leaves_level(source_box, source_level)
         || box_leaves_level(destination_box, destination_level)
     {
-        return refuse(CopyRefusal::RecastExtent);
+        return Err(CopyRefusal::RecastExtent);
     }
-    CopyPlan {
+    Ok(CopyPlan {
         relation: CopyRelation::TexelRecast(direction),
         source_box,
         destination_box,
+    })
+}
+
+/// The byte-exact staged bridge, or `None` when the bytes cannot correspond.
+///
+/// The addressed `size` is the source box. Its exact rows are concatenated in
+/// a transient buffer; the destination consumes the same byte stream in its
+/// own exact rows, spanning the destination level from the origin. The bridge
+/// is legal only when:
+///
+/// * the source is uncompressed (its box is already in source texels);
+/// * the source bytes are a whole number of destination rows;
+/// * those rows (four texels each for a block-compressed destination) fit the
+///   destination level.
+///
+/// Every other shape returns `None` and the caller emits the existing named
+/// refusal: no byte is dropped, padded or reinterpreted.
+fn staged_bytes_plan(
+    src_mtl: usize,
+    dst_mtl: usize,
+    size: [usize; 3],
+    source_level: [usize; 3],
+    destination_level: [usize; 3],
+) -> Option<CopyPlan> {
+    if size.contains(&0) || size[2] != 1 {
+        return None;
     }
+    let StorageBytes::Texel(source_texel) = storage_bytes(src_mtl)? else {
+        return None;
+    };
+    let destination_storage = storage_bytes(dst_mtl)?;
+    if box_leaves_level(size, source_level) {
+        return None;
+    }
+    let source_row = size[0].checked_mul(source_texel)?;
+    let source_total = source_row.checked_mul(size[1])?;
+    if source_total == 0 {
+        return None;
+    }
+    // The destination lays the byte stream in whole rows of the remaining
+    // level width. A block-compressed destination needs whole block rows.
+    let destination_width = destination_level[0];
+    if destination_width == 0 {
+        return None;
+    }
+    if matches!(destination_storage, StorageBytes::Block(_)) && !destination_width.is_multiple_of(4)
+    {
+        return None;
+    }
+    let destination_row = exact_row_bytes(dst_mtl, destination_width)?;
+    if destination_row == 0 || !source_total.is_multiple_of(destination_row) {
+        return None;
+    }
+    let destination_buffer_rows = source_total / destination_row;
+    let destination_height = match destination_storage {
+        StorageBytes::Texel(_) => destination_buffer_rows,
+        StorageBytes::Block(_) => destination_buffer_rows.checked_mul(4)?,
+    };
+    if destination_height == 0 || destination_height > destination_level[1] {
+        return None;
+    }
+    let destination_box = [destination_width, destination_height, 1];
+    if box_leaves_level(destination_box, destination_level) {
+        return None;
+    }
+    Some(CopyPlan {
+        relation: CopyRelation::StagedBytes,
+        source_box: size,
+        destination_box,
+    })
 }
 
 /// Whether a box is outside a level on any axis.
@@ -1516,6 +1641,167 @@ pub(crate) fn copy_texture_recast(enc: objc::Id, recast: &TextureRecast) -> Resu
     )
 }
 
+/// One byte-exact staged copy: exact source rows -> transient buffer -> exact
+/// destination rows.
+///
+/// Both hops use their own exact row bytes, so the transient buffer is one
+/// contiguous byte stream: no padding on either side, no channel or sRGB
+/// interpretation, no invented compression. The constructor proves the two
+/// addressed boxes cover the same byte count before any selector exists.
+pub(crate) struct TextureStaged {
+    /// Source subresource.
+    source: TextureSubresourceRef,
+    /// Source box origin, in source texels.
+    source_origin: [usize; 3],
+    /// Source box size, in source texels.
+    source_size: [usize; 3],
+    /// Destination subresource.
+    destination: TextureSubresourceRef,
+    /// Destination box origin, in destination texels.
+    destination_origin: [usize; 3],
+    /// Destination box size, in destination texels.
+    destination_size: [usize; 3],
+    /// Transient buffer both hops share, owned until the copy has completed.
+    buffer: ObjcObject,
+    /// Exact source row bytes: the first hop's buffer pitch.
+    source_bytes_per_row: usize,
+    /// Exact destination row bytes: the second hop's buffer pitch.
+    destination_bytes_per_row: usize,
+}
+
+impl TextureStaged {
+    /// Validates both boxes, proves equal byte totals and acquires the buffer.
+    pub(crate) fn new(
+        source: TextureSubresourceRef,
+        source_origin: [usize; 3],
+        source_size: [usize; 3],
+        destination: TextureSubresourceRef,
+        destination_origin: [usize; 3],
+        destination_size: [usize; 3],
+    ) -> Result<Self, MetalError> {
+        let source_geometry = validate_subresource("source", source)?;
+        let destination_geometry = validate_subresource("destination", destination)?;
+        // A block-compressed side addresses its origin in blocks; the encoder
+        // takes texels, exactly as the recast path already scales it.
+        let source_origin = scale_block_origin(source_origin, source_geometry.pixel_format);
+        let destination_origin =
+            scale_block_origin(destination_origin, destination_geometry.pixel_format);
+        validate_box("source", source, source_origin, source_size)?;
+        validate_box(
+            "destination",
+            destination,
+            destination_origin,
+            destination_size,
+        )?;
+        let source_row = exact_row_bytes(source_geometry.pixel_format, source_size[0]).ok_or(
+            MetalError::InvalidArg("staged source row is not one whole texel or block"),
+        )?;
+        let destination_row =
+            exact_row_bytes(destination_geometry.pixel_format, destination_size[0]).ok_or(
+                MetalError::InvalidArg("staged destination row is not one whole texel or block"),
+            )?;
+        let source_rows = buffer_rows(source_geometry.pixel_format, source_size[1]);
+        let destination_rows = buffer_rows(destination_geometry.pixel_format, destination_size[1]);
+        let source_total = source_row
+            .checked_mul(source_rows)
+            .ok_or(MetalError::InvalidArg("staged source byte range overflows"))?;
+        let destination_total = destination_row
+            .checked_mul(destination_rows)
+            .ok_or(MetalError::InvalidArg("staged destination byte range overflows"))?;
+        if source_total == 0 || source_total != destination_total {
+            return Err(MetalError::InvalidArg(
+                "staged copy sides do not cover the same bytes",
+            ));
+        }
+        // SAFETY: `source.texture` is a live `MTLTexture` and `device` is its
+        // immutable `MTLDevice` property.
+        let device = unsafe { objc::msg_send_id_0(source.texture, objc::sel(c"device")) };
+        Ok(Self {
+            source,
+            source_origin,
+            source_size,
+            destination,
+            destination_origin,
+            destination_size,
+            buffer: recast_buffer(device, source_total)?,
+            source_bytes_per_row: source_row,
+            destination_bytes_per_row: destination_row,
+        })
+    }
+}
+
+/// A wire origin in texels for a block-compressed side that addresses blocks.
+fn scale_block_origin(origin: [usize; 3], mtl: usize) -> [usize; 3] {
+    if matches!(storage_bytes(mtl), Some(StorageBytes::Block(_))) {
+        [
+            origin[0].saturating_mul(4),
+            origin[1].saturating_mul(4),
+            origin[2],
+        ]
+    } else {
+        origin
+    }
+}
+
+/// Encodes one byte-exact staged copy as texture -> buffer -> texture.
+///
+/// Both hops are recorded on the same blit encoder in submission order. The
+/// first hop lays down exact source rows with no padding; the second reads the
+/// same contiguous bytes back as exact destination rows with no padding.
+pub(crate) fn copy_texture_staged(
+    enc: objc::Id,
+    staged: &TextureStaged,
+) -> Result<(), MetalError> {
+    if enc.is_null() {
+        return Err(MetalError::InternalError("blit encoder is nil".to_string()));
+    }
+    note_copy_path(CopyRelation::StagedBytes);
+    note_copy_event(
+        BlitCopyKind::CopyTextureRegion,
+        staged.source.texture,
+        staged.destination.texture,
+    );
+    crate::macos::present::note_copy_destination_object(staged.destination.texture);
+    let origin = |values: [usize; 3]| MTLOrigin {
+        x: values[0],
+        y: values[1],
+        z: values[2],
+    };
+    // SAFETY: `enc` is a live blit encoder, both textures and the buffer are
+    // held for this submission, and both boxes were checked against live
+    // geometry with exact row pitches.
+    unsafe {
+        copy_texture_to_buffer(
+            enc,
+            staged.source.texture,
+            staged.source.slice,
+            staged.source.level,
+            origin(staged.source_origin),
+            MTLSize {
+                width: staged.source_size[0],
+                height: staged.source_size[1],
+                depth: staged.source_size[2],
+            },
+            staged.buffer.as_raw(),
+            0,
+            staged.source_bytes_per_row,
+            0,
+        );
+    }
+    copy_buffer_to_texture(
+        enc,
+        &BufferTextureCopy {
+            buffer: staged.buffer.as_raw(),
+            source_offset: 0,
+            bytes_per_row: staged.destination_bytes_per_row,
+            bytes_per_image: 0,
+            destination: staged.destination,
+            destination_origin: staged.destination_origin,
+            size: staged.destination_size,
+        },
+    )
+}
+
 /// Encodes `copyFromTexture:...toBuffer:...` for one 2D image.
 ///
 /// # Safety
@@ -2028,11 +2314,58 @@ mod tests {
     }
 
     #[test]
+    fn staged_bytes_classifies_equal_byte_boxes_and_refuses_the_rest() {
+        // Pair 2's live shape: 128x128 RGBA32_UINT (256 KiB) into a 512x512
+        // R16_UNORM level. The source bytes fill 256 whole destination rows.
+        let plan = classify_copy(123, 20, [128, 128, 1], [128, 128, 1], [512, 512, 1]);
+        assert_eq!(plan.relation, CopyRelation::StagedBytes);
+        assert_eq!(plan.source_box, [128, 128, 1]);
+        assert_eq!(plan.destination_box, [512, 256, 1]);
+
+        // Pair 1's fitting shape: 512x128 RGBA32_UINT (1 MiB) into a whole
+        // 1024x1024 BC7_UNORM level. The width exceeds the one-texel-per-block
+        // map, so the staged bridge is the only legal path.
+        let plan = classify_copy(123, 152, [512, 128, 1], [512, 512, 1], [1024, 1024, 1]);
+        assert_eq!(plan.relation, CopyRelation::StagedBytes);
+        assert_eq!(plan.source_box, [512, 128, 1]);
+        assert_eq!(plan.destination_box, [1024, 1024, 1]);
+
+        // Pair 1's live shape does not fit: 4 MiB of addressed source bytes
+        // cannot fit a 1 MiB destination level, so it keeps the named refusal.
+        assert_eq!(
+            classify_copy(123, 152, [512, 512, 1], [512, 512, 1], [1024, 1024, 1]).relation,
+            CopyRelation::Refuse(CopyRefusal::RecastExtent)
+        );
+
+        // Two uncompressed formats of equal storage width that are not an
+        // sRGB twin are byte-identical and stage.
+        let plan = classify_copy(123, 124, [64, 64, 1], [64, 64, 1], [64, 64, 1]);
+        assert_eq!(plan.relation, CopyRelation::StagedBytes);
+        assert_eq!(plan.destination_box, [64, 64, 1]);
+
+        // Three 16-byte rows are 144 bytes, not whole 1024-byte destination
+        // rows, so the bytes cannot correspond and the pair stays refused.
+        assert_eq!(
+            classify_copy(123, 20, [3, 3, 1], [3, 3, 1], [512, 512, 1]).relation,
+            CopyRelation::Refuse(CopyRefusal::FormatFamily)
+        );
+
+        // The C63 pair stays a storage-width refusal: 8-byte texel into
+        // 16-byte block is not a staged byte stream.
+        assert_eq!(
+            classify_copy(103, 134, [128, 128, 1], [128, 128, 1], [512, 512, 1]).relation,
+            CopyRelation::Refuse(CopyRefusal::RecastTexelSize)
+        );
+        assert_eq!(CopyRelation::StagedBytes.name(), "staged-bytes");
+    }
+
+    #[test]
     fn the_copy_path_census_counts_every_class_and_names_refusals() {
         reset_copy_trace();
         note_copy_path(CopyRelation::Identical);
         note_copy_path(CopyRelation::ViewRelabel);
         note_copy_path(CopyRelation::TexelRecast(RecastDirection::TexelToBlock));
+        note_copy_path(CopyRelation::StagedBytes);
         note_copy_path(CopyRelation::DepthPlane);
         note_copy_path(CopyRelation::Refuse(CopyRefusal::FormatFamily));
         note_copy_path(CopyRelation::Refuse(CopyRefusal::FormatFamily));
@@ -2041,6 +2374,7 @@ mod tests {
         assert_eq!(totals.identical, 1);
         assert_eq!(totals.view_relabel, 1);
         assert_eq!(totals.texel_recast, 1);
+        assert_eq!(totals.staged_bytes, 1);
         assert_eq!(totals.depth_plane, 1);
         assert_eq!(totals.refused, 3);
         assert_eq!(
@@ -2049,7 +2383,7 @@ mod tests {
         );
         assert_eq!(
             totals.summary(),
-            "identical=1 view_relabel=1 texel_recast=1 refused=3 \
+            "identical=1 view_relabel=1 texel_recast=1 staged_bytes=1 refused=3 \
              classes={copy-format-family:2,recast-extent:1} depth_plane=1"
         );
         reset_copy_trace();

@@ -6177,6 +6177,8 @@ enum PreparedBlitOp {
     },
     /// One texel per block: texture -> transient buffer -> texture.
     CopyTextureRecast(blit::TextureRecast),
+    /// Equal bytes, different formats: exact rows through a transient buffer.
+    CopyTextureStaged(blit::TextureStaged),
     /// Pitched upload-buffer to texture copy.
     CopyBufferToTexture(blit::BufferTextureCopy),
     /// Keeps a host-staged source alive until the copies after it are
@@ -8707,23 +8709,34 @@ fn mtl_format_name(value: usize) -> &'static str {
 /// Resolves one texture handle and reads its attachment format.
 ///
 /// The render-pass path is fail-closed: a format the renderer does not model
-/// as an attachment is refused by name.
+/// as an attachment is refused by name, and counted as a pass-attachment
+/// refusal rather than an unknown handle. The handle did resolve; only its
+/// format is unrenderable.
 fn resolve_texture(
     state: &DeviceState,
     allocations: &HashMap<(u64, u32), VmBufferId>,
     allocation_id: u64,
     generation: u32,
-) -> Option<(objc::Id, crate::macos::render::TextureInfo)> {
-    let (raw, source) = resolve_texture_handle(state, allocations, allocation_id, generation)?;
+) -> Result<(objc::Id, crate::macos::render::TextureInfo), PrepareAbort> {
+    let Some((raw, source)) = resolve_texture_handle(state, allocations, allocation_id, generation)
+    else {
+        UNKNOWN_HANDLE_ID.store(allocation_id, std::sync::atomic::Ordering::Relaxed);
+        return Err(PrepareAbort::UnknownHandle);
+    };
     match texture_info(raw) {
-        Ok(info) => Some((raw, info)),
+        Ok(info) => Ok((raw, info)),
         Err(error) => {
+            let mtl_format = raw_mtl_pixel_format(raw);
+            note_attachment_format_refusal(mtl_format, source.label());
             note_attachment_miss(format_args!(
                 "{} has no readable geometry id={allocation_id:#x} mtl_format={} error={error}",
                 source.label(),
-                raw_mtl_pixel_format(raw),
+                mtl_format,
             ));
-            None
+            Err(MetalError::InvalidArg(
+                "render pass attachment texture format is not renderable",
+            )
+            .into())
         }
     }
 }
@@ -8868,6 +8881,16 @@ fn prepare_copy_plan(
                 "a texture copy between these formats does not cover one texel per block"
             }
         })),
+        blit::CopyRelation::StagedBytes => {
+            Ok(PreparedBlitOp::CopyTextureStaged(blit::TextureStaged::new(
+                source,
+                source_origin,
+                plan.source_box,
+                destination,
+                destination_origin,
+                plan.destination_box,
+            )?))
+        }
     }
 }
 
@@ -9200,6 +9223,44 @@ fn note_attachment_miss(message: std::fmt::Arguments<'_>) {
     if NOTES.fetch_add(1, Ordering::Relaxed) < 16 {
         eprintln!("victory-metal-host: attachment {message}");
     }
+}
+
+/// Bounded counter for resolved pass attachments whose pixel format the
+/// renderer cannot describe.
+///
+/// Cycle 66 modelled every *renderable* colour format; a compressed texture
+/// used as an attachment is a different case: the handle resolves, but Metal
+/// cannot render into a block-compressed target. That is a named refusal with
+/// its own count, never a bare `UnknownHandle`.
+static ATTACHMENT_FORMAT_REFUSALS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+static ATTACHMENT_FORMAT_NOTES: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Records one resolved-but-unrenderable pass attachment and names it once.
+fn note_attachment_format_refusal(mtl_format: usize, source: &'static str) {
+    use std::sync::atomic::Ordering;
+    let count = ATTACHMENT_FORMAT_REFUSALS.fetch_add(1, Ordering::Relaxed) + 1;
+    if ATTACHMENT_FORMAT_NOTES.fetch_add(1, Ordering::Relaxed) < 8 {
+        eprintln!(
+            "victory-metal-host: attachment_format_refusal count={count} site={source} \
+             mtl_format={mtl_format} reason=unrenderable-format"
+        );
+    }
+}
+
+/// Total pass attachments refused because a resolved texture's raw pixel
+/// format is not renderable.
+pub fn attachment_format_refusal_count() -> u64 {
+    ATTACHMENT_FORMAT_REFUSALS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Clears the pass-attachment format-refusal counter (test/diagnostic only).
+#[doc(hidden)]
+pub fn reset_attachment_format_refusal_count() {
+    use std::sync::atomic::Ordering;
+    ATTACHMENT_FORMAT_REFUSALS.store(0, Ordering::Relaxed);
+    ATTACHMENT_FORMAT_NOTES.store(0, Ordering::Relaxed);
 }
 
 /// Resolves a transport texture handle through the ADR-013 texture registry.
@@ -14800,17 +14861,22 @@ fn trace_encoded_work(
     let Some(trace) = state.trace.as_mut() else {
         return;
     };
-    if trace.saturated() {
-        return;
-    }
-    let (parameters, bytes) = abi_argument_summary(abi, mesh_family);
     // ADR-069: flag each bound fragment texture that is also a render target of
     // any pass in this submission. The handle list is submission-scoped and
-    // never published.
+    // never published. This runs before the line-record cap so the heavy-pipeline
+    // sampler sees the same annotations on draws past the first ten.
     let mut texture_bindings = bindings.fragment_textures;
     for binding in texture_bindings.bindings[..texture_bindings.len as usize].iter_mut() {
         binding.sampled_is_pass_target = trace.is_pass_target(binding.texture);
     }
+    // ADR-069/C67: sample the textures of pipelines that actually draw the
+    // frame, not merely whichever ten draws the line record saw first. Runs for
+    // every encoded draw; the log itself is bounded.
+    trace.note_sampled_textures(pipeline_id, &texture_bindings);
+    if trace.saturated() {
+        return;
+    }
+    let (parameters, bytes) = abi_argument_summary(abi, mesh_family);
     let record = crate::macos::trace::DrawRecord {
         ordinal: trace.records.len() + 1,
         kind,
@@ -16169,13 +16235,7 @@ fn prepare_render_segment(    state: &mut DeviceState,
     let desired_formats = first_pipeline_color_formats(state, commands, carried, &body);
     for (index, color) in pass.colors.iter().enumerate() {
         let (texture, info) =
-            resolve_texture(state, allocations, color.allocation_id, color.generation).ok_or_else(
-                || {
-                    UNKNOWN_HANDLE_ID
-                        .store(color.allocation_id, std::sync::atomic::Ordering::Relaxed);
-                    PrepareAbort::UnknownHandle
-                },
-            )?;
+            resolve_texture(state, allocations, color.allocation_id, color.generation)?;
         if !info.format.is_color() {
             return Err(MetalError::InvalidArg(
                 "render pass colour attachment requires a colour pixel format",
@@ -16294,12 +16354,7 @@ fn prepare_render_segment(    state: &mut DeviceState,
     let depth = match &pass.depth_stencil {
         Some(depth) => {
             let (texture, info) =
-                resolve_texture(state, allocations, depth.allocation_id, depth.generation)
-                    .ok_or_else(|| {
-                        UNKNOWN_HANDLE_ID
-                            .store(depth.allocation_id, std::sync::atomic::Ordering::Relaxed);
-                        PrepareAbort::UnknownHandle
-                    })?;
+                resolve_texture(state, allocations, depth.allocation_id, depth.generation)?;
             // A depth-only pass has no colour attachment to read the pass
             // sample count from, so its depth attachment is the fact.
             let samples = texture_sample_count(texture);
@@ -21554,6 +21609,9 @@ impl DirectMetalTransport {
                             }
                             PreparedBlitOp::CopyTextureRecast(recast) => {
                                 blit::copy_texture_recast(enc, recast)?;
+                            }
+                            PreparedBlitOp::CopyTextureStaged(staged) => {
+                                blit::copy_texture_staged(enc, staged)?;
                             }
                             PreparedBlitOp::CopyBufferToTexture(copy) => {
                                 blit::copy_buffer_to_texture(enc, copy)?;
@@ -27204,6 +27262,7 @@ fragment float4 vm_host_fragment(VOut in [[stage_in]]) {
     fn an_unmodelled_attachment_format_still_refuses_a_render_pass() {
         use crate::macos::registry::{TextureDesc, TextureDimension, TextureFormat, TextureUsage};
 
+        super::reset_attachment_format_refusal_count();
         let transport = DirectMetalTransport::new().unwrap();
         transport
             .register_registry_texture(
@@ -27234,8 +27293,14 @@ fragment float4 vm_host_fragment(VOut in [[stage_in]]) {
             ],
         };
         let allocations = HashMap::from([((0x51, 1), VmBufferId(0x51))]);
-        let reply = transport.submit_v3(&submission, &allocations).unwrap();
-        assert_eq!(reply.status, ReplyStatus::UnknownHandle);
+        let error = transport
+            .submit_v3(&submission, &allocations)
+            .expect_err("a block-compressed attachment is refused by name");
+        assert_eq!(
+            error.to_string(),
+            "invalid argument: render pass attachment texture format is not renderable"
+        );
+        assert_eq!(super::attachment_format_refusal_count(), 1);
     }
 
     #[test]

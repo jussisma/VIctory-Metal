@@ -86,6 +86,35 @@ pub const MAX_TEXTURE_SAMPLES_PER_SUBMISSION: usize = 2;
 /// ADR-069: submissions whose bound fragment textures are read back per process.
 pub const MAX_TEXTURE_SAMPLE_SUBMISSIONS: u32 = 4;
 
+/// ADR-069: fragment textures published from the bounded first-ten line trace.
+///
+/// The line trace still describes the first draws, so their bindings stay
+/// visible (and a one-draw proof still produces evidence), but they may not
+/// consume the whole process-wide binding list: the heaviest pipelines get the
+/// remaining slots.
+pub const MAX_TRACE_BINDINGS: usize = 4;
+
+/// ADR-069: distinct draw pipelines whose draw counts the sampler tracks.
+///
+/// A live boot draws 64 distinct pipelines; the bound keeps the process-wide
+/// bookkeeping fixed even on a stream that never repeats a pipeline.
+pub const MAX_TRACKED_PIPELINES: usize = 128;
+
+/// ADR-069: heavy pipelines whose fragment textures are published.
+///
+/// The process-wide binding list is capped at [`MAX_TEXTURE_BINDINGS`], so a
+/// small pipeline bound cannot crowd it out.
+pub const MAX_SAMPLED_PIPELINES: usize = 4;
+
+/// ADR-069: draw count at which a pipeline counts as "heavy".
+///
+/// One more than the whole bounded line trace: a pipeline that reaches this
+/// count has drawn more times than the first-ten record can ever represent, so
+/// its textures are the ones actually drawing the frame. The sampler publishes
+/// the first draw at this count; a later heavier pipeline gets its own slot up
+/// to [`MAX_SAMPLED_PIPELINES`].
+pub const HEAVY_PIPELINE_DRAWS: u64 = MAX_TRACED_WORK as u64 + 1;
+
 /// ADR-069: edge, in texels, of the bounded sampled-texture readback grid.
 pub const TEXTURE_SAMPLE_EDGE: u32 = 8;
 
@@ -2331,6 +2360,10 @@ impl TextureSampleOutcome {
 pub struct SampledTextureEntry {
     /// One-based ordinal of this binding in the process-wide list.
     pub ordinal: u32,
+    /// Selected draw pipeline that bound it (numbers only).
+    pub pipeline_id: u64,
+    /// That pipeline's observed draw count when this binding was sampled.
+    pub pipeline_draws: u64,
     /// Stage that bound it.
     pub stage: &'static str,
     /// Metal pixel-format name.
@@ -2359,6 +2392,8 @@ impl Default for SampledTextureEntry {
     fn default() -> Self {
         Self {
             ordinal: 0,
+            pipeline_id: 0,
+            pipeline_draws: 0,
             stage: "none",
             format: "none",
             width: 0,
@@ -2378,10 +2413,12 @@ impl SampledTextureEntry {
     /// One log line: counts, class and format/size only.
     pub fn line(&self) -> String {
         format!(
-            "draw_trace_texture ordinal={} stage={} format={} size={}x{} \
-             sampled_is_pass_target={} class={} nonzero_bytes={} sampled_bytes={} \
+            "draw_trace_texture ordinal={} pipeline={} pipeline_draws={} stage={} format={} \
+             size={}x{} sampled_is_pass_target={} class={} nonzero_bytes={} sampled_bytes={} \
              distinct_pixels={} unreadable={}",
             self.ordinal,
+            self.pipeline_id,
+            self.pipeline_draws,
             self.stage,
             self.format,
             self.width,
@@ -2443,21 +2480,25 @@ impl SampledTextureEvidence {
     /// `class_zero`, `class_non_zero`, `class_partial`, `class_unreadable`,
     /// `class_not_color`, `unreadable_gone`, `unreadable_private_storage`,
     /// `unreadable_non_color_format`, `unreadable_too_large`, `bindings`. Each
-    /// row carries `ordinal`, `stage`, `format`, `width`, `height`,
-    /// `sampled_is_pass_target`, `sampled`, `class`, `nonzero_bytes`,
-    /// `sampled_bytes`, `distinct_pixels` and `unreadable`.
+    /// row carries `ordinal`, `pipeline_id`, `pipeline_draws`, `stage`,
+    /// `format`, `width`, `height`, `sampled_is_pass_target`, `sampled`,
+    /// `class`, `nonzero_bytes`, `sampled_bytes`, `distinct_pixels` and
+    /// `unreadable`.
     pub fn json_members(&self) -> String {
         let bindings = self
             .bindings
             .iter()
             .map(|entry| {
                 format!(
-                    "{{\"ordinal\": {}, \"stage\": \"{}\", \"format\": \"{}\", \
+                    "{{\"ordinal\": {}, \"pipeline_id\": {}, \"pipeline_draws\": {}, \
+                     \"stage\": \"{}\", \"format\": \"{}\", \
                      \"width\": {}, \"height\": {}, \"sampled_is_pass_target\": {}, \
                      \"sampled\": {}, \"class\": \"{}\", \"nonzero_bytes\": {}, \
                      \"sampled_bytes\": {}, \"distinct_pixels\": {}, \
                      \"unreadable\": \"{}\"}}",
                     entry.ordinal,
+                    entry.pipeline_id,
+                    entry.pipeline_draws,
                     entry.stage,
                     entry.format,
                     entry.width,
@@ -2511,15 +2552,27 @@ struct SampledTextureLog {
     bindings: Vec<SampledTextureEntry>,
     dropped: u64,
     submissions: u64,
+    /// Every tracked pipeline's draw count, bounded to
+    /// [`MAX_TRACKED_PIPELINES`]. Numbers only: a pipeline id and a count.
+    pipeline_draws: Vec<(u64, u64)>,
+    /// Heavy pipelines whose bindings were published, bounded to
+    /// [`MAX_SAMPLED_PIPELINES`], with the pipeline's current draw count.
+    sampled_pipelines: Vec<(u64, u64)>,
 }
 
 impl SampledTextureLog {
     /// Publishes one draw's bindings and returns their one-based ordinals.
-    fn note_draw(&mut self, list: &TextureBindingList) -> [u32; MAX_TEXTURE_BINDINGS] {
+    fn note_draw(
+        &mut self,
+        pipeline_id: u64,
+        pipeline_draws: u64,
+        list: &TextureBindingList,
+        limit: usize,
+    ) -> [u32; MAX_TEXTURE_BINDINGS] {
         let mut ordinals = [0u32; MAX_TEXTURE_BINDINGS];
         self.dropped = self.dropped.saturating_add(u64::from(list.dropped()));
         for (index, binding) in list.as_slice().iter().enumerate() {
-            if self.bindings.len() >= MAX_TEXTURE_BINDINGS {
+            if self.bindings.len() >= limit.min(MAX_TEXTURE_BINDINGS) {
                 self.dropped = self.dropped.saturating_add(1);
                 continue;
             }
@@ -2527,6 +2580,8 @@ impl SampledTextureLog {
             ordinals[index] = ordinal;
             self.bindings.push(SampledTextureEntry {
                 ordinal,
+                pipeline_id,
+                pipeline_draws,
                 stage: binding.stage,
                 format: binding.format,
                 width: binding.width,
@@ -2536,6 +2591,66 @@ impl SampledTextureLog {
             });
         }
         ordinals
+    }
+
+    /// Tracks one draw and publishes its bindings only when its pipeline is
+    /// heavy enough to draw the frame.
+    ///
+    /// The first-ten line trace samples whatever it happened to see first, so a
+    /// UI/rect-list pipeline could stand in for the world. This counts every
+    /// draw of every pipeline instead and publishes a pipeline's bindings once
+    /// it has drawn more times than that whole trace. At most
+    /// [`MAX_SAMPLED_PIPELINES`] pipelines are published; the census is a set
+    /// of numbers, never a per-draw payload.
+    fn note_weighted_draw(
+        &mut self,
+        pipeline_id: u64,
+        list: &TextureBindingList,
+    ) -> [u32; MAX_TEXTURE_BINDINGS] {
+        if pipeline_id == 0 {
+            return [0u32; MAX_TEXTURE_BINDINGS];
+        }
+        let weight = match self
+            .pipeline_draws
+            .iter_mut()
+            .find(|(id, _)| *id == pipeline_id)
+        {
+            Some((_, count)) => {
+                *count = count.saturating_add(1);
+                *count
+            }
+            None => {
+                if self.pipeline_draws.len() >= MAX_TRACKED_PIPELINES {
+                    return [0u32; MAX_TEXTURE_BINDINGS];
+                }
+                self.pipeline_draws.push((pipeline_id, 1));
+                1
+            }
+        };
+        if weight < HEAVY_PIPELINE_DRAWS {
+            return [0u32; MAX_TEXTURE_BINDINGS];
+        }
+        // An already-published pipeline keeps its slot and its current weight,
+        // so a later pipeline must actually out-draw the heaviest one.
+        if let Some((_, sampled_weight)) = self
+            .sampled_pipelines
+            .iter_mut()
+            .find(|(id, _)| *id == pipeline_id)
+        {
+            *sampled_weight = weight;
+            return [0u32; MAX_TEXTURE_BINDINGS];
+        }
+        let heaviest = self
+            .sampled_pipelines
+            .iter()
+            .map(|(_, sampled_weight)| *sampled_weight)
+            .max()
+            .unwrap_or(0);
+        if weight <= heaviest || self.sampled_pipelines.len() >= MAX_SAMPLED_PIPELINES {
+            return [0u32; MAX_TEXTURE_BINDINGS];
+        }
+        self.sampled_pipelines.push((pipeline_id, weight));
+        self.note_draw(pipeline_id, weight, list, MAX_TEXTURE_BINDINGS)
     }
 
     /// Silently ignores an ordinal that no published binding carries.
@@ -6782,6 +6897,7 @@ impl TraceState {
         }
         let line = record.line();
         let bindings = record.texture_bindings;
+        let pipeline_id = record.pipeline_id;
         self.records.push(record);
         self.pending_draws = self.pending_draws.saturating_add(1);
         self.last_target = record.target;
@@ -6795,8 +6911,15 @@ impl TraceState {
                 if let Some(target) = record.target {
                     log.rts.note_draw_target(target);
                 }
-                // ADR-069: publish the draw's fragment texture bindings.
-                ordinals = log.sampled_textures.note_draw(&bindings);
+                // ADR-069: the first-ten line trace still names its own
+                // bindings, but only up to a reserved slice of the list so the
+                // heavy-pipeline sampler keeps room for the world.
+                ordinals = log.sampled_textures.note_draw(
+                    pipeline_id,
+                    0,
+                    &bindings,
+                    MAX_TRACE_BINDINGS,
+                );
             });
             // Queue the first distinct textures of this submission for a bounded
             // readback. The ordinal addresses the entry published above.
@@ -6826,6 +6949,48 @@ impl TraceState {
             }
         }
         Some(line)
+    }
+
+    /// ADR-069: publishes a draw's fragment textures only when its pipeline is
+    /// one of the heavy ones, and queues them for the bounded readback.
+    ///
+    /// This runs for every encoded draw, including the ones past the
+    /// first-ten line record, so the evidence names the pipelines that draw the
+    /// frame rather than whichever ten draws arrived first.
+    pub fn note_sampled_textures(
+        &mut self,
+        pipeline_id: u64,
+        bindings: &TextureBindingList,
+    ) {
+        if !enabled() {
+            return;
+        }
+        let ordinals =
+            with_log(|log| log.sampled_textures.note_weighted_draw(pipeline_id, bindings));
+        for (index, binding) in bindings.as_slice().iter().enumerate() {
+            if self.pending_texture_samples.len() >= MAX_TEXTURE_SAMPLES_PER_SUBMISSION {
+                break;
+            }
+            if self
+                .pending_texture_samples
+                .iter()
+                .any(|sample| sample.texture == binding.texture)
+            {
+                continue;
+            }
+            let ordinal = ordinals[index];
+            if ordinal == 0 {
+                continue;
+            }
+            self.pending_texture_samples.push(PendingTextureSample {
+                ordinal,
+                texture: binding.texture,
+                format: binding.format,
+                width: binding.width,
+                height: binding.height,
+                sampled_is_pass_target: binding.sampled_is_pass_target,
+            });
+        }
     }
 
     /// Counts one sampling opportunity and reports whether it should be
@@ -10855,7 +11020,7 @@ mod tests {
             sampled_is_pass_target: true,
             ..texture_binding(0x3000)
         });
-        let ordinals = log.note_draw(&bindings);
+        let ordinals = log.note_draw(0xAA, 11, &bindings, MAX_TEXTURE_BINDINGS);
         assert_eq!(ordinals[0], 1);
         log.note_sample(
             ordinals[0],
@@ -10865,14 +11030,14 @@ mod tests {
         );
         let mut second = TextureBindingList::default();
         second.push(texture_binding(0x3001));
-        let ordinals = log.note_draw(&second);
+        let ordinals = log.note_draw(0xBB, 12, &second, MAX_TEXTURE_BINDINGS);
         log.note_sample(
             ordinals[0],
             TextureSampleOutcome::Unreadable(TEXTURE_UNREADABLE_GONE),
         );
         let mut third = TextureBindingList::default();
         third.push(texture_binding(0x3002));
-        let ordinals = log.note_draw(&third);
+        let ordinals = log.note_draw(0xCC, 13, &third, MAX_TEXTURE_BINDINGS);
         log.note_sample(ordinals[0], TextureSampleOutcome::NotColor);
 
         log.submissions = 1;
@@ -10899,6 +11064,8 @@ mod tests {
             "\"unreadable_gone\": 1",
             "\"unreadable_non_color_format\": 1",
             "\"ordinal\": 1",
+            "\"pipeline_id\": 170",
+            "\"pipeline_draws\": 11",
             "\"stage\": \"fragment\"",
             "\"format\": \"rgba8unorm\"",
             "\"width\": 64",
@@ -10916,6 +11083,47 @@ mod tests {
             json.matches('{').count(),
             json.matches('}').count(),
             "balanced braces: {json}"
+        );
+    }
+
+    /// A pipeline publishes only after it draws more times than the whole
+    /// first-ten line trace, so a light pipeline never crowds out the world.
+    #[test]
+    fn the_sampler_publishes_heavy_pipelines_not_the_first_ten_draws() {
+        let mut log = SampledTextureLog::default();
+        let mut light = TextureBindingList::default();
+        light.push(texture_binding(0x4000));
+        for draw in 0..MAX_TRACED_WORK {
+            let ordinals = log.note_weighted_draw(11, &light);
+            assert_eq!(
+                ordinals[0], 0,
+                "light pipeline draw {draw} is not published"
+            );
+        }
+        assert_eq!(
+            log.bindings.len(),
+            0,
+            "the first ten draws are not evidence"
+        );
+
+        // The heavy pipeline crosses the threshold on its eleventh draw.
+        let mut heavy = TextureBindingList::default();
+        heavy.push(texture_binding(0x5000));
+        for _ in 0..HEAVY_PIPELINE_DRAWS.saturating_sub(1) {
+            assert_eq!(log.note_weighted_draw(22, &heavy)[0], 0);
+        }
+        let ordinals = log.note_weighted_draw(22, &heavy);
+        assert_eq!(ordinals[0], 1, "the heavy pipeline is published once");
+        assert_eq!(log.bindings.len(), 1);
+        assert_eq!(log.bindings[0].pipeline_id, 22);
+        assert_eq!(log.bindings[0].pipeline_draws, HEAVY_PIPELINE_DRAWS);
+        // A later draw of the same pipeline does not append a duplicate row;
+        // it keeps the heaviest recorded count current.
+        assert_eq!(log.note_weighted_draw(22, &heavy)[0], 0);
+        assert_eq!(log.bindings.len(), 1);
+        assert_eq!(
+            log.sampled_pipelines,
+            vec![(22, HEAVY_PIPELINE_DRAWS + 1)]
         );
     }
 
