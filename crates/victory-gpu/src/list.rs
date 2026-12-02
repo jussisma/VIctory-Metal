@@ -1443,7 +1443,6 @@ pub(crate) fn metal_failures(this: This) -> u64 {
 /// the last list that names them is done; only real resolver tokens are
 /// returned for the queue to retire.
 #[cfg(windows)]
-#[allow(dead_code)]
 pub(crate) fn take_retained(this: This) -> Vec<u64> {
     if this.is_null() {
         return Vec::new();
@@ -1453,6 +1452,31 @@ pub(crate) fn take_retained(this: This) -> Vec<u64> {
     let taken =
         std::mem::take(&mut *list.metal_retained.lock().unwrap_or_else(|e| e.into_inner()));
     crate::native_metal::table_cache::split_retained(taken)
+}
+
+/// Retires the guest pins a finished native recording still holds.
+///
+/// [`take_retained`] splits the list's retained words into cached-table
+/// leases and real resolver pins. Releasing the leases is what lets the
+/// descriptor-table cache evict an entry once the last list naming it is done;
+/// without it every admitted entry stays leased for the session, the cache
+/// fills, and each later bind re-resolves the same table through the seam.
+/// The real pins are retired through the installed resolver, exactly where the
+/// queue used to be documented to retire them.
+///
+/// Only call this once the recorded work has run: `Reset` (D3D12 requires the
+/// GPU to be done with a list before it is reset) and the list's last release.
+/// The host's version-3 reply is synchronous, so `ExecuteCommandLists` has
+/// returned before either point is reached.
+#[cfg(windows)]
+fn retire_list_pins(this: This) {
+    let retained = take_retained(this);
+    if retained.is_empty() {
+        return;
+    }
+    if let Some(resolver) = crate::native_metal::bindings::resolver() {
+        crate::native_metal::bindings::retire_all(&*resolver, &retained);
+    }
 }
 
 /// Remembers pins a recorded native binding holds until the queue retires
@@ -3828,6 +3852,11 @@ extern "system" fn list_release(this: This) -> u32 {
             let state = std::mem::take(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()));
             leave(held, uploads, state);
         }
+        // A list released without a final `Reset` keeps its native pins until
+        // here: release them before the object goes.
+        if crate::backend::GpuBackend::from_env() == crate::backend::GpuBackend::Metal {
+            retire_list_pins(this);
+        }
     }
     object::release_boxed::<List>(this)
 }
@@ -3885,6 +3914,11 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
             {
                 metal.note_error(error);
             }
+            drop(metal);
+            // The list has run (or its recording was dropped); release the
+            // descriptor-table leases and retarget pins it still holds so the
+            // cache can evict and the seam can recycle its backing.
+            retire_list_pins(this);
         }
         let mut state = list.state.lock().unwrap_or_else(|e| e.into_inner());
         let old = std::mem::take(&mut *state);
