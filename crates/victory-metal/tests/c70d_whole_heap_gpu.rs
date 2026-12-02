@@ -1,0 +1,286 @@
+//! C70D hardware proof: a compute shader indexes the *whole* recorded heap.
+//!
+//! The translated MSL of a bindless shader loads a descriptor out of the implicit
+//! resource-heap argument buffer at Metal `buffer(0)`:
+//!
+//! ```text
+//! %entry = getelementptr i8, i8* <buffer(0)>, i64 index * 24
+//! %address = load <T> addrspace(1)*, <T> addrspace(1)** %entry, align 8
+//! ```
+//!
+//! The earlier C70B path bound the eight-byte zero placeholder when no per-table
+//! slice filled the role, so such a load produced a zero `gpuAddress` and faulted.
+//! This test records one active heap whose slot 0 is a raw RDNA 2 buffer
+//! descriptor naming a word the test wrote, dispatches a kernel that reads that
+//! word through the heap, and asserts the exact value reached the output buffer.
+//! A zero placeholder, a wrong heap index or a wrong device address cannot pass.
+//!
+//! Run serialized under the GPU lock, with the debug layer on:
+//!
+//! ```text
+//! MTL_DEBUG_LAYER=1 .swarm/bin/gpu-lock --wait 2400 -- \
+//!   cargo test --locked -p victory-metal --target aarch64-apple-darwin \
+//!     --test c70d_whole_heap_gpu -- --test-threads=1 --include-ignored
+//! ```
+//!
+//! Clean-room: one synthetic heap page, one synthetic shader, one output page.
+//! No guest binary, asset, path or dump.
+#![cfg(target_os = "macos")]
+
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::ptr::null_mut;
+
+use victory_metal::MetalTransport;
+use victory_metal::macos::bindings::{
+    ReflectedStage, RootParameterKind, RootParameterSpec, RootSignatureLayout,
+};
+use victory_metal::macos::device::{DirectMetalTransport, PipelineAbi};
+use victory_metal::wire::{Dispatch3d, ReplyStatus};
+use victory_metal::wire_v3::{
+    CommandV3, DescriptorHeapRefV3, DescriptorHeapsV3, PipelineRef, RootBufferView, SubmissionV3,
+};
+
+const HEAP_HANDLE: u64 = 0xC70D;
+const PAGE_BYTES: usize = 16 * 1024;
+const GPU_BASE: u64 = 0x0100_0000;
+const HEAP_COUNT: u32 = 64;
+const HEAP_STRIDE: u32 = 32;
+/// Where inside the heap page the descriptor's buffer contents live.
+const DATA_OFFSET: usize = 0x800;
+const WRITTEN: u32 = 0xDEAD_BEEF;
+
+const ALLOC_HEAP: u64 = 0x70D0;
+const ALLOC_OUT: u64 = 0x70D1;
+const GENERATION: u32 = 1;
+
+/// `heap[0].data[0]` is read through the implicit heap argument buffer and
+/// stored to the root UAV's buffer, so only a real descriptor address can
+/// produce `WRITTEN`.
+const MSL: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+
+struct HeapEntry {
+    device const uint *data;
+    long reserved0;
+    long reserved1;
+};
+
+struct Abi {
+    device uint *out;
+};
+
+kernel void heap_read(device const HeapEntry *heap [[buffer(0)]],
+                      constant Abi &abi [[buffer(2)]]) {
+    abi.out[0] = heap[0].data[0];
+}
+"#;
+
+unsafe extern "C" {
+    fn posix_memalign(memptr: *mut *mut std::ffi::c_void, alignment: usize, size: usize) -> i32;
+    fn free(ptr: *mut std::ffi::c_void);
+}
+
+/// One 16 KiB, page-aligned host page wrapped zero-copy as a Metal buffer.
+struct HostPage(*mut c_void);
+
+impl HostPage {
+    fn new() -> Self {
+        let mut raw: *mut c_void = null_mut();
+        // SAFETY: `posix_memalign` writes a valid 16 KiB-aligned allocation.
+        let rc = unsafe { posix_memalign(&mut raw, PAGE_BYTES, PAGE_BYTES) };
+        assert_eq!(rc, 0, "posix_memalign failed");
+        assert!(!raw.is_null());
+        // SAFETY: the allocation is `PAGE_BYTES` writable bytes.
+        unsafe { std::ptr::write_bytes(raw.cast::<u8>(), 0, PAGE_BYTES) };
+        Self(raw)
+    }
+
+    fn bytes(&mut self) -> &mut [u8] {
+        // SAFETY: the page is one live `PAGE_BYTES`-byte allocation.
+        unsafe { std::slice::from_raw_parts_mut(self.0.cast::<u8>(), PAGE_BYTES) }
+    }
+
+    fn raw(&self) -> *mut u8 {
+        self.0.cast()
+    }
+
+    fn word(&self, offset: usize) -> u32 {
+        // SAFETY: `offset` is inside the live page.
+        unsafe { std::ptr::read((self.0.cast::<u8>().add(offset)).cast::<u32>()) }
+    }
+}
+
+impl Drop for HostPage {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` came from `posix_memalign` and was unregistered.
+        unsafe { free(self.0) };
+    }
+}
+
+fn tool_path(name: &str) -> Option<PathBuf> {
+    let output = Command::new("xcrun").args(["-f", name]).output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    (!text.is_empty()).then(|| PathBuf::from(text))
+}
+
+fn compile_metallib(dir: &Path, stem: &str, source_text: &str) -> Vec<u8> {
+    let metal = tool_path("metal").expect("the Metal toolchain (metal) must be installed");
+    let metallib = tool_path("metallib").expect("the Metal toolchain (metallib) must be installed");
+    let source = dir.join(format!("{stem}.metal"));
+    let air = dir.join(format!("{stem}.air"));
+    let library = dir.join(format!("{stem}.metallib"));
+    fs::write(&source, source_text).expect("write MSL source");
+
+    let compiled = Command::new(metal)
+        .arg("-c")
+        .arg(&source)
+        .arg("-o")
+        .arg(&air)
+        .output()
+        .expect("spawn metal");
+    assert!(
+        compiled.status.success(),
+        "metal -c failed: {}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+    let linked = Command::new(metallib)
+        .arg(&air)
+        .arg("-o")
+        .arg(&library)
+        .output()
+        .expect("spawn metallib");
+    assert!(
+        linked.status.success(),
+        "metallib failed: {}",
+        String::from_utf8_lossy(&linked.stderr)
+    );
+    fs::read(&library).expect("read compiled metallib")
+}
+
+fn scratch_dir(stem: &str) -> PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("victory-{stem}-{nanos}"));
+    fs::create_dir_all(&dir).expect("scratch dir");
+    dir
+}
+
+/// One active resource heap of raw descriptors. Slot 0 names a word this test
+/// wrote; every other slot is a legal null.
+fn write_heap_page(page: &mut HostPage) {
+    let address = GPU_BASE + DATA_OFFSET as u64;
+    page.bytes()[..4].copy_from_slice(&(address as u32).to_le_bytes());
+    page.bytes()[4..8].copy_from_slice(&(((address >> 32) as u32) & 0xFFFF).to_le_bytes());
+    // STRIDE = 0, NUM_RECORDS = 4 (the descriptor's byte length when strided 0).
+    page.bytes()[8..12].copy_from_slice(&4u32.to_le_bytes());
+    page.bytes()[DATA_OFFSET..DATA_OFFSET + 4].copy_from_slice(&WRITTEN.to_le_bytes());
+}
+
+#[test]
+#[ignore = "hardware: needs a Metal device, the Metal toolchain and the GPU lock"]
+fn a_compute_shader_reads_through_the_whole_recorded_heap() {
+    let dir = scratch_dir("c70d-whole-heap");
+    let metallib = compile_metallib(&dir, "c70d_heap", MSL);
+    let transport = DirectMetalTransport::new().expect("Metal device should open");
+
+    let layout = RootSignatureLayout::from_parameters(
+        ReflectedStage::Compute,
+        &[RootParameterSpec {
+            kind: RootParameterKind::UnorderedAccessView,
+            size: 8,
+            register: 0,
+            space: 0,
+        }],
+    )
+    .expect("one root UAV layout");
+    transport
+        .register_content_hashed_compute_pipeline(
+            HEAP_HANDLE,
+            &metallib,
+            "heap_read",
+            b"",
+            PipelineAbi::compute(layout),
+        )
+        .expect("compute pipeline must register");
+
+    let mut heap_page = HostPage::new();
+    write_heap_page(&mut heap_page);
+    let mut out_page = HostPage::new();
+    // A sentinel the shader must overwrite.
+    out_page.bytes()[..4].copy_from_slice(&0u32.to_le_bytes());
+
+    // SAFETY: both pages are 16 KiB aligned, zeroed and outlive the submission.
+    let heap_id = unsafe { transport.register_zerocopy(heap_page.raw(), PAGE_BYTES) }
+        .expect("heap page must register");
+    // SAFETY: as above.
+    let out_id = unsafe { transport.register_zerocopy(out_page.raw(), PAGE_BYTES) }
+        .expect("output page must register");
+    let mut allocations = HashMap::new();
+    allocations.insert((ALLOC_HEAP, GENERATION), heap_id);
+    allocations.insert((ALLOC_OUT, GENERATION), out_id);
+
+    let submission = SubmissionV3 {
+        sequence: 1,
+        list: None,
+        commands: vec![
+            CommandV3::SetComputePipeline(PipelineRef {
+                pipeline_id: HEAP_HANDLE,
+            }),
+            // The list-wide heap the bindless shader indexes.
+            CommandV3::SetDescriptorHeaps(DescriptorHeapsV3 {
+                cbv_srv_uav: Some(DescriptorHeapRefV3 {
+                    allocation_id: ALLOC_HEAP,
+                    generation: GENERATION,
+                    offset: 0,
+                    gpu_base: GPU_BASE,
+                    stride: HEAP_STRIDE,
+                    count: HEAP_COUNT,
+                    active: true,
+                }),
+                sampler: None,
+            }),
+            // The root UAV the shader writes the read word into.
+            CommandV3::SetRootBufferView(RootBufferView {
+                slot: 0,
+                allocation_id: ALLOC_OUT,
+                generation: GENERATION,
+                offset: 0,
+                length: 16,
+            }),
+            CommandV3::Dispatch3d(Dispatch3d {
+                pipeline_id: HEAP_HANDLE,
+                group_counts: [1, 1, 1],
+                threads_per_group: [1, 1, 1],
+                bindings: Vec::new(),
+            }),
+        ],
+    };
+    let reply = transport
+        .submit_v3(&submission, &allocations)
+        .expect("the whole-heap dispatch executes");
+    assert_eq!(reply.status, ReplyStatus::Ok, "dispatch status");
+    transport.wait_for_gpu().expect("the GPU drains");
+
+    let observed = out_page.word(0);
+    eprintln!("c70d verdict: heap_index=0 observed=0x{observed:08X} expected=0x{WRITTEN:08X}");
+    assert_eq!(
+        observed, WRITTEN,
+        "the shader read the word through the heap's real descriptor, not zeros"
+    );
+
+    transport.unregister_buffer(out_id).expect("unregister out");
+    transport
+        .unregister_buffer(heap_id)
+        .expect("unregister heap");
+    let _ = fs::remove_dir_all(&dir);
+}
