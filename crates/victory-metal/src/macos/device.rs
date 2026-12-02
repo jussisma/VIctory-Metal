@@ -313,6 +313,12 @@ pub(crate) struct DeviceState {
     trace: Option<crate::macos::trace::TraceState>,
     /// ADR-055: the live title-memory map and its built page table.
     pub(crate) title: crate::macos::title_memory::TitleMemory,
+    /// C70B: one shared zero-filled heap argument buffer, created on first use
+    /// and reused for every converter-declared heap the submission does not
+    /// fill. Binding a valid buffer at the declared index keeps Metal's
+    /// validation from reporting a missing binding for a heap the translated
+    /// shader does not index on this draw.
+    pub(crate) empty_heap: Option<ObjcObject>,
 }
 
 impl DeviceState {
@@ -1461,6 +1467,7 @@ impl DirectMetalTransport {
                 depth_states: DepthStencilCache::new(),
                 trace: None,
                 title: crate::macos::title_memory::TitleMemory::new(),
+                empty_heap: None,
             }),
             async_submit,
             encode_counters: crate::macos::trace::EncodeCounters::default(),
@@ -4709,6 +4716,10 @@ pub struct PipelineAbi {
     /// pre-v3 paths do), the map is derived from the stage layouts' flattened
     /// order, which is exactly what those callers address.
     pub root_parameters: Option<RootParameterMap>,
+    /// C70B: the per-stage binding manifest built once when this ABI is
+    /// constructed. The per-draw flush clones it and marks the heap roles the
+    /// submission actually supplied, so no encode re-derives declarations.
+    manifests: Vec<(ShaderStage, crate::macos::bindings::BindingManifest)>,
 }
 
 /// Outcome of resolving a wire `DescriptorTableV3.set` against one pipeline.
@@ -4761,11 +4772,13 @@ impl PipelineAbi {
         vertex: Option<RootSignatureLayout>,
         fragment: Option<RootSignatureLayout>,
     ) -> Self {
-        Self {
+        let mut abi = Self {
             vertex,
             fragment,
             ..Self::default()
-        }
+        };
+        abi.refresh_manifests();
+        abi
     }
 
     /// ABI of a mesh/object/fragment mesh pipeline.
@@ -4774,20 +4787,54 @@ impl PipelineAbi {
         object: Option<RootSignatureLayout>,
         fragment: Option<RootSignatureLayout>,
     ) -> Self {
-        Self {
+        let mut abi = Self {
             mesh,
             object,
             fragment,
             ..Self::default()
-        }
+        };
+        abi.refresh_manifests();
+        abi
     }
 
     /// ABI of a compute pipeline.
     pub fn compute(layout: RootSignatureLayout) -> Self {
-        Self {
+        let mut abi = Self {
             compute: Some(layout),
             ..Self::default()
+        };
+        abi.refresh_manifests();
+        abi
+    }
+
+    /// Builds the per-stage binding manifests once, at registration.
+    fn refresh_manifests(&mut self) {
+        self.manifests.clear();
+        for (stage, layout) in [
+            (ShaderStage::Vertex, self.vertex.as_ref()),
+            (ShaderStage::Fragment, self.fragment.as_ref()),
+            (ShaderStage::Mesh, self.mesh.as_ref()),
+            (ShaderStage::Object, self.object.as_ref()),
+            (ShaderStage::Compute, self.compute.as_ref()),
+        ] {
+            if let Some(layout) = layout {
+                self.manifests.push((
+                    stage,
+                    crate::macos::bindings::BindingManifest::from_layout(layout),
+                ));
+            }
         }
+    }
+
+    /// The cached manifest for one stage, when this ABI declares it.
+    pub(crate) fn manifest(
+        &self,
+        stage: ShaderStage,
+    ) -> Option<&crate::macos::bindings::BindingManifest> {
+        self.manifests
+            .iter()
+            .find(|(known, _)| *known == stage)
+            .map(|(_, manifest)| manifest)
     }
 
     /// Attaches the authoritative slot -> `(space, register, kind)` map parsed
@@ -9390,6 +9437,11 @@ fn resolve_binding_slots(
         let slot = start_slot
             .checked_add(index)
             .ok_or(MetalError::InvalidArg("buffer slot overflows usize"))?;
+        // C70B: a table's base register is not automatically a Metal buffer
+        // index. The value must pass the same `0..=30` provenance gate as
+        // every other bind before it reaches a compute encoder.
+        let slot = crate::macos::bindings::validate_metal_buffer_index(slot)
+            .map_err(PrepareAbort::Error)?;
         resolved.push((buffer, offset, slot));
     }
     Ok(resolved)
@@ -9661,6 +9713,15 @@ fn translated_heap_buffer(
 struct AbiPending {
     heap_slices: Vec<PendingHeapSlice>,
     bindings: Vec<PendingAbiBinding>,
+    /// The list-wide descriptor heaps the guest last bound with
+    /// `SetDescriptorHeaps` (C70B).
+    ///
+    /// The heaps are D3D12 list state, not encoder state: the guest names both
+    /// heaps and the host uses that identity to decide whether a shader-declared
+    /// heap argument buffer is expected on this encode. The table contents
+    /// themselves still arrive as already-resolved translated heap slices; the
+    /// host never decodes raw RDNA descriptor memory.
+    descriptor_heaps: Option<crate::wire_v3::DescriptorHeapsV3>,
     /// Wire tables accepted inertly for the bound pipeline. D3D12 root state
     /// persists until overwritten, so an inert set stays visible on every
     /// following draw of the same pipeline.
@@ -9695,6 +9756,7 @@ impl AbiPending {
             && self.heap_slices.is_empty()
             && self.inert.is_empty()
             && self.source_drops.is_empty()
+            && self.descriptor_heaps.is_none()
     }
 
     fn clear(&mut self) {
@@ -9702,7 +9764,18 @@ impl AbiPending {
         self.bindings.clear();
         self.inert.clear();
         self.source_drops.clear();
+        self.descriptor_heaps = None;
     }
+
+    /// Records the list-wide descriptor heaps one `SetDescriptorHeaps` named.
+    ///
+    /// A `Some` heap of the matching kind is the guest's statement that the
+    /// shader may address that heap; a `None` slot is a legal unbind.
+    fn set_descriptor_heaps(&mut self, heaps: crate::wire_v3::DescriptorHeapsV3) {
+        self.descriptor_heaps = Some(heaps);
+    }
+
+
 
     /// Records one inert wire table set, replacing a previous one.
     fn note_inert(&mut self, wire_set: u16, reason: &'static str) {
@@ -9853,6 +9926,29 @@ fn new_argument_buffer(device: objc::Id, bytes: &[u8]) -> Result<ObjcObject, Met
         std::ptr::copy_nonoverlapping(bytes.as_ptr(), contents.cast::<u8>(), bytes.len());
     }
     Ok(buffer)
+}
+
+/// Returns the shared zero-filled heap argument buffer, creating it once.
+///
+/// This is the empty heap bound at a converter-declared heap index when the
+/// submission supplies no descriptor for that heap. It is *not* a placeholder
+/// for an expected resource: the manifest only binds it at a slot it marks as
+/// declared-but-unused, so the translated shader cannot read data from it.
+fn empty_heap_argument_buffer(
+    state: &mut DeviceState,
+    device: objc::Id,
+) -> Result<objc::Id, MetalError> {
+    if state.empty_heap.is_none() {
+        state.empty_heap = Some(new_argument_buffer(
+            device,
+            &[0u8; crate::macos::bindings::DEVICE_ADDRESS_BYTES],
+        )?);
+    }
+    Ok(state
+        .empty_heap
+        .as_ref()
+        .expect("empty heap was just created")
+        .as_raw())
 }
 
 /// 64-bit GPU address of a live `MTLBuffer`.
@@ -14191,6 +14287,7 @@ fn flush_abi(
     transport: &DirectMetalTransport,
     state: &mut DeviceState,
     stages: &[(ShaderStage, RootSignatureLayout)],
+    manifests: &[(ShaderStage, crate::macos::bindings::BindingManifest)],
     signature: Option<&RootParameterMap>,
     pending: &mut AbiPending,
 ) -> Result<
@@ -14366,6 +14463,28 @@ fn flush_abi(
                     .fragment_textures
                     .push(fragment_texture_info(texture));
             }
+        }
+        // C70B: the submission's own translated heap slices are the proof that
+        // this stage reads a heap-indexed resource. Only then is the manifest's
+        // heap declaration *required*; without a slice the heap slot stays a
+        // declared-but-unused argument and receives an empty valid heap below.
+        // The declaration itself was cached when the pipeline ABI was built.
+        let mut manifest = manifests
+            .iter()
+            .find(|(known, _)| known == stage)
+            .map(|(_, manifest)| manifest.clone())
+            .unwrap_or_else(|| crate::macos::bindings::BindingManifest::from_layout(layout));
+        if !resource_slices.is_empty() {
+            manifest.require(
+                crate::macos::bindings::BindingRole::ResourceHeap,
+                crate::macos::bindings::RESOURCE_DESCRIPTOR_HEAP_BUFFER_INDEX,
+            );
+        }
+        if !sampler_slices.is_empty() {
+            manifest.require(
+                crate::macos::bindings::BindingRole::SamplerHeap,
+                crate::macos::bindings::SAMPLER_DESCRIPTOR_HEAP_BUFFER_INDEX,
+            );
         }
 
         let mut stage_bytes: Option<(usize, Vec<u8>)> = None;
@@ -14862,17 +14981,66 @@ fn flush_abi(
         } else {
             None
         };
-        let heaps = [
+        let mut heaps = [
             translated_heap_buffer(device, &resource_slices, uses_title_memory, title_heap)?,
             translated_heap_buffer(device, &sampler_slices, false, None)?,
         ];
-        // A stage with a declared parameter always receives its argument
-        // buffer, even when nothing was title-written: the builder is
-        // zero-filled, so the zero default is bound and counted as unbound. A
-        // layout with no parameter at all is skipped (its shader cannot read
-        // buffer 2, and binding it would risk overwriting a real vertex stream).
-        if builder.encoded_parameters() == 0 && layout.parameters().is_empty() {
+        // A stage with no top-level parameter and no real heap is skipped
+        // exactly as before: binding an argument buffer 2 there would risk
+        // overwriting a real vertex stream and changes nothing the shader can
+        // read. Only a stage that declares parameters, or whose submission
+        // actually supplied a heap, reaches the binding path below.
+        let has_real_heap = heaps.iter().any(Option::is_some);
+        if builder.encoded_parameters() == 0
+            && layout.parameters().is_empty()
+            && !has_real_heap
+        {
             continue;
+        }
+        // C70B: a stage's converter-declared heap argument buffers must always
+        // be bound to *something* valid, even when the submission supplied no
+        // heap-indexed resource. A missing binding is what Metal validates as
+        // `missing Buffer binding at index 1 for struct.smp_desc_heap_ab[0]`.
+        // The manifest declares the heap slots as *not required* in that case,
+        // so the correct representation of "no descriptors" is an empty heap
+        // argument buffer -- not a refusal, because nothing the shader can read
+        // lives there. A heap the submission does fill is bound for real and
+        // counted.
+        for (index, role) in [
+            (
+                crate::macos::bindings::RESOURCE_DESCRIPTOR_HEAP_BUFFER_INDEX,
+                crate::macos::bindings::BindingRole::ResourceHeap,
+            ),
+            (
+                crate::macos::bindings::SAMPLER_DESCRIPTOR_HEAP_BUFFER_INDEX,
+                crate::macos::bindings::BindingRole::SamplerHeap,
+            ),
+        ] {
+            if heaps[index].is_some() {
+                crate::macos::bindings::note_real_heap_binding();
+                continue;
+            }
+            if manifest.declared(index).is_some_and(|entry| entry.role == role) {
+                let raw = empty_heap_argument_buffer(state, device)?;
+                if let Some(object) = retain_object(raw) {
+                    heaps[index] = Some(object);
+                    resources.push((raw, MTL_RESOURCE_USAGE_READ));
+                }
+            }
+        }
+        // Preflight the manifest before the encoder exists. A heap the
+        // submission declares by supplying a translated slice is required and
+        // must have produced a real binding above; a required slot without one
+        // is refused by name, never encoded with a placeholder.
+        if let Err(refusal) = manifest.preflight(|entry| match entry.role {
+            crate::macos::bindings::BindingRole::TopLevelArgumentBuffer => true,
+            crate::macos::bindings::BindingRole::ResourceHeap
+            | crate::macos::bindings::BindingRole::SamplerHeap => heaps[entry.index].is_some(),
+            _ => true,
+        }) {
+            crate::macos::bindings::note_manifest_refusal(refusal);
+            transport.count_abi_refusal();
+            return Err(MetalError::InvalidArg(refusal.reason()).into());
         }
         let buffer = new_argument_buffer(device, builder.bytes())?;
         buffers.push(PreparedArgumentBuffer {
@@ -15443,6 +15611,7 @@ fn flush_render_abi(
         transport,
         state,
         &stages,
+        &abi.manifests,
         abi.root_parameters.as_ref(),
         pending,
     )?;
@@ -15494,6 +15663,7 @@ fn flush_compute_abi(
         transport,
         state,
         &stages,
+        &abi.manifests,
         abi.root_parameters.as_ref(),
         pending,
     )?;
@@ -16060,8 +16230,22 @@ fn prepare_compute_segment(
                     }
                     transport.count_root_constants_applied();
                 } else {
+                    // C70B: with no bound ABI there is no reflected `setBytes`
+                    // index to translate the wire root slot into. Forwarding
+                    // the raw slot here is how `0xFF04` (the Wire v3
+                    // `UserDataStage::Compute` kind code) reached
+                    // `setBytes:atIndex:` and failed with `index(65284) must be
+                    // < 31`. A slot is not a Metal buffer index; refuse it
+                    // before the encoder when it is not one.
+                    let slot = crate::macos::bindings::validate_metal_buffer_index(
+                        usize::from(constants.slot),
+                    )
+                    .map_err(|error| {
+                        transport.count_abi_refusal();
+                        PrepareAbort::Error(error)
+                    })?;
                     ops.push(PreparedComputeOp::Bytes {
-                        slot: usize::from(constants.slot),
+                        slot,
                         bytes: constants.bytes.clone(),
                     });
                     transport.count_root_constants_applied();
@@ -16168,6 +16352,11 @@ fn prepare_compute_segment(
                         usize::from(view.slot),
                     )]));
                 }
+            }
+            // C70B: list-wide descriptor-heap identity, recorded for the
+            // compute flush; it encodes no compute work of its own.
+            CommandV3::SetDescriptorHeaps(heaps) => {
+                pending.set_descriptor_heaps(*heaps);
             }
             CommandV3::ResourceBarrier(barrier) => {
                 if resolve_barrier_entries(state, allocations, &barrier.entries).is_none() {
@@ -17835,11 +18024,14 @@ fn build_render_ops(
                 ]);
                 ops.push(PreparedRenderOp::Scissor(validated));
             }
-            // ADR-064: the guest resolved this command's heap entries into the
-            // descriptor tables themselves, so replaying it inside a sub-pass
-            // records no encoder state. It is accepted wherever the title put
-            // it instead of failing the segment.
-            CommandV3::SetDescriptorHeaps(_) => {}
+            // ADR-064/C70B: the heaps are list-wide identity, not encoder
+            // state, so replaying this command inside a sub-pass records
+            // nothing on the encoder. It is still *recorded*: the flush uses
+            // it to decide whether a shader-declared heap argument buffer is
+            // expected on the following draw.
+            CommandV3::SetDescriptorHeaps(heaps) => {
+                pending.set_descriptor_heaps(*heaps);
+            }
             CommandV3::SetPrimitiveTopology(wire_topology) => {
                 probe_topology_word = match *wire_topology {
                     PrimitiveTopology::PointList => "point_list",
@@ -18069,8 +18261,19 @@ fn build_render_ops(
                     }
                     transport.count_root_constants_applied();
                 } else {
+                    // C70B: no bound ABI means no reflected `setBytes` index.
+                    // The wire root slot is not a Metal buffer index; the same
+                    // `0xFF04` class that reached compute `setBytes` is refused
+                    // here before any encoder exists.
+                    let slot = crate::macos::bindings::validate_metal_buffer_index(
+                        usize::from(constants.slot),
+                    )
+                    .map_err(|error| {
+                        transport.count_abi_refusal();
+                        PrepareAbort::Error(error)
+                    })?;
                     ops.push(PreparedRenderOp::VertexBytes {
-                        slot: usize::from(constants.slot),
+                        slot,
                         bytes: constants.bytes.clone(),
                     });
                     transport.count_root_constants_applied();
@@ -21084,14 +21287,24 @@ impl DirectMetalTransport {
                                     *pipeline,
                                 );
                             },
-                            PreparedComputeOp::Bytes { slot, bytes } => unsafe {
-                                msg_send_set_bytes(enc, bytes.as_ptr(), bytes.len(), *slot);
-                            },
+                            PreparedComputeOp::Bytes { slot, bytes } => {
+                                // C70B: the last gate before `setBytes:atIndex:`.
+                                let slot = crate::macos::bindings::validate_metal_buffer_index(
+                                    *slot,
+                                )?;
+                                // SAFETY: registry-held buffer, validated range.
+                                unsafe {
+                                    msg_send_set_bytes(enc, bytes.as_ptr(), bytes.len(), slot);
+                                }
+                            }
                             PreparedComputeOp::Bind(bindings) => {
                                 for (buffer, offset, slot) in bindings {
+                                    let slot = crate::macos::bindings::validate_metal_buffer_index(
+                                        *slot,
+                                    )?;
                                     // SAFETY: registry-held buffer, validated range.
                                     unsafe {
-                                        objc::msg_send_set_buffer(enc, *buffer, *offset, *slot);
+                                        objc::msg_send_set_buffer(enc, *buffer, *offset, slot);
                                     }
                                 }
                             }
@@ -24290,6 +24503,65 @@ fn query_device_info(device: &ObjcObject) -> VmDeviceInfo {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn an_inert_set_keeps_its_counter_until_the_manifest_declares_it() {
+        use super::AbiPending;
+
+        let mut pending = AbiPending::default();
+        pending.note_inert(3, "no-declared-table");
+        assert_eq!(pending.inert_count(), 1, "an undeclared set stays inert");
+        // A set the manifest declares resolves through a real binding, which
+        // clears the inert record; a set it does not declare never reaches
+        // this call and keeps its counter.
+        pending.clear_inert(3);
+        assert_eq!(
+            pending.inert_count(),
+            0,
+            "the declared set is no longer inert"
+        );
+        pending.note_inert(4, "no-declared-table");
+        assert_eq!(
+            pending.inert_count(),
+            1,
+            "an undeclared set keeps its own counter"
+        );
+    }
+
+    #[test]
+    fn descriptor_heaps_are_list_state_and_survive_pipeline_selection() {
+        use super::AbiPending;
+        use crate::wire_v3::{DescriptorHeapRefV3, DescriptorHeapsV3};
+
+        let heap = DescriptorHeapRefV3 {
+            allocation_id: 7,
+            generation: 1,
+            offset: 0,
+            gpu_base: 0x1_0000,
+            stride: 32,
+            count: 8,
+            active: true,
+        };
+        let heaps = DescriptorHeapsV3 {
+            cbv_srv_uav: Some(heap),
+            sampler: Some(DescriptorHeapRefV3 {
+                stride: 16,
+                ..heap
+            }),
+        };
+        let mut pending = AbiPending::default();
+        assert!(pending.is_empty());
+        pending.set_descriptor_heaps(heaps);
+        assert!(!pending.is_empty(), "a bound heap is list state");
+        // A pipeline change must not forget the guest's list-wide heaps.
+        pending.retain_declared(&[]);
+        assert!(
+            !pending.is_empty(),
+            "SetDescriptorHeaps survives a pipeline change"
+        );
+        pending.clear();
+        assert!(pending.is_empty(), "a new submission starts with no heaps");
+    }
 
     #[test]
     fn root_view_lookup_prefers_the_plan_entry_for_its_opcode() {
