@@ -4782,91 +4782,56 @@ pub(crate) struct CopyLocation {
     footprint: crate::resource::PlacedFootprint,
 }
 
-/// One `CopyTextureRegion` buffer-footprint upload lowered to the wire's
-/// pitched copy: the first source row, its pitch and the destination box.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct UploadCopy {
-    source: crate::native_metal::producer::ResourceId,
-    destination: victory_metal::wire_v3::TextureSubresource,
-    offset: u64,
-    bytes_per_row: u32,
-    extent: [u32; 3],
-    origin: [u32; 3],
+/// Logs one upload footprint the host could not register, numbers only and at
+/// most once per process: the format, box and buffer geometry are what make
+/// the refusal attributable, and the resolver already names the range class.
+fn note_upload_footprint_refused(
+    footprint: &crate::resource::PlacedFootprint,
+    address: u64,
+    needed: u64,
+) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        tracing::warn!(
+            format = footprint.format,
+            width = footprint.width,
+            height = footprint.height,
+            depth = footprint.depth,
+            row_pitch = footprint.row_pitch,
+            offset = footprint.offset,
+            address = format_args!("{address:#x}"),
+            needed,
+            "VICTORY_BACKEND=metal: a CopyTextureRegion upload footprint has no host backing"
+        );
+    });
 }
 
-/// Lowers a guest buffer footprint (`D3D12_PLACED_SUBRESOURCE_FOOTPRINT`
-/// source) into Wire v3's single-slice pitched copy.
-///
-/// `source_box` is the guest `[left, top, front, right, bottom, back]` box in
-/// footprint texels; `None` copies the whole footprint. A box outside the
-/// footprint or deeper than the one slice a wire command carries is refused
-/// with a name instead of being approximated.
-///
-/// The first row's byte offset is **not** required to be 4-byte aligned: a
-/// placed-footprint row address follows the format's element size, so a 16-bit
-/// row may begin two bytes into a word. The host re-aligns such a source when
-/// it encodes the copy (Cycle 53), so a legal box is carried exactly.
-fn upload_copy(
-    source: crate::native_metal::producer::ResourceId,
-    destination: victory_metal::wire_v3::TextureSubresource,
-    destination_extent: [u32; 3],
-    destination_origin: [u32; 3],
-    footprint: &crate::resource::PlacedFootprint,
-    source_box: Option<[u32; 6]>,
-) -> Result<UploadCopy, &'static str> {
-    if footprint.row_pitch == 0
-        || footprint.width == 0
-        || footprint.height == 0
-        || footprint.depth == 0
-    {
-        return Err("CopyTextureRegion: an empty buffer footprint");
-    }
-    let (at, size) = match source_box {
-        Some([left, top, front, right, bottom, back]) => {
-            let (Some(width), Some(height), Some(depth)) = (
-                right.checked_sub(left),
-                bottom.checked_sub(top),
-                back.checked_sub(front),
-            ) else {
-                return Err("CopyTextureRegion: an inverted buffer-upload box");
-            };
-            ([left, top, front], [width, height, depth])
-        }
-        None => (
-            [0, 0, 0],
-            [footprint.width, footprint.height, footprint.depth],
-        ),
-    };
-    if size.contains(&0) {
-        return Err("CopyTextureRegion: an empty buffer-upload box");
-    }
-    if size[2] != 1 {
-        return Err("CopyTextureRegion: a buffer upload of more than one depth slice");
-    }
-    let rows = footprint
-        .rows(at, size)
-        .ok_or("CopyTextureRegion: the upload box is outside its footprint")?;
-    let Some(&(first, _)) = rows.first() else {
-        return Err("CopyTextureRegion: the upload box is outside its footprint");
-    };
-    let offset = footprint
-        .offset
-        .checked_add(first)
-        .ok_or("CopyTextureRegion: the upload offset overflows")?;
-    for ((start, extent), limit) in destination_origin.into_iter().zip(size).zip(destination_extent)
-    {
-        if start.checked_add(extent).is_none_or(|end| end > limit) {
-            return Err("CopyTextureRegion: the upload box is outside its destination subresource");
-        }
-    }
-    Ok(UploadCopy {
-        source,
-        destination,
-        offset,
-        bytes_per_row: footprint.row_pitch,
-        extent: size,
-        origin: destination_origin,
-    })
+/// Logs one texture -> buffer readback footprint, numbers only and at most once
+/// per process. Wire v3 has no texture-to-buffer copy, so this names the exact
+/// geometry the drop loses; it never turns the readback into a fabricated
+/// result.
+fn note_readback_footprint_refused(
+    dst: &CopyLocation,
+    src: &CopyLocation,
+    at: [u32; 3],
+    source_box: Option<&[u32; 6]>,
+) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        tracing::warn!(
+            source_kind = src.kind,
+            destination_kind = dst.kind,
+            format = dst.footprint.format,
+            width = dst.footprint.width,
+            height = dst.footprint.height,
+            depth = dst.footprint.depth,
+            row_pitch = dst.footprint.row_pitch,
+            offset = dst.footprint.offset,
+            at = ?at,
+            box = ?source_box,
+            "VICTORY_BACKEND=metal: a CopyTextureRegion readback footprint is not expressible"
+        );
+    });
 }
 
 /// Texture to texture on the GPU; buffer to texture through an upload
@@ -4949,19 +4914,24 @@ extern "system" fn copy_texture_region(
                     needed.max(1),
                 )
                 .map_err(|error| {
+                    note_upload_footprint_refused(&footprint, upload_address, needed);
                     registration_refusal(
                         "CopyTextureRegion: the upload buffer is not registered with the host",
                         error,
                     )
                 })?;
-                let source = crate::native_metal::producer::ResourceId::from_range(&source)?;
                 // SAFETY: the title passes a source box or null.
-                let copy = upload_copy(
-                    source,
-                    to,
+                let copy = crate::native_metal::copy::plan_buffer_footprint_upload(
+                    &source,
+                    address as u64,
+                    footprint.offset,
+                    footprint.format,
+                    footprint.width,
+                    footprint.height,
+                    footprint.depth,
+                    footprint.row_pitch,
                     to_extent,
                     [x, y, z],
-                    &footprint,
                     unsafe { source_box.as_ref() }.copied(),
                 )
                 .map_err(|why| {
@@ -4970,13 +4940,14 @@ extern "system" fn copy_texture_region(
                         victory_metal::wire_v3::OP_COPY_BUFFER_TO_TEXTURE,
                     )
                 })?;
+                let source = crate::native_metal::producer::ResourceId::from_range(&source)?;
                 if let Some((base, _)) = crate::resource::texture_memory(dst.resource) {
                     crate::resource::note_copy_destination(base as u64);
                 }
                 let result = producer.copy_buffer_to_texture(
-                    copy.source,
-                    copy.destination,
-                    copy.offset,
+                    source,
+                    to,
+                    copy.source_offset,
                     copy.bytes_per_row,
                     copy.extent,
                     copy.origin,
@@ -4987,10 +4958,16 @@ extern "system" fn copy_texture_region(
                 }
                 return result;
             }
-            // A buffer readback (texture -> buffer) has no wire command yet.
+            // A texture -> buffer readback has no Wire v3 command. The title's
+            // readback footprint is named with its exact geometry so a boot
+            // attributes the lost data (format, box, pitch, destination range)
+            // without a second run; nothing is turned into a fake "done" copy.
             if dst.kind != 0 || src.kind != 0 {
+                note_readback_footprint_refused(&dst, &src, [x, y, z], unsafe {
+                    source_box.as_ref()
+                });
                 return Err(copy_refused(
-                    "CopyTextureRegion: a buffer footprint (readback) is not expressible",
+                    "CopyTextureRegion: a texture-to-buffer readback has no wire v3 command",
                 ));
             }
             let to = metal_subresource(dst.resource, dst.footprint.offset as u32)?;
@@ -5847,6 +5824,38 @@ extern "system" fn set_pipeline(this: This, pipeline: This) {
     let _ = this;
 }
 
+/// The named operation a compute dispatch reports after its PSO bind was
+/// refused.
+///
+/// It carries the refusal's static class word, so the command-drop census names
+/// the translation or host failure instead of collapsing into a bare
+/// `missing_pipeline`. The command still drops; nothing is fabricated.
+#[cfg(windows)]
+fn compute_refusal_operation(refusal: &crate::pipeline::Refusal) -> &'static str {
+    use crate::native_metal::pso::RefusalClass;
+    match refusal.class() {
+        RefusalClass::Translation => {
+            "the compute PSO's DXIL translation was refused (translation)"
+        }
+        RefusalClass::HostTranslation => {
+            "the host refused to translate the compute PSO (host-translation)"
+        }
+        RefusalClass::NoDxil | RefusalClass::Container => {
+            "the compute PSO carries no usable DXIL module"
+        }
+        RefusalClass::UnsupportedStage => {
+            "the compute PSO names a stage this host cannot register"
+        }
+        RefusalClass::ConverterUnavailable => {
+            "no converter was available for the compute PSO"
+        }
+        RefusalClass::HostRefused | RefusalClass::LibraryCreate => {
+            "the host refused to create the compute PSO"
+        }
+        _ => "the compute PSO could not be registered with the host",
+    }
+}
+
 /// `SetPipelineState` on the native path: the list names the host's own
 /// pipeline id, never the title's pointer.
 ///
@@ -5916,7 +5925,17 @@ fn set_native_pipeline(list: This, pipeline: This) {
                 with_metal(list, |producer| {
                     // Clear the stage first: a dispatch after this bind must be
                     // refused, never run with the previous (registered) id.
-                    producer.set_pipeline_refused(refused);
+                    // The refusal class travels with the cleared stage, so the
+                    // following dispatch names the translation/host failure
+                    // instead of a bare missing pipeline.
+                    if matches!(
+                        refused,
+                        crate::native_metal::producer::RefusedStage::Compute
+                    ) {
+                        producer.set_compute_pipeline_refused(compute_refusal_operation(&refusal));
+                    } else {
+                        producer.set_pipeline_refused(refused);
+                    }
                     producer.refuse(
                         "SetPipelineState: the compute PSO could not be registered with the host",
                         Some(OP_SET_COMPUTE_PIPELINE),
@@ -8031,66 +8050,75 @@ mod tests {
     }
 
     /// A guest buffer footprint lowers to one pitched wire copy: the first
-    /// row's byte offset (footprint offset plus rows and texels), the row
-    /// pitch, the texel box and the destination mip/slice/origin. Boxes the
-    /// wire cannot carry are refused by name.
+    /// row's in-allocation byte offset (the share window plus the footprint,
+    /// row and texel offset), the row pitch, the texel box and the destination
+    /// origin. Boxes the wire cannot carry are refused by name.
     #[test]
     fn a_buffer_footprint_lowers_to_one_pitched_copy() {
-        use crate::native_metal::producer::ResourceId;
-        use victory_metal::wire_v3::TextureSubresource;
+        use crate::native_metal::bindings::{GuestRange, PAGE};
+        use crate::native_metal::copy::plan_buffer_footprint_upload;
 
-        let source = ResourceId::new(0x1000, 1).expect("source identity");
-        let destination = TextureSubresource {
-            allocation_id: 0x2000,
+        // The buffer starts at a page-aligned guest address whose share bytes
+        // are the page window itself, so the in-allocation offset is the
+        // footprint-relative one.
+        const GUEST: u64 = 0x1_0000_0000;
+        let range = GuestRange {
+            allocation_id: 0x1000,
             generation: 1,
-            mip_level: 1,
-            slice: 2,
+            byte_offset: 0,
+            size: PAGE,
         };
+        let plan = |footprint: &crate::resource::PlacedFootprint,
+                    extent: [u32; 3],
+                    origin: [u32; 3],
+                    source_box: Option<[u32; 6]>| {
+            plan_buffer_footprint_upload(
+                &range,
+                GUEST,
+                footprint.offset,
+                footprint.format,
+                footprint.width,
+                footprint.height,
+                footprint.depth,
+                footprint.row_pitch,
+                extent,
+                origin,
+                source_box,
+            )
+        };
+
         // 64x32 R8G8B8A8 rows at a 256-byte pitch, starting 0x100 into the
         // staging buffer.
         let footprint = crate::resource::PlacedFootprint::new(0x100, 28, 64, 32, 256);
-        let copy = upload_copy(
-            source,
-            destination,
-            [64, 32, 1],
-            [0, 0, 0],
-            &footprint,
-            None,
-        )
-        .expect("the whole footprint");
-        assert_eq!(copy.offset, 0x100);
+        let copy = plan(&footprint, [64, 32, 1], [0, 0, 0], None)
+            .expect("the whole footprint");
+        assert_eq!(copy.source_offset, 0x100);
         assert_eq!(copy.bytes_per_row, 256);
         assert_eq!(copy.extent, [64, 32, 1]);
         assert_eq!(copy.origin, [0, 0, 0]);
-        assert_eq!(copy.destination, destination);
-        assert_eq!(copy.source, source);
 
         // A box at texel (8, 4): four pitched rows plus eight RGBA texels.
-        let boxed = upload_copy(
-            source,
-            destination,
+        let boxed = plan(
+            &footprint,
             [32, 16, 1],
             [0, 0, 0],
-            &footprint,
             Some([8, 4, 0, 24, 20, 1]),
         )
         .expect("a boxed upload");
-        assert_eq!(boxed.offset, 0x100 + 4 * 256 + 8 * 4);
+        assert_eq!(boxed.source_offset, 0x100 + 4 * 256 + 8 * 4);
         assert_eq!(boxed.extent, [16, 16, 1]);
 
         // A 16-bit placed row starting at texel 1 lands two bytes into a
         // word: a legal D3D12 row address the wire must carry exactly.
         let r16 = crate::resource::PlacedFootprint::new(0x100, 56, 8, 4, 32);
-        let unaligned = upload_copy(
-            source,
-            destination,
+        let unaligned = plan(
+            &r16,
             [8, 8, 1],
             [0, 0, 0],
-            &r16,
             Some([1, 0, 0, 5, 4, 1]),
         )
         .expect("a 2-byte-aligned R16 row is a legal upload");
-        assert_eq!(unaligned.offset, 0x100 + 2);
+        assert_eq!(unaligned.source_offset, 0x100 + 2);
         assert_eq!(unaligned.bytes_per_row, 32);
         assert_eq!(unaligned.extent, [4, 4, 1]);
 
@@ -8104,24 +8132,17 @@ mod tests {
             row_pitch: 32,
         };
         assert_eq!(
-            upload_copy(source, destination, [8, 8, 1], [0, 0, 0], &volume, None),
+            plan(&volume, [8, 8, 1], [0, 0, 0], None),
             Err("CopyTextureRegion: a buffer upload of more than one depth slice")
         );
         // A box outside the footprint is refused, not clipped.
         assert_eq!(
-            upload_copy(
-                source,
-                destination,
-                [64, 32, 1],
-                [0, 0, 0],
-                &footprint,
-                Some([60, 0, 0, 68, 4, 1]),
-            ),
+            plan(&footprint, [64, 32, 1], [0, 0, 0], Some([60, 0, 0, 68, 4, 1])),
             Err("CopyTextureRegion: the upload box is outside its footprint")
         );
         // The destination subresource bounds are checked too.
         assert_eq!(
-            upload_copy(source, destination, [32, 16, 1], [8, 0, 0], &footprint, None),
+            plan(&footprint, [32, 16, 1], [8, 0, 0], None),
             Err("CopyTextureRegion: the upload box is outside its destination subresource")
         );
     }

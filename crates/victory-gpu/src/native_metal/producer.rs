@@ -1761,6 +1761,14 @@ struct ComputeState {
     /// rather than anonymously. The host is the only place that decides whether
     /// such work executes; the guest never substitutes a different pipeline.
     pipeline_refused: bool,
+    /// The named operation a dispatch reports when it has no pipeline because
+    /// the last compute bind was refused.
+    ///
+    /// The bind path fills this with the translation/host class word, so the
+    /// command-drop census names *why* the PSO is absent instead of collapsing
+    /// into a bare `missing_pipeline`. Cleared by every successful bind, the
+    /// placeholder bind and `SetPipelineState(NULL)`.
+    pipeline_refusal_operation: Option<&'static str>,
     /// Whether `pipeline` is the host's no-op placeholder rather than the
     /// title PSO's own program.
     ///
@@ -3836,6 +3844,7 @@ impl MetalProducer {
             RefusedStage::Compute => {
                 self.compute.pipeline = None;
                 self.compute.pipeline_refused = true;
+                self.compute.pipeline_refusal_operation = None;
                 self.compute.placeholder = false;
                 if self.compute.local_size_auto {
                     self.compute.local_size = None;
@@ -3852,6 +3861,18 @@ impl MetalProducer {
         }
     }
 
+    /// `SetPipelineState` on a compute PSO the host refused to register, with
+    /// the named class of that refusal.
+    ///
+    /// This is [`set_pipeline_refused`](Self::set_pipeline_refused)'s compute
+    /// arm plus the reason: a following `Dispatch` or `ExecuteIndirect` has no
+    /// pipeline and reports `operation`, so the drop census names the
+    /// translation/host failure instead of a bare `missing_pipeline`.
+    pub fn set_compute_pipeline_refused(&mut self, operation: &'static str) {
+        self.set_pipeline_refused(RefusedStage::Compute);
+        self.compute.pipeline_refusal_operation = Some(operation);
+    }
+
     /// `SetPipelineState` on a compute PSO whose own program the host cannot
     /// express: bind the pre-registered no-op placeholder.
     ///
@@ -3864,6 +3885,7 @@ impl MetalProducer {
     pub fn set_compute_placeholder(&mut self, pipeline_id: u64) {
         self.compute.pipeline = Some(pipeline_id);
         self.compute.pipeline_refused = false;
+        self.compute.pipeline_refusal_operation = None;
         self.compute.placeholder = true;
         crate::native_metal::overlap::note_pipeline_bind("compute", pipeline_id);
     }
@@ -3876,6 +3898,7 @@ impl MetalProducer {
         self.mesh_pipeline = None;
         self.compute.pipeline = None;
         self.compute.pipeline_refused = false;
+        self.compute.pipeline_refusal_operation = None;
         self.compute.placeholder = false;
         if self.compute.local_size_auto {
             self.compute.local_size = None;
@@ -4719,13 +4742,10 @@ impl MetalProducer {
             return Ok(());
         }
         let Some(pipeline_id) = self.compute.pipeline else {
-            if self.compute.pipeline_refused {
-                return Err(ProducerError::unsupported_opcode(
-                    "ExecuteIndirect(dispatch): compute pipeline registration refused",
-                    OP_EXECUTE_INDIRECT_DISPATCH,
-                ));
-            }
-            return Err(ProducerError::MissingPipeline { stage: "compute" });
+            return Err(ProducerError::unsupported_opcode(
+                self.missing_compute_operation(true),
+                OP_EXECUTE_INDIRECT_DISPATCH,
+            ));
         };
         let Some(threads_per_group) = self.compute.local_size else {
             return Err(ProducerError::unsupported_opcode(
@@ -4751,6 +4771,31 @@ impl MetalProducer {
     }
 
     // -------------------------------------------------------- dispatches
+
+    /// The named operation a compute dispatch reports when no pipeline is
+    /// bound: the last bind's refusal class when there was one, else the
+    /// list-generation fact that no compute PSO was ever bound.
+    ///
+    /// The command still drops: nothing here invents a pipeline. It is only
+    /// the *reason* the drop census records, so a world-load burst can name
+    /// the translation failure instead of a bare `missing_pipeline`.
+    fn missing_compute_operation(&self, indirect: bool) -> &'static str {
+        if let Some(operation) = self.compute.pipeline_refusal_operation {
+            return operation;
+        }
+        match (indirect, self.compute.pipeline_refused) {
+            (true, true) => {
+                "ExecuteIndirect(dispatch): the bound compute PSO could not be registered with the host"
+            }
+            (false, true) => {
+                "Dispatch: the bound compute PSO could not be registered with the host"
+            }
+            (true, false) => {
+                "ExecuteIndirect(dispatch): no compute pipeline was bound on this list generation"
+            }
+            (false, false) => "Dispatch: no compute pipeline was bound on this list generation",
+        }
+    }
 
     /// `Dispatch`: the local threadgroup size must be known (set from the
     /// compute pipeline). A dispatch with an unknown size is refused rather
@@ -4812,7 +4857,10 @@ impl MetalProducer {
             } else {
                 crate::native_metal::telemetry::dispatch_refusals::MISSING_PSO
             };
-            return Err(ProducerError::MissingPipeline { stage: "compute" });
+            return Err(ProducerError::unsupported_opcode(
+                self.missing_compute_operation(false),
+                OP_DISPATCH_3D,
+            ));
         };
         let Some(threads_per_group) = self.compute.local_size else {
             *reason = crate::native_metal::telemetry::dispatch_refusals::THREADGROUP_UNSET;
@@ -4934,6 +4982,7 @@ impl MetalProducer {
         }
         self.compute.pipeline = Some(pipeline_id);
         self.compute.pipeline_refused = false;
+        self.compute.pipeline_refusal_operation = None;
         self.compute.placeholder = false;
         crate::native_metal::overlap::note_pipeline_bind("compute", pipeline_id);
         match crate::native_metal::pso::compute_threadgroup_for(pipeline_id) {
@@ -8001,7 +8050,14 @@ mod tests {
         let error = producer
             .dispatch(1, 1, 1)
             .expect_err("a dispatch with no compute pipeline is refused");
-        assert_eq!(error, ProducerError::MissingPipeline { stage: "compute" });
+        assert!(
+            matches!(error, ProducerError::Unsupported { .. }),
+            "a dispatch with no compute PSO names the generation, not a bare missing pipeline: {error:?}"
+        );
+        assert_eq!(
+            error.operation(),
+            Some("Dispatch: no compute pipeline was bound on this list generation")
+        );
         let error = producer
             .set_topology_value(65)
             .expect_err("a value outside the D3D12 enum has no topology");
@@ -8146,12 +8202,18 @@ mod tests {
         };
         assert_eq!(
             producer.execute_indirect_dispatch(arguments),
-            Err(ProducerError::MissingPipeline { stage: "compute" }),
+            Err(ProducerError::unsupported_opcode(
+                "ExecuteIndirect(dispatch): no compute pipeline was bound on this list generation",
+                victory_metal::wire_v3::OP_EXECUTE_INDIRECT_DISPATCH,
+            )),
         );
 
         producer.set_pipeline_refused(RefusedStage::Compute);
         let error = producer.execute_indirect_dispatch(arguments).unwrap_err();
-        assert!(error.to_string().contains("compute pipeline registration refused"));
+        assert!(
+            error.to_string().contains("could not be registered"),
+            "a refused bind names its registration failure: {error}"
+        );
 
         let pipeline = 0xc68001;
         producer.set_compute_pipeline(pipeline).unwrap();
@@ -8277,7 +8339,14 @@ mod tests {
         let error = producer
             .dispatch(1, 1, 1)
             .expect_err("a refused PSO refuses the dispatch");
-        assert_eq!(error, ProducerError::MissingPipeline { stage: "compute" });
+        assert!(
+            matches!(error, ProducerError::Unsupported { .. }),
+            "a refused PSO names the registration failure: {error:?}"
+        );
+        assert_eq!(
+            error.operation(),
+            Some("Dispatch: the bound compute PSO could not be registered with the host")
+        );
         let reasons = crate::native_metal::telemetry::compute_dispatch_refusal_reasons();
         assert_eq!(
             reasons.get(dispatch_refusals::PSO_REFUSED).copied(),

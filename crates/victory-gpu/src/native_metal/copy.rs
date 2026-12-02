@@ -294,6 +294,107 @@ pub fn plan_guest_texture_upload(
     })
 }
 
+/// The validated source shape of one D3D12 placed-footprint upload.
+///
+/// `source_offset` is the **in-allocation** byte offset of the first source
+/// row: the share range's own page offset plus the footprint/box offset. The
+/// wire copy names an allocation id and an offset inside it, never a guest
+/// resource offset, so a resource placed partway into a share file keeps its
+/// exact bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BufferFootprintUpload {
+    /// In-allocation byte offset of the first source row.
+    pub source_offset: u64,
+    /// Source row pitch in bytes.
+    pub bytes_per_row: u32,
+    /// Copy box size in texels; depth is always one.
+    pub extent: [u32; 3],
+    /// Destination box origin in texels.
+    pub origin: [u32; 3],
+}
+
+/// Lowers a guest `D3D12_PLACED_SUBRESOURCE_FOOTPRINT` source into the one
+/// pitched copy Wire v3 carries.
+///
+/// `range` is the share window resolved for `guest_address + footprint_offset`;
+/// `guest_address` is the buffer resource's guest GPU address. The returned
+/// offset is `window_offset(range, guest_address + footprint_offset) + first
+/// row`, i.e. inside the named share allocation, so a buffer placed at a
+/// nonzero share offset lands at its real bytes. A box outside the footprint,
+/// a depth other than one, or a box outside the destination subresource is
+/// refused by name and never approximated.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_buffer_footprint_upload(
+    range: &GuestRange,
+    guest_address: u64,
+    footprint_offset: u64,
+    format: u32,
+    width: u32,
+    height: u32,
+    depth: u32,
+    row_pitch: u32,
+    destination_extent: [u32; 3],
+    destination_origin: [u32; 3],
+    source_box: Option<[u32; 6]>,
+) -> Result<BufferFootprintUpload, &'static str> {
+    if row_pitch == 0 || width == 0 || height == 0 || depth == 0 {
+        return Err("CopyTextureRegion: an empty buffer footprint");
+    }
+    let footprint = crate::resource::PlacedFootprint {
+        offset: footprint_offset,
+        format,
+        width,
+        height,
+        depth,
+        row_pitch,
+    };
+    let (at, size) = match source_box {
+        Some([left, top, front, right, bottom, back]) => {
+            let (Some(width), Some(height), Some(depth)) = (
+                right.checked_sub(left),
+                bottom.checked_sub(top),
+                back.checked_sub(front),
+            ) else {
+                return Err("CopyTextureRegion: an inverted buffer-upload box");
+            };
+            ([left, top, front], [width, height, depth])
+        }
+        None => ([0, 0, 0], [width, height, depth]),
+    };
+    if size.contains(&0) {
+        return Err("CopyTextureRegion: an empty buffer-upload box");
+    }
+    if size[2] != 1 {
+        return Err("CopyTextureRegion: a buffer upload of more than one depth slice");
+    }
+    let rows = footprint
+        .rows(at, size)
+        .ok_or("CopyTextureRegion: the upload box is outside its footprint")?;
+    let Some(&(first, _)) = rows.first() else {
+        return Err("CopyTextureRegion: the upload box is outside its footprint");
+    };
+    let upload_address = guest_address
+        .checked_add(footprint_offset)
+        .ok_or("CopyTextureRegion: the upload address overflows")?;
+    let base = crate::native_metal::queue::window_offset(range, upload_address)
+        .ok_or("CopyTextureRegion: the upload offset overflows")?;
+    let source_offset = base
+        .checked_add(first)
+        .ok_or("CopyTextureRegion: the upload offset overflows")?;
+    for ((start, extent), limit) in destination_origin.into_iter().zip(size).zip(destination_extent)
+    {
+        if start.checked_add(extent).is_none_or(|end| end > limit) {
+            return Err("CopyTextureRegion: the upload box is outside its destination subresource");
+        }
+    }
+    Ok(BufferFootprintUpload {
+        source_offset,
+        bytes_per_row: row_pitch,
+        extent: size,
+        origin: destination_origin,
+    })
+}
+
 /// Plans one upload and records it on a producer that is already recording a
 /// list's commands (ADR-069, the command-list bind path).
 ///
