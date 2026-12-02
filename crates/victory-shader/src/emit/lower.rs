@@ -496,8 +496,10 @@ struct Lower<'a> {
     /// IR phi location by value.
     phi_at: Map<Value, (usize, usize)>,
     mask_phis: Map<Value, V>,
-    pending_masks: Vec<(V, usize, usize)>,
-    data_phis: Vec<(V, usize, usize)>,
+    /// In two slots: slot 1's lane-mask join phis ([`Lower::mask_phis`]).
+    mask_phis1: Map<Value, V>,
+    pending_masks: Vec<(V, usize, usize, bool)>,
+    data_phis: Vec<(V, usize, usize, bool)>,
     /// Joins whose incoming value has no DXIL form, collected so one redo can
     /// drop them all (`Stop::Retry`).
     retries: Vec<(Value, Why)>,
@@ -599,6 +601,28 @@ struct Lower<'a> {
     shape1: Option<V>,
     /// [`Lower::relabelled_flat`], once made.
     relabelled: Option<V>,
+    /// The reverse-postorder blocks, index to IR block ([`Lower::rpo`]'s
+    /// inverse): in two slots every block falls through to the next.
+    order: Vec<usize>,
+    /// In two slots: each slot's reach condition in the block being lowered
+    /// (`None`: every host lane reaches it, so no write is guarded).
+    slot_active: [Option<V>; 2],
+    /// In two slots: each loop header's per-slot "active in this iteration"
+    /// phis, so a slot that leaves a loop early keeps performing no writes
+    /// while the host wave walks the remaining passes for the other slot.
+    loop_active: Map<usize, [V; 2]>,
+    /// The incoming edges of [`Lower::loop_active`]'s phis: (value, host
+    /// predecessor block) per slot, filled while the blocks are lowered.
+    loop_active_in: Map<usize, [Vec<(V, usize)>; 2]>,
+    /// In two slots: the per-slot continue condition computed at a loop
+    /// header's branch, held until the latch's back edge records it on the
+    /// host predecessor the header actually has.
+    loop_continue: Map<usize, [V; 2]>,
+    /// In two slots: the per-slot condition of each CFG edge `(from, to)`,
+    /// recorded when the from block's exit is lowered. `None` is the always
+    /// taken edge (an unconditional jump); a slot's value is `None` when the
+    /// edge is not taken by that slot (its condition is constant false).
+    edge_cond: Map<(usize, usize), [Option<V>; 2]>,
     /// In halves: per IR block, whether every lane of the group runs it
     /// together ([`in_step`]), where values can pass between the halves.
     step: Vec<bool>,
@@ -1446,6 +1470,7 @@ impl<'a> Lower<'a> {
             lane_bits: Map::default(),
             phi_at,
             mask_phis: Map::default(),
+            mask_phis1: Map::default(),
             pending_masks: Vec::new(),
             data_phis: Vec::new(),
             retries: Vec::new(),
@@ -1511,6 +1536,12 @@ impl<'a> Lower<'a> {
             floats1: Map::default(),
             shape1: None,
             relabelled: None,
+            order: Vec::new(),
+            slot_active: [None; 2],
+            loop_active: Map::default(),
+            loop_active_in: Map::default(),
+            loop_continue: Map::default(),
+            edge_cond: Map::default(),
             step,
             half_words: None,
             #[cfg(test)]
@@ -2142,6 +2173,7 @@ impl<'a> Lower<'a> {
     fn run(mut self) -> Result<Lowered, Stop> {
         let p = self.x.p;
         let order = crate::ir::reverse_postorder(&p.blocks);
+        self.order = order.clone();
         for (n, &b) in order.iter().enumerate() {
             self.rpo[b] = n;
         }
@@ -2162,6 +2194,17 @@ impl<'a> Lower<'a> {
                 let blk = self.block[b].expect("reachable");
                 let phi = self.s.m.phi(blk, self.s.t.i32);
                 self.counters.insert(b, (phi, Vec::new()));
+                if self.two_slot {
+                    // Per slot, whether it is still active in this iteration:
+                    // true on the first entry, then the slot's own continue
+                    // condition (its branch to the latch) on each back edge.
+                    let active = [
+                        self.s.m.phi(blk, self.s.t.i1),
+                        self.s.m.phi(blk, self.s.t.i1),
+                    ];
+                    self.loop_active.insert(b, active);
+                    self.loop_active_in.insert(b, [Vec::new(), Vec::new()]);
+                }
             }
         }
         self.cur = self.s.entry;
@@ -2188,22 +2231,80 @@ impl<'a> Lower<'a> {
                 .filter(|&q| self.block[q].is_some())
                 .collect();
             self.exported[b] = !preds.is_empty() && preds.iter().all(|&q| self.exported_out(q));
+            let loop_header = self.counters.contains_key(&b);
             for (i, phi) in p.blocks[b].phis.iter().enumerate() {
+                // Two slots: a loop header keeps host phis (the loop repeats
+                // and the values cycle); every other join is the per-slot
+                // select of the arms both slots ran ([`Lower::join_phi`]), so
+                // it needs no host phi. A phi the pass dropped stays missing.
+                if self.two_slot
+                    && phi.reg != Reg::Scc
+                    && !loop_header
+                    && !self.bad.contains_key(&phi.value)
+                    && !matches!(phi.reg, Reg::S(c) if c == EXEC || c == EXEC + 1)
+                {
+                    continue;
+                }
                 let val = match phi.reg {
                     Reg::S(c) if c == EXEC || c == EXEC + 1 => Val::Missing("a lane mask"),
                     _ if self.bad.contains_key(&phi.value) => Val::Missing(self.bad[&phi.value]),
                     Reg::Scc => {
                         let v = self.s.m.phi(self.cur, self.s.t.i1);
-                        self.data_phis.push((v, b, i));
+                        self.data_phis.push((v, b, i, false));
+                        if self.two_slot {
+                            let v1 = self.s.m.phi(self.cur, self.s.t.i1);
+                            self.data_phis.push((v1, b, i, true));
+                            self.vals1.insert(phi.value, Val::Bit(v1));
+                        }
                         Val::Bit(v)
                     }
                     _ => {
                         let v = self.s.m.phi(self.cur, self.s.t.i32);
-                        self.data_phis.push((v, b, i));
+                        self.data_phis.push((v, b, i, false));
+                        if self.two_slot {
+                            let v1 = self.s.m.phi(self.cur, self.s.t.i32);
+                            self.data_phis.push((v1, b, i, true));
+                            self.vals1.insert(phi.value, Val::I32(v1));
+                        }
                         Val::I32(v)
                     }
                 };
                 self.put(phi.value, val);
+            }
+            if self.two_slot {
+                // Each slot's reach in this block. `TRUE` means every host
+                // lane is here for that slot, so no write needs a guard.
+                let reach = self.x.st.reach[b];
+                if reach == Bool::TRUE {
+                    self.slot_active = [None, None];
+                } else {
+                    let a0 = self
+                        .boolean_slot(reach, self.cur, false)
+                        .map_err(|w| unsupported(0, w))?;
+                    let a1 = self
+                        .boolean_slot(reach, self.cur, true)
+                        .map_err(|w| unsupported(0, w))?;
+                    self.slot_active = [Some(a0), Some(a1)];
+                }
+                // Inside a loop, a slot that has run out of passes is inactive
+                // for the rest of the host wave's body: the header's active
+                // phi (or the innermost enclosing header's) guards every write.
+                if let Some(&active) = self.loop_active.get(&b) {
+                    self.slot_active = [Some(active[0]), Some(active[1])];
+                } else if let Some(h) = self.enclosing_loop(b) {
+                    let active = self.loop_active[&h];
+                    let (c, a0, a1) = (self.cur, self.slot_active[0], self.slot_active[1]);
+                    self.slot_active = [
+                        Some(match a0 {
+                            Some(a) => self.s.m.bin(c, Bin::And, a, active[0]),
+                            None => active[0],
+                        }),
+                        Some(match a1 {
+                            Some(a) => self.s.m.bin(c, Bin::And, a, active[1]),
+                            None => active[1],
+                        }),
+                    ];
+                }
             }
             let mut i = 0;
             self.mode16 = self.round16[b];
@@ -2264,6 +2365,14 @@ impl<'a> Lower<'a> {
             self.tail[b] = Some(self.cur);
             self.level = self.cur;
             self.exit(b)?;
+        }
+        // The per-slot loop-activity phis: one incoming per host predecessor,
+        // the forward entry's activity and each back edge's continue condition.
+        for (h, active) in std::mem::take(&mut self.loop_active) {
+            if let Some([i0, i1]) = self.loop_active_in.remove(&h) {
+                self.s.m.set_phi(active[0], i0);
+                self.s.m.set_phi(active[1], i1);
+            }
         }
         self.in_fill_phis = true;
         let phis = self.fill_phis();
@@ -2736,6 +2845,18 @@ impl<'a> Lower<'a> {
         {
             return self.mask_dword(v).map(Val::I32);
         }
+        // A two-slot join that is not a loop header: the select of the arms
+        // both slots ran ([`Lower::join_phi`]), made on first read.
+        if self.two_slot
+            && found.is_none()
+            && let Some(&(b, i)) = self.phi_at.get(&v)
+            && !self.counters.contains_key(&b)
+        {
+            let (v0, v1) = self.join_phi(b, i)?;
+            self.vals.insert(v, v0);
+            self.vals1.insert(v, v1);
+            return Ok(if self.slot1 { v1 } else { v0 });
+        }
         if let Some(Val::Missing(w)) = found {
             return Err(w);
         }
@@ -2747,9 +2868,17 @@ impl<'a> Lower<'a> {
         Err("a value defined after its use")
     }
 
+    /// `v`'s value in `slot`'s register file, if the slot has one.
+    fn slot_value(&self, v: Value, slot1: bool) -> Option<Val> {
+        if slot1 {
+            self.vals1.get(&v).copied()
+        } else {
+            self.vals.get(&v).copied()
+        }
+    }
+
     /// Records `v`'s value in the register file of the slot being lowered.
-    fn put(&mut self, v: Value, val: Val) {
-        if self.slot1 {
+    fn put(&mut self, v: Value, val: Val) {        if self.slot1 {
             self.vals1.insert(v, val);
         } else {
             self.vals.insert(v, val);
@@ -3970,6 +4099,36 @@ impl<'a> Lower<'a> {
                 Val::Missing(w) => Err(w),
             },
             Atom::Phi(id) => {
+                if self.two_slot {
+                    let cached = if self.slot1 {
+                        self.mask_phis1.get(&id).copied()
+                    } else {
+                        self.mask_phis.get(&id).copied()
+                    };
+                    if let Some(v) = cached {
+                        return Ok(v);
+                    }
+                    let &(b, i) = self
+                        .phi_at
+                        .get(&id)
+                        .ok_or("a lane-mask join without a phi")?;
+                    let v = if self.counters.contains_key(&b) {
+                        // A loop header repeats: a host phi, filled per slot
+                        // in [`Lower::fill_phis`].
+                        let blk = self.block[b].ok_or("an unreachable join")?;
+                        let v = self.s.m.phi(blk, self.s.t.i1);
+                        self.pending_masks.push((v, b, i, self.slot1));
+                        v
+                    } else {
+                        self.two_slot_mask_merge(id, at, self.slot1)?
+                    };
+                    if self.slot1 {
+                        self.mask_phis1.insert(id, v);
+                    } else {
+                        self.mask_phis.insert(id, v);
+                    }
+                    return Ok(v);
+                }
                 if let Some(&v) = self.mask_phis.get(&id) {
                     return Ok(v);
                 }
@@ -3980,7 +4139,7 @@ impl<'a> Lower<'a> {
                 let blk = self.block[b].ok_or("an unreachable join")?;
                 let v = self.s.m.phi(blk, self.s.t.i1);
                 self.mask_phis.insert(id, v);
-                self.pending_masks.push((v, b, i));
+                self.pending_masks.push((v, b, i, false));
                 Ok(v)
             }
             // shortcut: "some lane of the quad is set" is taken as true: the
@@ -4105,10 +4264,23 @@ impl<'a> Lower<'a> {
     }
 
     fn guard(&mut self, b: usize, i: usize) -> Result<Option<V>, Why> {
-        match self.x.st.guards[b][i] {
-            None => Ok(None),
-            Some(g) => Ok(Some(self.boolean(g, self.cur)?)),
+        let g = match self.x.st.guards[b][i] {
+            None => None,
+            Some(g) => Some(self.boolean(g, self.cur)?),
+        };
+        if !self.two_slot {
+            return Ok(g);
         }
+        // Two slots: a write or an effect in this block belongs to the slot
+        // only where that slot reaches the block. The other slot keeps its
+        // value and performs no effect.
+        let active = self.slot_active[usize::from(self.slot1)];
+        Ok(match (g, active) {
+            (None, None) => None,
+            (Some(g), None) => Some(g),
+            (None, Some(a)) => Some(a),
+            (Some(g), Some(a)) => Some(self.s.m.bin(self.cur, Bin::And, g, a)),
+        })
     }
 
     /// Whether every lane outside the guard of the export at (b, i) runs
@@ -12533,6 +12705,9 @@ impl<'a> Lower<'a> {
             .insts
             .last()
             .map_or(self.x.p.blocks[b].offset, |i| i.machine.offset);
+        if self.two_slot {
+            return self.exit_two_slot(b, offset);
+        }
         let term = match self.x.st.exits[b] {
             LaneExit::Jump(t) if self.counters.contains_key(&t) && self.rpo[t] <= self.rpo[b] => {
                 let ok = self.count_iteration(t, pred::IULT);
@@ -13267,16 +13442,18 @@ impl<'a> Lower<'a> {
     fn fill_phis(&mut self) -> Result<(), Stop> {
         let p = self.x.p;
         let live = self.live_edges();
-        for (v, b, i) in std::mem::take(&mut self.data_phis) {
+        for (v, b, i, slot1) in std::mem::take(&mut self.data_phis) {
             let phi = &p.blocks[b].phis[i];
             let bit = phi.reg == Reg::Scc;
+            let saved = self.slot1;
+            self.slot1 = slot1;
             let mut incoming = Vec::new();
             for (n, &q) in p.blocks[b].preds.iter().enumerate() {
                 let Some(qb) = self.tail[q] else { continue };
                 let qb = self.edges.get(&(q, b)).copied().unwrap_or(qb);
                 let arg = phi.args[n];
                 let read = live.contains(&(phi.value, n));
-                let x = match (self.vals.get(&arg).copied(), bit) {
+                let x = match (self.slot_value(arg, slot1), bit) {
                     (Some(Val::I32(x)), false) | (Some(Val::Bit(x)), true) => x,
                     // No lane from this edge reads it, or no lane comes
                     // along it at all: any value will do.
@@ -13331,14 +13508,17 @@ impl<'a> Lower<'a> {
                 };
                 incoming.push((x, qb));
             }
+            self.slot1 = saved;
             self.s.m.set_phi(v, incoming);
         }
         for (phi, incoming) in std::mem::take(&mut self.counters).into_values() {
             self.s.m.set_phi(phi, incoming);
         }
-        while let Some((v, b, i)) = self.pending_masks.pop() {
+        while let Some((v, b, i, slot1)) = self.pending_masks.pop() {
             let phi = &p.blocks[b].phis[i];
             let offset = p.blocks[b].offset;
+            let saved = self.slot1;
+            self.slot1 = slot1;
             let mut incoming = Vec::new();
             for (n, &q) in p.blocks[b].preds.iter().enumerate() {
                 let Some(qb) = self.tail[q] else { continue };
@@ -13349,9 +13529,9 @@ impl<'a> Lower<'a> {
                 // walks pop masks from memory): with console lanes the lane's
                 // own bit of the number, as `Atom::Opaque`.
                 let number = self.console_lanes && !self.x.native.wave64 && self.uniform_join(b);
-                let x = match (self.x.st.masks.get(&arg), self.vals.get(&arg)) {
+                let x = match (self.x.st.masks.get(&arg), self.slot_value(arg, slot1)) {
                     (Some(&m), _) => self.boolean(m, qb).map_err(|w| unsupported(offset, w))?,
-                    (None, Some(&Val::I32(word))) if number => self.lane_bit(qb, word, None),
+                    (None, Some(Val::I32(word))) if number => self.lane_bit(qb, word, None),
                     (None, _) if !self.uniform_join(b) && self.no_mask_lane_on_edge(b, &phi.args, n) => {
                         self.s.m.bool(false)
                     }
@@ -13359,6 +13539,7 @@ impl<'a> Lower<'a> {
                 };
                 incoming.push((x, qb));
             }
+            self.slot1 = saved;
             self.s.m.set_phi(v, incoming);
         }
         if self.retries.is_empty() {

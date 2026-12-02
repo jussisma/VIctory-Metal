@@ -285,6 +285,12 @@ pub(crate) fn runtime_options() -> victory_shader::emit::Options {
     // ADR-025a: `host_wave32` is set on every such host (native Metal, the
     // `narrow_waves` switch, the device query) and the translator refuses
     // `narrow_waves` without it, so this pair is always sound.
+    //
+    // `wave64_two_slot` is the fallback for a wave64 compute program the
+    // halves transport refuses: a lane mask read as data inside a per-lane
+    // region or a loop whose pass count differs between the console's halves.
+    // The translator tries halves first and takes two slots only where halves
+    // refuses, so every shader halves already translates is byte-identical.
     victory_shader::emit::Options {
         view_marks: true,
         atomic_locks: atomic_locks(),
@@ -294,7 +300,7 @@ pub(crate) fn runtime_options() -> victory_shader::emit::Options {
         host_wave32: host_wave32(),
         narrow_waves: narrow_waves(),
         bvh_no_hit: bvh_no_hit(),
-        wave64_two_slot: false,
+        wave64_two_slot: true,
     }
 }
 

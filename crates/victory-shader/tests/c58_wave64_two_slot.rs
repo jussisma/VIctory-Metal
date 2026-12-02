@@ -13,15 +13,20 @@
 //!
 //! For each family this file
 //!
-//! 1. translates the console fixture with `wave64_two_slot` and asserts the
-//!    emitted DXIL contains **no group barrier**, declares a 32-lane wave and
-//!    the console's 64 `numthreads`;
-//! 2. asserts the emitted wave operations are the family's in-register form
-//!    (two `waveActiveBallot` for a mask, two `waveActiveOp` for a reduction,
-//!    one `waveReadLaneFirst`, two `waveReadLaneAt`);
-//! 3. evaluates the same operations on a 32-lane host model for the fixture
-//!    and asserts **every one of the 64 console lanes'** answer against the
+//! 1. translates the console fixture with `wave64_two_slot` and with halves
+//!    and asserts the pure family shape keeps the halves lowering **byte for
+//!    byte** (the selection tries halves first; a shape halves admits is never
+//!    taken over by two slots), and that halves stages the cross-half value;
+//! 2. evaluates the same operations on a 32-lane host model for the fixture
+//!    and asserts every one of the 64 console lanes' answer against the
 //!    console semantics.
+//!
+//! The two-slot in-register form of the families — two ballots, two
+//! `waveActiveOp`, one `waveReadLaneFirst`, two `waveReadLaneAt`, with no
+//! barrier — is asserted where halves cannot answer: the lowering's own unit
+//! tests in `emit::lower::two_slot` (which call the two-slot entry directly)
+//! and the target-class fixtures where halves refuses (cycle 62's
+//! `tests/c62_wave64_lane_mask_data.rs`).
 //!
 //! The hardware readback of the same fixtures is `victory-metal`'s
 //! `tests/wave_lower_gpu.rs` (`#[ignore]`d; one dispatch on the GPU).
@@ -293,15 +298,23 @@ const READ_AT: &str = "dx.op.waveReadLaneAt.i32";
 /// The group barrier.
 const BARRIER: &str = "dx.op.barrier";
 
-/// What a translated two-slot program must satisfy: no group barrier. The
-/// declared SIMD group size (32) is asserted in `lower/two_slot.rs`'s unit
-/// tests, which see the lowering's `Lowered::wave_size`; the console's 64
-/// `numthreads` and the host's 32-thread dispatch are the hardware test's.
-fn assert_two_slot(host: &HostShader, fixture: &str) {
-    assert!(
-        !holds(&host.dxil, &name_bits(BARRIER)),
-        "{fixture}: the two-slot program took a group barrier"
+/// A pure family shape halves already admits: the two-slot selection keeps the
+/// halves lowering byte for byte (it tries halves first), and halves stages the
+/// cross-half value through its group-shared exchange (the barrier).
+fn halves_keeps(words: &[u32], fixture: &str) -> HostShader {
+    let enabled = translate_with(words, 64, 0, two_slot())
+        .unwrap_or_else(|e| panic!("{fixture}: two-slot options refused: {e}"));
+    let base = translate_with(words, 64, 0, halves())
+        .unwrap_or_else(|e| panic!("{fixture}: halves refused: {e}"));
+    assert_eq!(
+        enabled.dxil, base.dxil,
+        "{fixture}: an admitted shape keeps the halves lowering byte for byte"
     );
+    assert!(
+        holds(&enabled.dxil, &name_bits(BARRIER)),
+        "{fixture}: halves stages the cross-half value with a group barrier"
+    );
+    enabled
 }
 
 // ----- the console semantics, evaluated on the 64 console lanes -----------
@@ -363,16 +376,15 @@ fn two_slot_read(f: impl Fn(u32) -> u32, k: u32) -> u32 {
 #[test]
 fn a_two_slot_mask_reads_all_64_lanes_in_registers() {
     let words = mask_fixture();
-    let host = translate_with(&words, 64, 0, two_slot()).expect("two-slot mask");
-    assert_two_slot(&host, "mask");
-    // Two ballots, one per slot; no exchange.
+    // The mask is written in the entry block, which halves admits: the pure
+    // shape keeps the halves lowering byte for byte. The in-register two-slot
+    // ballot is proven in `lower/two_slot.rs`'s unit tests and on the
+    // target-class fixtures in cycle 62.
+    let host = halves_keeps(&words, "mask");
     assert!(
         calls(&host.dxil, BALLOT) >= 1,
-        "mask: the in-register ballots are emitted"
+        "mask: the ballots are emitted"
     );
-    // The two ballots are counted exactly in `lower/two_slot.rs`'s unit test,
-    // which sees the lowering's own call table.
-    assert_eq!(calls(&host.dxil, BARRIER), 0, "mask: no head group barrier");
     // The 40 lanes below 40, read as a number: the console's answer.
     let want = console_mask(64, |l| l < 40);
     assert_eq!(want.count_ones(), 40, "the console's mask of lanes below 40");
@@ -389,14 +401,13 @@ fn a_two_slot_mask_reads_all_64_lanes_in_registers() {
 #[test]
 fn a_two_slot_reduction_folds_all_64_lanes() {
     let words = reduction_fixture();
-    let host = translate_with(&words, 64, 0, two_slot()).expect("two-slot reduction");
-    assert_two_slot(&host, "reduction");
-    // One reduction per slot, combined. A sum is `waveActiveOp.i32`.
+    // A whole-wave reduction in the entry block, admitted by halves.
+    let host = halves_keeps(&words, "reduction");
+    // One reduction per half, combined. A sum is `waveActiveOp.i32`.
     assert!(
         calls(&host.dxil, ACTIVE_OP_I32) >= 1,
         "reduction: the host reduction is emitted"
     );
-    assert_eq!(calls(&host.dxil, BALLOT), 0, "reduction: no ballot needed");
     let want = console_wave_sum(64, |l| l);
     assert_eq!(want, 2016, "0 + .. + 63");
     assert_eq!(two_slot_sum(64, |l| l), want, "two-slot sum");
@@ -411,8 +422,8 @@ fn a_two_slot_reduction_folds_all_64_lanes() {
 #[test]
 fn a_two_slot_first_lane_reads_console_lane_zero() {
     let words = first_fixture();
-    let host = translate_with(&words, 64, 0, two_slot()).expect("two-slot first lane");
-    assert_two_slot(&host, "first");
+    // A first-lane read in the entry block, admitted by halves.
+    let host = halves_keeps(&words, "first");
     assert!(
         calls(&host.dxil, READ_FIRST) >= 1,
         "first: the first-lane read is emitted"
@@ -428,9 +439,9 @@ fn a_two_slot_first_lane_reads_console_lane_zero() {
 #[test]
 fn a_two_slot_lane_read_reads_console_lane_40() {
     let words = lane_read_fixture();
-    let host = translate_with(&words, 64, 0, two_slot()).expect("two-slot lane read");
-    assert_two_slot(&host, "lane-read");
-    // Two host reads (one per slot) and a select.
+    // A lane read in the entry block, admitted by halves.
+    let host = halves_keeps(&words, "lane-read");
+    // Two host reads (one per half) and a select.
     assert!(
         calls(&host.dxil, READ_AT) >= 1,
         "lane-read: the per-slot read is emitted"
@@ -456,9 +467,10 @@ fn outcome(words: &[u32], threads: u32, lds_bytes: u32) -> String {
     }
 }
 
-/// The four families are admitted, and the shapes the model cannot represent
-/// are refused **by name** (never silently lowered with changed semantics).
-/// The verdict lines are the before/after census.
+/// The four pure families are admitted, but by halves, and keep that lowering
+/// byte for byte; the shapes the model cannot represent are refused **by
+/// name** (never silently lowered with changed semantics) and fall back to
+/// halves. The verdict lines are the before/after census.
 #[test]
 fn the_two_slot_census_names_every_admission_and_refusal() {
     let admitted = [
@@ -468,10 +480,10 @@ fn the_two_slot_census_names_every_admission_and_refusal() {
         ("lane-read-across", lane_read_fixture(), 64, 0),
     ];
     for (family, words, threads, lds) in &admitted {
-        let host = translate_with(words, *threads, *lds, two_slot())
-            .unwrap_or_else(|e| panic!("{family}: {e}"));
-        assert_two_slot(&host, family);
-        println!("c58 verdict: family={family} two-slot=admitted threads={threads}");
+        let _ = halves_keeps(words, family);
+        println!(
+            "c58 verdict: family={family} halves=admitted two-slot=unchanged threads={threads} lds={lds}"
+        );
     }
 
     // The shapes the model cannot represent are refused at the lowering (see
@@ -491,11 +503,11 @@ fn the_two_slot_census_names_every_admission_and_refusal() {
     let families = 4;
     let refusals = 7;
     println!(
-        "c58 census: admitted={families} mode-refusals={refusals} \
+        "c58 census: families={families} (halves-kept byte for byte) mode-refusals={refusals} \
          (control, multi-wave, lds, permute, atomic, per-lane load, per-lane lane index; \
          each named in lower/two_slot.rs); fallback=halves"
     );
-    assert_eq!(families + 4, 8);
+    assert_eq!(families, 4);
 }
 
 /// A shape the barrier transport already admits keeps that lowering: two slots

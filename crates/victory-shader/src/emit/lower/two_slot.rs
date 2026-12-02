@@ -57,6 +57,39 @@
 //!   so a per-lane `k` is representable here (unlike the barrier transport,
 //!   which carries one dword per half).
 //!
+//! # Structured control flow
+//!
+//! The console body is duplicated per slot in **one** host function: every
+//! host lane executes every block, in reverse postorder, and a slot's writes
+//! and effects in a block are guarded by that slot's reach
+//! (`Structured::reach[b]`: the EXEC predicate the console carries into the
+//! block). A block only some console lanes reach is lowered once, with the
+//! slot's reach multiplied into every write's guard, so a slot outside it
+//! keeps the values it entered with and performs none of its effects. The
+//! reach is exact: `reach[b]` is the conjunction of the branch conditions the
+//! structure took to get there, and `boolean_slot` of it is that slot's own
+//! lane predicate.
+//!
+//! A forward branch is not a host branch: both arms execute for every host
+//! lane under their slots' reaches, and the join's phi is the select of the
+//! arms' values by the per-slot edge conditions ([`Lower::join_phi`]). A slot
+//! that took arm A keeps A's value, a slot that took arm B keeps B's, and
+//! neither sees the other's. A mask phi at a non-loop join is merged the same
+//! way per slot ([`Lower::two_slot_mask_merge`]).
+//!
+//! A loop is the one host branch. Its condition is the wave-uniform "either
+//! slot continues" (the OR of the slots' own conditions,
+//! [`Lower::two_slot_union`], reduced with a ballot), so the whole host wave
+//! walks the body together and the in-register ballots keep seeing all 64
+//! console lanes. A slot whose own count runs out stops contributing to the
+//! union; on the remaining passes its per-slot loop-activity phi is false, its
+//! writes are guarded off, and it keeps the values it had when it left. Its
+//! loop phi is not advanced, so an exited slot never re-enters and never
+//! re-runs an arm. A loop whose body and exit do not form one host loop is
+//! refused with [`LOOP_LAYOUT`]; a block whose per-slot reach cannot be built
+//! from the values at its entry is refused with [`REACH`], and a mask join the
+//! per-slot edge conditions cannot merge is refused with [`MASK_JOIN`].
+//!
 //! # The LDS bound
 //!
 //! Two slots need **no staging**: every cross-half value is a register. The
@@ -69,10 +102,9 @@
 //!
 //! # What stays refused
 //!
-//! * [`CONTROL`] — a second IR block (a branch, a loop, a join). The body
-//!   requires duplicating the *structured* control flow per slot, which this
-//!   iteration does not lower; the refusal is by name so the caller can fall
-//!   through to the console 64-lane path.
+//! * [`CONTROL`] — an indirect (computed) jump, which has no structured form
+//!   to lay out per slot, or a stage that is not a compute program. A branch,
+//!   loop or join is lowered (see "Structured control flow").
 //! * [`LDS`] — LDS one console wave shares without barriers: a read of
 //!   another lane's dword would need a value from the other slot's *thread*.
 //! * [`ATOMIC`] — the two slots' atomics would run one after the other, not
@@ -90,13 +122,13 @@
 //!
 //! # The module-level contract
 //!
-//! The two-slot lowering runs the console body twice, once per slot, with the
-//! per-slot values and predicates in two register files, and merges the
-//! control flow of the two slots with the OR of their conditions. For the four
-//! families it never emits a barrier, LDS access or extra thread. The bodies
-//! this iteration lowers are single-block programs (see [`CONTROL`]); the
-//! family builders below are already written for any placement, because they
-//! depend only on the two slots' registers and predicates, never on a block.
+//! The two-slot lowering runs the console body once per slot in one function,
+//! with the per-slot values and predicates in two register files, and merges
+//! the control flow of the two slots with the OR of their conditions at loop
+//! edges and per-slot selects at joins. For the four families it never emits a
+//! barrier, LDS access or extra thread. The family builders depend only on the
+//! two slots' registers and predicates, never on a block, so they are exact in
+//! a branch's region, a loop and a join as well as the entry block.
 
 #![allow(dead_code)]
 
@@ -136,11 +168,25 @@ pub(super) const fn lds_fits(lds_dwords: u32, threads: u32) -> bool {
 pub(super) const NO_STAGE: &str =
     "no group-shared memory left for a two-slot wave64 (32 KiB of LDS is full)";
 
-/// Why a two-slot program is refused: a second IR block (a branch, a loop, a
-/// join). The body's structured control flow is not duplicated per slot in
-/// this iteration, so the shader falls through to the console 64-lane path.
+/// Why a two-slot program is refused: a computed (indirect) jump, or a stage
+/// that has no compute body.
 pub(super) const CONTROL: &str =
-    "a wave64 compute program with control flow, not yet lowered as two slots";
+    "a wave64 compute program with an unstructured jump, not lowered as two slots";
+
+/// Why a two-slot program is refused: an IR block whose per-slot reach
+/// condition could not be built from the values available at its entry.
+pub(super) const REACH: &str =
+    "a two-slot wave64 block whose per-slot reach cannot be proved";
+
+/// Why a two-slot program is refused: a loop whose body and exit cannot be
+/// laid out as one host loop that every host lane walks together.
+pub(super) const LOOP_LAYOUT: &str =
+    "a two-slot wave64 loop whose body and exit are not one host loop";
+
+/// Why a two-slot program is refused: a join of lane masks whose arms this
+/// model cannot merge per slot.
+pub(super) const MASK_JOIN: &str =
+    "a join of lane masks a two-slot wave64 cannot merge per slot";
 
 /// Why a two-slot program is refused: LDS one console wave shares without
 /// barriers, where a slot would read the other slot's thread.
@@ -252,55 +298,60 @@ impl Lower<'_> {
         if threads < MIN_THREADS || threads % CONSOLE_WAVE != 0 {
             return Some(MULTI_WAVE);
         }
-        // The body is one IR block: no branch, loop or join to split per slot.
-        if p.blocks.len() != 1 || p.blocks[0].phis.iter().next().is_some() {
+        // An indirect jump has no structured form to lay out per slot.
+        if p.blocks
+            .iter()
+            .any(|b| matches!(b.exit, Exit::Indirect))
+        {
             return Some(CONTROL);
         }
-        for inst in &p.blocks[0].insts {
-            let name = inst.name();
-            if matches!(inst.fields, Fields::Ds { .. }) {
-                if name.starts_with("ds_swizzle") || name.contains("permute") {
-                    return Some(PERMUTE);
+        for block in &p.blocks {
+            for inst in &block.insts {
+                let name = inst.name();
+                if matches!(inst.fields, Fields::Ds { .. }) {
+                    if name.starts_with("ds_swizzle") || name.contains("permute") {
+                        return Some(PERMUTE);
+                    }
+                    return Some(LDS);
                 }
-                return Some(LDS);
-            }
-            if name.starts_with("ds_") {
-                return Some(LDS);
-            }
-            if name.contains("atomic") {
-                return Some(ATOMIC);
-            }
-            if name == "v_writelane_b32" {
-                return Some(WRITE_LANE);
-            }
-            if name == "v_readlane_b32"
-                && !matches!(
-                    inst.fields,
-                    Fields::Valu(ref v)
-                        if matches!(
-                            v.src.get(1),
-                            Some(Operand::Const(_) | Operand::Literal(_))
-                        )
-                )
-            {
-                // A lane number in a VGPR is a per-lane permutation.
-                return Some(LANE_INDEX);
-            }
-            if (matches!(inst.fields, Fields::Buffer { .. }) && name.contains("load"))
-                || (matches!(inst.fields, Fields::Image { .. }) && name.contains("load"))
-            {
-                return Some(LOAD);
-            }
-            if name.starts_with("image_bvh") || name.starts_with("global_load") {
-                return Some(LOAD);
-            }
-            // A scalar load (a descriptor or its address) that reads a VGPR is
-            // a per-lane index: the two slots would need two handles, which
-            // the entry-block handle cache does not make.
-            if matches!(inst.fields, Fields::Smem { .. })
-                && inst.reads.iter().any(|r| matches!(r.0, Reg::V(_)))
-            {
-                return Some(INDEX);
+                if name.starts_with("ds_") {
+                    return Some(LDS);
+                }
+                if name.contains("atomic") {
+                    return Some(ATOMIC);
+                }
+                if name == "v_writelane_b32" {
+                    return Some(WRITE_LANE);
+                }
+                if name == "v_readlane_b32"
+                    && !matches!(
+                        inst.fields,
+                        Fields::Valu(ref v)
+                            if matches!(
+                                v.src.get(1),
+                                Some(Operand::Const(_) | Operand::Literal(_))
+                            )
+                    )
+                {
+                    // A lane number in a VGPR is a per-lane permutation.
+                    return Some(LANE_INDEX);
+                }
+                if (matches!(inst.fields, Fields::Buffer { .. }) && name.contains("load"))
+                    || (matches!(inst.fields, Fields::Image { .. }) && name.contains("load"))
+                {
+                    return Some(LOAD);
+                }
+                if name.starts_with("image_bvh") || name.starts_with("global_load") {
+                    return Some(LOAD);
+                }
+                // A scalar load (a descriptor or its address) that reads a VGPR
+                // is a per-lane index: the two slots would need two handles,
+                // which the entry-block handle cache does not make.
+                if matches!(inst.fields, Fields::Smem { .. })
+                    && inst.reads.iter().any(|r| matches!(r.0, Reg::V(_)))
+                {
+                    return Some(INDEX);
+                }
             }
         }
         if !lds_fits(lds_dwords(x), threads) {
@@ -500,6 +551,337 @@ impl Lower<'_> {
         let one = self.s.m.i32(1);
         let upper = self.s.m.cmp(c, pred::UGE, slot, one);
         self.s.m.select(c, upper, r1, r0)
+    }
+
+    // ---- structured control flow, per slot -------------------------------
+
+    /// The per-slot value of a join phi whose block is not a loop header.
+    ///
+    /// Every block of a two-slot program is executed by every host lane (the
+    /// host control flow only follows loops, which move all lanes together),
+    /// and each slot's register writes in a block are guarded by that slot's
+    /// reach: a slot that did not take an arm keeps the value it entered the
+    /// arm with. Both arms' resulting values are therefore live at the join,
+    /// and the console phi is the select of them by the per-slot edge
+    /// conditions.
+    pub(super) fn join_phi(&mut self, b: usize, i: usize) -> Result<(Val, Val), Why> {
+        let p = self.x.p;
+        let phi = &p.blocks[b].phis[i];
+        let bit = phi.reg == Reg::Scc;
+        let mut xs: [Vec<(Option<V>, V)>; 2] = [Vec::new(), Vec::new()];
+        for (n, &q) in p.blocks[b].preds.iter().enumerate() {
+            if self.tail[q].is_none() {
+                continue;
+            }
+            let arg = phi.args[n];
+            let cond = self
+                .edge_cond
+                .get(&(q, b))
+                .copied()
+                .unwrap_or([None, None]);
+            for (slot, xs) in xs.iter_mut().enumerate() {
+                let val = if slot == 0 {
+                    self.vals.get(&arg).copied()
+                } else {
+                    self.vals1.get(&arg).copied()
+                };
+                let x = match val {
+                    Some(Val::I32(x)) if !bit => x,
+                    Some(Val::Bit(x)) if bit => x,
+                    Some(Val::Missing(w)) => return Err(w),
+                    Some(_) => return Err("a join of mismatched values"),
+                    None => return Err("a value defined after its use"),
+                };
+                xs.push((cond[slot], x));
+            }
+        }
+        let fold = |l: &mut Self, xs: &[(Option<V>, V)]| {
+            let mut it = xs.iter();
+            let Some(&(_, first)) = it.next() else {
+                return if bit { l.s.m.bool(false) } else { l.s.m.i32(0) };
+            };
+            let mut acc = first;
+            for &(c, x) in it {
+                acc = match c {
+                    Some(c) => l.s.m.select(l.cur, c, x, acc),
+                    None => x,
+                };
+            }
+            acc
+        };
+        let (x0, x1) = (fold(self, &xs[0]), fold(self, &xs[1]));
+        Ok(if bit {
+            (Val::Bit(x0), Val::Bit(x1))
+        } else {
+            (Val::I32(x0), Val::I32(x1))
+        })
+    }
+
+    /// The per-slot lane bit of a lane-mask phi at a non-loop join, the same
+    /// selects [`Lower::join_phi`] makes for a data phi.
+    pub(super) fn two_slot_mask_merge(
+        &mut self,
+        id: Value,
+        at: usize,
+        slot1: bool,
+    ) -> Result<V, Why> {
+        let &(b, i) = self.phi_at.get(&id).ok_or(MASK_JOIN)?;
+        let p = self.x.p;
+        let phi = &p.blocks[b].phis[i];
+        let mut acc: Option<V> = None;
+        for (n, &q) in p.blocks[b].preds.iter().enumerate() {
+            if self.tail[q].is_none() {
+                continue;
+            }
+            let arg = phi.args[n];
+            let m = self.x.st.masks.get(&arg).copied().ok_or(MASK_JOIN)?;
+            let bit = self.boolean_slot(m, at, slot1)?;
+            let cond = self
+                .edge_cond
+                .get(&(q, b))
+                .copied()
+                .unwrap_or([None, None])[usize::from(slot1)];
+            acc = Some(match (acc, cond) {
+                (None, _) => bit,
+                (Some(prev), Some(c)) => self.s.m.select(at, c, bit, prev),
+                (Some(_), None) => bit,
+            });
+        }
+        acc.ok_or(MASK_JOIN)
+    }
+
+    /// The host condition of a loop edge: whether either slot continues. A
+    /// slot outside the loop contributes nothing.
+    fn two_slot_union(&mut self, c0: V, c1: V) -> V {
+        let c = self.cur;
+        let a0 = match self.slot_active[0] {
+            Some(a) => self.s.m.bin(c, Bin::And, a, c0),
+            None => c0,
+        };
+        let a1 = match self.slot_active[1] {
+            Some(a) => self.s.m.bin(c, Bin::And, a, c1),
+            None => c1,
+        };
+        self.s.m.bin(c, Bin::Or, a0, a1)
+    }
+
+    /// Whether any host lane holds `bit`: the wave-uniform condition a loop
+    /// takes, so every host lane walks the loop body together and the
+    /// in-register ballots keep seeing all 64 console lanes.
+    fn two_slot_wave_any(&mut self, bit: V) -> V {
+        let c = self.cur;
+        self.s.flags |= flags::WAVE_OPS;
+        let i32t = self.s.t.i32;
+        let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
+        let b = self
+            .s
+            .op(c, "waveActiveBallot", Attr::NoUnwind, four, 116, &[bit]);
+        let lo = self.s.m.extract(c, b, 0);
+        let zero = self.s.m.i32(0);
+        self.s.m.cmp(c, pred::NE, lo, zero)
+    }
+
+    /// Records the per-slot condition of the CFG edge `(from, to)`. `None`
+    /// is an unconditional jump.
+    pub(super) fn record_edge(&mut self, from: usize, to: usize, cond: [Option<V>; 2]) {
+        self.edge_cond.insert((from, to), cond);
+    }
+
+    /// Whether `t` is a back edge of the loop header `t` from `b`.
+    fn is_back(&self, b: usize, t: usize) -> bool {
+        self.counters.contains_key(&t) && self.rpo[t] <= self.rpo[b]
+    }
+
+    /// Whether IR block `b` is inside the natural loop of `header`.
+    fn in_loop(&self, header: usize, b: usize) -> bool {
+        b == header
+            || (self.rpo[b] >= self.rpo[header] && self.reaches(b, header, header))
+    }
+
+    /// Whether `to` is reachable from `from` without passing through `avoid`.
+    fn reaches(&self, from: usize, to: usize, avoid: usize) -> bool {
+        let n = self.x.p.blocks.len();
+        let mut seen = vec![false; n];
+        let mut stack = vec![from];
+        while let Some(x) = stack.pop() {
+            if x == to {
+                return true;
+            }
+            if x == avoid || seen[x] {
+                continue;
+            }
+            seen[x] = true;
+            match self.x.st.exits[x] {
+                LaneExit::Jump(t) => stack.push(t),
+                LaneExit::Branch {
+                    taken, not_taken, ..
+                } => {
+                    stack.push(taken);
+                    stack.push(not_taken);
+                }
+                LaneExit::End | LaneExit::Indirect => {}
+            }
+        }
+        false
+    }
+
+    /// The innermost loop (by reverse postorder) whose header is a real loop
+    /// and whose natural loop contains `b` as a non-header block.
+    pub(super) fn enclosing_loop(&self, b: usize) -> Option<usize> {
+        self.loop_active
+            .keys()
+            .copied()
+            .filter(|&h| h != b && self.in_loop(h, b))
+            .max_by_key(|&h| self.rpo[h])
+    }
+
+    /// The innermost loop that `b` is in, the header included (a self-loop's
+    /// body is its header).
+    fn loop_of(&self, b: usize) -> Option<usize> {
+        self.loop_active
+            .keys()
+            .copied()
+            .filter(|&h| h == b || self.in_loop(h, b))
+            .max_by_key(|&h| self.rpo[h])
+    }
+
+    /// The host successor of IR block `b` in the linear schedule: every block
+    /// falls through to the next reverse-postorder block. A loop header the
+    /// fall-through enters starts its iteration counter at 0 on that edge, so
+    /// its counter phi has one incoming per host predecessor (the forward one
+    /// here, the back ones in [`Lower::exit_two_slot`]).
+    fn fall_through(&mut self, b: usize) -> Result<Term, Stop> {
+        let n = self.rpo[b] + 1;
+        if n >= self.order.len() {
+            return Ok(Term::Ret);
+        }
+        let next = self.order[n];
+        if self.counters.contains_key(&next) {
+            self.enter_loop(b, next, self.cur);
+        }
+        // A loop header a forward edge enters starts each slot active in its
+        // first iteration.
+        if self.loop_active.contains_key(&next) {
+            let entry = [
+                self.slot_active[0].unwrap_or(self.s.m.bool(true)),
+                self.slot_active[1].unwrap_or(self.s.m.bool(true)),
+            ];
+            if let Some(incoming) = self.loop_active_in.get_mut(&next) {
+                incoming[0].push((entry[0], self.cur));
+                incoming[1].push((entry[1], self.cur));
+            }
+        }
+        Ok(Term::Br(self.block[next].expect("reachable")))
+    }
+
+    /// The terminator of IR block `b` for a two-slot program.
+    ///
+    /// A forward branch executes *both* arms for every host lane, each arm
+    /// under its own slot's reach ([`Lower::join_phi`]); only the loop edges
+    /// branch, on a wave-uniform "either slot continues" ([`Self::two_slot_wave_any`]),
+    /// so the host wave never diverges and the in-register ballots see every
+    /// console lane. A lane whose slot leaves the loop is masked by its reach
+    /// in the body, and keeps its phi values.
+    pub(super) fn exit_two_slot(&mut self, b: usize, offset: usize) -> Result<(), Stop> {
+        let term = match self.x.st.exits[b] {
+            LaneExit::Jump(t) => {
+                self.record_edge(b, t, [None, None]);
+                if self.is_back(b, t) {
+                    // The latch is the header's host predecessor: record the
+                    // slot's continue condition on this edge.
+                    if let Some(cont) = self.loop_continue.remove(&t) {
+                        if let Some(incoming) = self.loop_active_in.get_mut(&t) {
+                            incoming[0].push((cont[0], self.cur));
+                            incoming[1].push((cont[1], self.cur));
+                        }
+                    }
+                    let ok = self.count_iteration(t, pred::IULT);
+                    let abort = self.abort_block();
+                    Term::CondBr(ok, self.block[t].expect("reachable"), abort)
+                } else {
+                    self.fall_through(b)?
+                }
+            }
+            LaneExit::Branch {
+                when,
+                taken,
+                not_taken,
+            } => {
+                let header = self.counters.contains_key(&b);
+                let c0 = self
+                    .boolean_slot(when, self.cur, false)
+                    .map_err(|w| unsupported(offset, w))?;
+                let c1 = self
+                    .boolean_slot(when, self.cur, true)
+                    .map_err(|w| unsupported(offset, w))?;
+                let (n0, n1) = {
+                    let t = self.s.m.bool(true);
+                    (
+                        self.s.m.bin(self.cur, Bin::Xor, c0, t),
+                        self.s.m.bin(self.cur, Bin::Xor, c1, t),
+                    )
+                };
+                self.record_edge(b, taken, [Some(c0), Some(c1)]);
+                self.record_edge(b, not_taken, [Some(n0), Some(n1)]);
+                let body_choice = if header {
+                    match (self.in_loop(b, taken), self.in_loop(b, not_taken)) {
+                        (true, false) => Some((taken, not_taken, true)),
+                        (false, true) => Some((not_taken, taken, false)),
+                        _ => return Err(unsupported(offset, LOOP_LAYOUT)),
+                    }
+                } else if self.is_back(b, taken) {
+                    Some((taken, not_taken, true))
+                } else if self.is_back(b, not_taken) {
+                    Some((not_taken, taken, false))
+                } else {
+                    None
+                };
+                if let Some((body, other, body_taken)) = body_choice {
+                    let (cont0, cont1) = if body_taken { (c0, c1) } else { (n0, n1) };
+                    // The slot's own continue condition becomes its activity in
+                    // the next iteration of the loop it takes. A self-loop's
+                    // branch is the back edge; a loop with a latch records it
+                    // when the latch jumps back (the header's real host
+                    // predecessor).
+                    if let Some(h) = self.loop_of(body) {
+                        if self.is_back(b, body) {
+                            let latch = self.cur;
+                            if let Some(incoming) = self.loop_active_in.get_mut(&h) {
+                                incoming[0].push((cont0, latch));
+                                incoming[1].push((cont1, latch));
+                            }
+                        } else {
+                            self.loop_continue.insert(h, [cont0, cont1]);
+                        }
+                    }
+                    let u = self.two_slot_union(cont0, cont1);
+                    let u = self.two_slot_wave_any(u);
+                    let cond = if self.is_back(b, body) {
+                        let ok = self.count_iteration(body, pred::IULT);
+                        self.s.m.bin(self.cur, Bin::And, u, ok)
+                    } else {
+                        u
+                    };
+                    Term::CondBr(
+                        cond,
+                        self.block[body].expect("reachable"),
+                        self.block[other].expect("reachable"),
+                    )
+                } else {
+                    self.fall_through(b)?
+                }
+            }
+            LaneExit::End => {
+                if self.rpo[b] + 1 == self.order.len() {
+                    Term::Ret
+                } else {
+                    self.fall_through(b)?
+                }
+            }
+            LaneExit::Indirect => return Err(unsupported(offset, "an indirect jump")),
+        };
+        self.s.m.terminate(self.cur, term);
+        Ok(())
     }
 
     /// A whole-wave section's reduction or prefix, two slots
@@ -763,7 +1145,7 @@ mod tests {
     }
 
     /// How many times a function name appears in the bit stream.
-    fn calls(dxil: &[u8], name: &str) -> usize {
+    pub(super) fn calls(dxil: &[u8], name: &str) -> usize {
         let bits = name_bits(name);
         let stream: Vec<bool> = dxil
             .iter()
@@ -821,6 +1203,64 @@ mod tests {
         assert_eq!(calls(&l.dxil, "dx.op.barrier"), 0);
     }
 
+    /// A whole-wave reduction is one host reduction per slot, combined in
+    /// register; no exchange.
+    #[test]
+    fn a_two_slot_reduction_is_two_host_reductions() {
+        let words = program(&reduction_section(), 1);
+        let l = lowered(&words);
+        assert_eq!(l.two_slot_ops[2], 2, "one host reduction per slot");
+        assert_eq!(l.half_exchanges, 0, "no cross-half exchange");
+        assert_eq!(calls(&l.dxil, "dx.op.barrier"), 0);
+    }
+
+    /// A first-lane read is one host first-lane read of each slot, selected
+    /// by whether slot 0 has an active lane.
+    #[test]
+    fn a_two_slot_first_lane_read_is_one_host_read() {
+        let words = program(
+            &[
+                0xD765_0001,
+                0x0001_00C1, // v_mbcnt
+                0x7E18_0500, // v_readfirstlane_b32 s12, v0
+                0x7E04_020C, // v_mov_b32 v2, s12
+            ],
+            2,
+        );
+        let l = lowered(&words);
+        assert_eq!(l.two_slot_ops[1], 2, "the selector runs once per slot pass");
+        assert_eq!(l.half_exchanges, 0, "no cross-half exchange");
+        assert_eq!(calls(&l.dxil, "dx.op.barrier"), 0);
+    }
+
+    /// The console compiler's whole-wave sum of `v3`.
+    fn reduction_section() -> Vec<u32> {
+        let vop2 = |word: u32| word & !(0x3F << 25) | 0x25 << 25;
+        let ident = 0x80;
+        let mut w = vec![
+            0x7E06_0300, // v_mov_b32 v3, v0
+            0xBE8C_25C1, // s_or_saveexec_b64 s[12:13], -1
+            0xD501_0001,
+            0x0032_0600 | ident, // v_cndmask_b32 v1, ident, v3, s[12:13]
+        ];
+        for control in [0x161, 0x162, 0x164, 0x168] {
+            w.extend([vop2(0x0602_02FA), 0xFF00_0001 | control << 8]);
+        }
+        w.extend([
+            0xD778_0002,
+            0x0201_0101,       // v_permlanex16_b32 v2, v1, 0, 0
+            vop2(0x0602_0302), // op v1, v2, v1
+            0xD760_000E,
+            0x0001_4101, // v_readlane_b32 s14, v1, 32
+            vop2(0x0602_020E),
+            0xD760_000F,
+            0x0001_0101, // v_readlane_b32 s15, v1, 0
+            0xBEFE_040C, // s_mov_b64 exec, s[12:13]
+            0x7E02_020F, // v_mov_b32 v1, s15
+        ]);
+        w
+    }
+
     /// The declared wave size is 32 and the option refuses without
     /// `host_wave32`.
     #[test]
@@ -841,6 +1281,7 @@ mod tests {
 #[cfg(test)]
 mod refusal_tests {
     use super::super::{Parts, lower};
+    use super::tests::calls;
     use crate::native::{
         ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
     };
@@ -913,6 +1354,10 @@ mod refusal_tests {
     }
 
     fn refusal(words: &[u32], threads: u32) -> String {
+        refusal_with(words, threads, true)
+    }
+
+    fn refusal_with(words: &[u32], threads: u32, two_slot: bool) -> String {
         let n = native(words, threads);
         let p = ir::build(&n.code, n.wave64, n.vgprs).expect("ir::build");
         let st = structure::structure(&p).expect("structure");
@@ -935,7 +1380,7 @@ mod refusal_tests {
             bias_as_gradients: false,
             narrow_waves: false,
             host_wave32: true,
-            two_slot: true,
+            two_slot,
             bvh_no_hit: false,
         }) {
             Ok(_) => "translated".into(),
@@ -947,15 +1392,185 @@ mod refusal_tests {
         vec![CX_NONE, S_BCNT1, MOV_V1_S12]
     }
 
+    fn lowered_ok(words: &[u32], threads: u32) -> super::super::Lowered {
+        lowered_with(words, threads, true)
+    }
+
+    fn lowered_with(words: &[u32], threads: u32, two_slot: bool) -> super::super::Lowered {
+        let n = native(words, threads);
+        let p = ir::build(&n.code, n.wave64, n.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &n.layout, n.stage, Some(&st)).expect("track");
+        let io = io::raise(&p, &n).expect("io::raise");
+        let parts = Parts {
+            native: &n,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+            view_marks: false,
+            atomic_locks: false,
+            atomic_lock_rounds: false,
+            atomic_umax: false,
+            bias_as_gradients: false,
+            narrow_waves: false,
+            host_wave32: true,
+            two_slot,
+            bvh_no_hit: false,
+        };
+        lower(&parts).expect("the fixture lowers")
+    }
+
+    fn store(vdata: u8, offset: u32) -> [u32; 2] {
+        [0xE070_1000 | offset, 0x800A_0010 | (vdata as u32) << 8]
+    }
+
+    fn program_stored(body: &[u32], stores: &[(u8, u32)]) -> Vec<u32> {
+        let mut w = PROLOGUE.to_vec();
+        w.push(0x3420_0085);
+        w.extend_from_slice(body);
+        for &(v, o) in stores {
+            w.extend(store(v, o));
+        }
+        w.push(S_ENDPGM);
+        w
+    }
+
+    /// A lane mask written *and* read inside a per-lane region: the region's
+    /// block is not one `barriers::in_step` proves, so the halves transport has
+    /// no block where it can exchange the two halves' ballots and refuses
+    /// (`MASK_ACROSS`). This is the class two slots add.
+    fn region_body() -> Vec<u32> {
+        vec![
+            CX_NONE,     // the region's mask: lanes below 40 take it
+            SAVE_EXEC,   // exec = lanes below 40, saved
+            skip(4),     // no lane below 40: skip the region
+            CX_NONE,     // the mask, written inside the region
+            S_BCNT1,     // its 64-bit number, read there
+            MOV_V1_S12,  // v1 = the number
+            RESTORE_EXEC, // the join: every lane
+        ]
+    }
+
+    /// A lane mask read in a loop whose pass count differs between the slots:
+    /// `v2 = (v0 >> 5) & 1` and `while v2 < 3`, so slot 0 runs three passes and
+    /// slot 1 two. The number is stored every pass, which keeps the read live
+    /// in the halves transport (it refuses) and the exited slot's pass guarded
+    /// off in two slots.
+    fn slot_loop_body() -> Vec<u32> {
+        let mut body = vec![
+            0xBE80_047E, // s_mov_b64 s[0:1], exec (save the entry's EXEC)
+            0x2C04_0085, // v_lshrrev_b32 v2, 5, v0
+            0x3604_0481, // v_and_b32 v2, 1, v2
+            0x7E06_0280, // v_mov_b32 v3, 0
+        ];
+        let loop_at = body.len();
+        body.extend([
+            CX_NONE,     // the mask, written in the loop
+            S_BCNT1,     // s12 = its 64-bit count
+            MOV_V1_S12,  // v1 = s12
+            0xE070_1000, // buffer_store_dword v1 (offset 0): the pass
+            0x800A_0110,
+            0x7E08_020C, // v_mov_b32 v4, s12
+            0x4A060704,  // v_add_u32 v3, v4, v3 (src0 is V4)
+            0x4A040481,  // v_add_u32 v2, 1, v2
+            0x7DA8_0483, // v_cmpx_gt_u32 exec, 3, v2 (this lane's count)
+            0xBF88_0001, // s_cbranch_execz +1 (this lane is done)
+            0xBF82_FFF5, // s_branch back to the loop
+            0xBEFE_0400, // s_mov_b64 exec, s[0:1] (the exit)
+        ]);
+        // `s_branch` at `loop_at + 10` jumps back to `loop_at`: PC + 1 + off.
+        *body.get_mut(loop_at + 10).unwrap() = 0xBF82_0000 | 0xFFF5;
+        body
+    }
+
+    /// A per-slot phi at a join, with a lane mask read there: lanes below 40
+    /// take the arm (`v3 = 1`), no lane below 40 skips it, and the join reads
+    /// the mask written inside the arm. The arm's store is its side effect; the
+    /// joined value is stored after the join.
+    fn branch_body() -> Vec<u32> {
+        let mut body = vec![
+            CX_NONE,
+            SAVE_EXEC,
+            skip(4),     // no lane below 40: skip the arm
+            CX_NONE,     // the mask, written inside the arm
+            0x7E06_0281, // v3 = 1
+        ];
+        body.extend(store(3, 0));
+        body.push(RESTORE_EXEC);
+        body.push(S_BCNT1); // the mask read at the join
+        body.push(MOV_V1_S12);
+        body
+    }
+
+    /// The barrier calls in a module's bit stream.
+    fn barriers(dxil: &[u8]) -> usize {
+        calls(dxil, "dx.op.barrier")
+    }
+
+    /// A mask read inside a per-lane region is two in-register ballots (one
+    /// per slot), in a 32-lane host wave with no cross-half exchange and no
+    /// barrier.
+    #[test]
+    fn a_region_mask_read_is_two_in_register_ballots() {
+        let l = lowered_ok(&program_stored(&region_body(), &[(1, 0)]), 64);
+        assert_eq!(l.wave_size, Some(32), "the host wave is 32 lanes");
+        assert_eq!(l.two_slot_ops[0], 2, "one ballot per slot");
+        assert_eq!(l.half_exchanges, 0, "no cross-half exchange");
+        assert_eq!(l.split_barriers, 0, "no group barrier");
+        assert_eq!(barriers(&l.dxil), 0, "no barrier op");
+    }
+
+    /// The same region read in the halves transport is refused by name: this
+    /// is the shape the extended mode exists for.
+    #[test]
+    fn the_region_mask_read_is_refused_by_halves() {
+        let text = refusal_with(&program_stored(&region_body(), &[(1, 0)]), 64, false);
+        assert!(text.contains("a lane mask read as data"), "{text}");
+    }
+
+    /// A mask read in a slot-divergent loop is two in-register ballots, one
+    /// per slot, and the loop keeps its own pass count per slot.
+    #[test]
+    fn a_slot_divergent_loop_mask_read_is_two_ballots() {
+        let l = lowered_ok(&program_stored(&slot_loop_body(), &[(1, 0), (3, 4)]), 64);
+        assert_eq!(l.wave_size, Some(32), "the host wave is 32 lanes");
+        assert_eq!(l.two_slot_ops[0], 2, "one ballot per slot, once");
+        assert_eq!(l.half_exchanges, 0, "no cross-half exchange");
+        assert_eq!(l.split_barriers, 0, "no group barrier");
+        assert_eq!(barriers(&l.dxil), 0, "no barrier op");
+    }
+
+    /// The loop shape is refused by halves; two slots is the only transport
+    /// that admits it.
+    #[test]
+    fn the_slot_divergent_loop_is_refused_by_halves() {
+        let text = refusal_with(&program_stored(&slot_loop_body(), &[(1, 0), (3, 4)]), 64, false);
+        assert!(text.contains("a lane mask read as data"), "{text}");
+    }
+
+    /// A per-slot phi at a join: the program is multi-block, two slots lower it
+    /// with no barrier and no exchange, and the join is a per-slot select.
+    #[test]
+    fn a_join_phi_is_a_per_slot_select() {
+        let l = lowered_ok(&program_stored(&branch_body(), &[(1, 4), (3, 8)]), 64);
+        assert_eq!(l.wave_size, Some(32), "the host wave is 32 lanes");
+        assert_eq!(l.two_slot_ops[0], 2, "one ballot per slot");
+        assert_eq!(l.half_exchanges, 0, "no cross-half exchange");
+        assert_eq!(l.split_barriers, 0, "no group barrier");
+        assert_eq!(barriers(&l.dxil), 0, "no barrier op");
+    }
+
     /// Every shape the two-slot model cannot represent is refused by name, at
     /// the lowering (before any halves fallback).
     #[test]
     fn the_model_refuses_each_shape_by_name() {
-        // A per-lane region: a second IR block.
-        let mut region = vec![CX_NONE, SAVE_EXEC, skip(3), CX_NONE, S_BCNT1, MOV_V1_S12];
-        region.push(RESTORE_EXEC);
-        let text = refusal(&program(&region), 64);
-        assert!(text.contains("control flow"), "{text}");
+        // A per-lane region is structured control flow the model lowers.
+        assert_eq!(refusal(&program_stored(&region_body(), &[(1, 0)]), 64), "translated");
 
         // A group that is not one whole 64-lane wave.
         let text = refusal(&program(&mask_body()), 32);

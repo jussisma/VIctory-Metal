@@ -653,7 +653,17 @@ fn run_two_slot(words: &[u32]) -> Vec<u32> {
         },
     )
     .expect("the fixture lowers as two slots");
+    // A halves-admitted fixture keeps the halves lowering (bytes equal to the
+    // halves result) and dispatches 64 threads, not 32. Every fixture passed
+    // here must embed a shape halves refuses (the poison region), so the
+    // emitted program has no group barrier.
+    assert!(
+        !names(&dxil, "dx.op.barrier"),
+        "the two-slot fixture must be halves-refused (no barrier)"
+    );
+    println!("two-slot: emitted {} bytes, converting", dxil.len());
     let converted = convert(&dxil).expect("IRConverter conversion");
+    println!("two-slot: converted, dispatching 32 host / 64 console lanes");
     // 64 console lanes write one row each; 32 host threads run the group.
     dispatch_with(&converted, 32, 32, 64)
 }
@@ -1866,12 +1876,62 @@ const V_CMP_BELOW_40: u32 = 0x7D88_00A8;
 const V_READLANE_S12_V0_40: [u32; 2] = [0xD760_000C, 0x0001_5100];
 /// `v_mov_b32 v3, v0`.
 const V_MOV_V3_V0_2S: u32 = 0x7E06_0300;
+/// `s_and_saveexec_b64 s[0:1], vcc`.
+const TWO_SLOT_SAVE_EXEC: u32 = 0xBE80_246A;
+/// `s_mov_b64 exec, s[0:1]`.
+const TWO_SLOT_RESTORE_EXEC: u32 = 0xBEFE_0400;
+
+/// The 6-bit units LLVM's `vbr` writes `v` as.
+fn vbr6(mut v: u64) -> Vec<u8> {
+    let mut out = Vec::new();
+    while v >= 32 {
+        out.push((v & 31) as u8 | 32);
+        v >>= 5;
+    }
+    out.push(v as u8);
+    out
+}
+
+/// Whether the module's bit stream names `name` (a declared function).
+fn names(dxil: &[u8], name: &str) -> bool {
+    let mut bits = Vec::new();
+    for b in name.bytes() {
+        for unit in vbr6(u64::from(b)) {
+            bits.extend((0..6).map(|k| unit >> k & 1 == 1));
+        }
+    }
+    dxil.iter()
+        .flat_map(|b| (0..8).map(move |k| (b >> k) & 1 == 1))
+        .collect::<Vec<_>>()
+        .windows(bits.len())
+        .any(|w| w == bits.as_slice())
+}
+
+/// A small region halves refuses: a lane mask written *and* read inside a
+/// per-lane block, where `barriers::in_step` cannot place the exchange. Emitting
+/// it in front of a family fixture makes the whole program halves-refused, so
+/// the two-slot path runs. Its value (the count 40) is stored at offset 24 and
+/// is not read by the family.
+fn two_slot_poison_region() -> Vec<u32> {
+    let mut w = vec![
+        V_CMP_BELOW_40,   // lanes below 40 take the region
+        TWO_SLOT_SAVE_EXEC,
+        0xBF88_0003,      // s_cbranch_execz +3 (skip cmp, bcnt, mov)
+        V_CMP_BELOW_40,   // the mask, written inside the region
+        S_BCNT1_S12_VCC,  // its 64-bit count, read there
+        V_MOV_V1_S12,
+        TWO_SLOT_RESTORE_EXEC,
+    ];
+    w.extend(store(1, 24));
+    w
+}
 
 /// A console program of one 64-lane group: the prologue, this lane's UAV row,
-/// `body` and the stored dword.
+/// the halves-refusing poison region, `body` and the stored dword.
 fn two_slot_program(body: &[u32], vdata: u8) -> Vec<u32> {
     let mut w = PROLOGUE.to_vec();
     w.push(0x3420_0085); // v_lshlrev_b32 v16, 5, v0
+    w.extend(two_slot_poison_region());
     w.extend_from_slice(body);
     w.extend(store(vdata, 0));
     w.push(S_ENDPGM);
@@ -1906,6 +1966,59 @@ fn two_slot_reduction() -> Vec<u32> {
     two_slot_program(&body, 1)
 }
 
+/// The two-slot target fixtures lower through the halves-first selection to a
+/// program with no group barrier — i.e. halves refused them and two slots took
+/// them. Pure emit, no GPU: this is the local guard for the hardware tests.
+#[test]
+fn two_slot_target_fixtures_emit_without_a_barrier() {
+    let fixtures = [
+        (
+            "mask",
+            two_slot_program(&[V_CMP_BELOW_40, S_BCNT1_S12_VCC, V_MOV_V1_S12], 1),
+        ),
+        ("reduction", two_slot_reduction()),
+        (
+            "first",
+            two_slot_program(
+                &[
+                    V_MBCNT_V1[0],
+                    V_MBCNT_V1[1],
+                    V_READFIRSTLANE_S12_V0,
+                    V_MOV_V2_S12,
+                ],
+                2,
+            ),
+        ),
+        (
+            "lane-read",
+            two_slot_program(
+                &[V_READLANE_S12_V0_40[0], V_READLANE_S12_V0_40[1], V_MOV_V1_S12],
+                1,
+            ),
+        ),
+        ("region", two_slot_region_fixture()),
+        ("loop", two_slot_loop_fixture()),
+        ("branch", two_slot_branch_fixture()),
+    ];
+    for (name, words) in &fixtures {
+        let dxil = emitted_dxil(
+            words,
+            64,
+            0,
+            Options {
+                host_wave32: true,
+                wave64_two_slot: true,
+                ..Options::default()
+            },
+        )
+        .unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert!(
+            !names(&dxil, "dx.op.barrier"),
+            "{name}: the two-slot program took a group barrier"
+        );
+    }
+}
+
 /// Four probes of `Wave64TwoSlot` on one GPU: the four residual cross-half
 /// families, each read back at **all 64 console lanes**, dispatched as one
 /// threadgroup of **32 host threads** where the console group is 64.
@@ -1914,6 +2027,11 @@ fn two_slot_reduction() -> Vec<u32> {
 /// console lane `h` in slot 0 and `h + 32` in slot 1. Every value is uniform
 /// across the wave (a mask's number, a reduction's total, the first lane and
 /// one read lane), so the expected array is one value in all 64 lanes.
+///
+/// Each fixture embeds [`two_slot_poison_region`], a shape halves refuses, so
+/// the halves-first selection really falls through to the two-slot lowering for
+/// the whole program (the poison's own count lands at offset 24, which no
+/// assertion reads).
 #[test]
 #[ignore = "GPU: run with --ignored --test-threads=1"]
 fn two_slot_families_run_lane_tagged_on_metal() {
@@ -1952,4 +2070,157 @@ fn two_slot_families_run_lane_tagged_on_metal() {
     ));
     assert_lanes("c58 two-slot lane read", &got, &[40; 64], 1);
     println!("c58 gpu two-slot lane-read: lanes=64 value={}", got[0]);
+}
+
+// ----- Cycle 62: lane masks inside structured control flow, two slots --------
+
+/// Cycle 62's first target shape: a lane mask written *and* read inside a
+/// per-lane region, read again at the join, and the lane id, count and mask's
+/// high dword stored at offsets 0, 4 and 8.
+fn two_slot_region_fixture() -> Vec<u32> {
+    let mut w = PROLOGUE.to_vec();
+    w.push(0x3420_0085); // v_lshlrev_b32 v16, 5, v0
+    w.extend([
+        V_CMP_BELOW_40, // lanes below 40 take the region
+        TWO_SLOT_SAVE_EXEC,
+        0xBF88_0005, // s_cbranch_execz +5 (skip cmp..store)
+        V_CMP_BELOW_40, // the mask, written inside the region
+        S_BCNT1_S12_VCC,
+        V_MOV_V1_S12,
+    ]);
+    w.extend(store(1, 12)); // in-region effect: halves refuses
+    w.extend([
+        TWO_SLOT_RESTORE_EXEC, // the join: every lane
+        S_BCNT1_S12_VCC,       // the mask read at the join
+        V_MOV_V2_S12,
+        0x7E06_026B, // v_mov_b32 v3, vcc_hi
+    ]);
+    w.extend(store(0, 0)); // the console lane
+    w.extend(store(2, 4)); // the mask's 64-bit count
+    w.extend(store(3, 8)); // the mask's high dword
+    w.push(S_ENDPGM);
+    w
+}
+
+/// Cycle 62's second target shape: a mask read in a loop whose pass count
+/// differs between the slots (`3 - (v0 >> 5)`), stored every pass (the in-loop
+/// effect halves refuses), with the accumulated count after the loop.
+fn two_slot_loop_fixture() -> Vec<u32> {
+    let mut w = PROLOGUE.to_vec();
+    w.push(0x3420_0085); // v_lshlrev_b32 v16, 5, v0
+    let mut body = vec![
+        0xBE80_047E, // s_mov_b64 s[0:1], exec (save the entry's EXEC)
+        0x2C04_0085, // v_lshrrev_b32 v2, 5, v0
+        0x3604_0481, // v_and_b32 v2, 1, v2
+        0x7E06_0280, // v_mov_b32 v3, 0
+    ];
+    let loop_at = body.len();
+    body.extend([V_CMP_BELOW_40, S_BCNT1_S12_VCC, V_MOV_V1_S12]);
+    body.extend(store(1, 0)); // in-loop effect: halves refuses
+    body.extend([
+        0x7E08_020C, // v_mov_b32 v4, s12
+        0x4A060704,  // v_add_u32 v3, v4, v3 (src0 is V4)
+        0x4A040481,  // v_add_u32 v2, 1, v2
+        0x7DA8_0483, // v_cmpx_gt_u32 exec, 3, v2: this lane's count
+        0xBF88_0001, // s_cbranch_execz +1: this lane is done
+        0xBF82_0000, // s_branch back to the loop (patched)
+        0xBEFE_0400, // s_mov_b64 exec, s[0:1]: the exit
+    ]);
+    // `s_branch` at `loop_at + 10` jumps back to `loop_at`: PC + 1 + off.
+    *body.get_mut(loop_at + 10).unwrap() = 0xBF82_0000 | 0xFFF5;
+    w.extend(body);
+    w.extend(store(0, 4)); // the console lane
+    w.extend(store(3, 8)); // the accumulated mask count
+    w.push(S_ENDPGM);
+    w
+}
+
+/// Cycle 62's third target shape: a per-slot divergent arm with a per-slot
+/// phi. Every lane starts with `v3 = 7`; the lanes below 40 take the arm, which
+/// writes marker 5 and sets `v3 = 1`; the join stores marker, lane id, the mask
+/// count and the joined value. Lanes from 40 must write no marker (0) and keep
+/// `v3 = 7`.
+fn two_slot_branch_fixture() -> Vec<u32> {
+    let mut w = PROLOGUE.to_vec();
+    w.push(0x3420_0085); // v_lshlrev_b32 v16, 5, v0
+    let mut body = vec![
+        0x7E06_0287, // v_mov_b32 v3, 7 (the value the join keeps off the arm)
+        0x7E0A_0285, // v_mov_b32 v5, 5 (the arm's marker)
+        V_CMP_BELOW_40,
+        TWO_SLOT_SAVE_EXEC,
+        0xBF88_0008, // s_cbranch_execz +8 (skip the arm)
+        V_CMP_BELOW_40,
+        S_BCNT1_S12_VCC,
+        V_MOV_V1_S12,
+    ];
+    body.extend(store(1, 16)); // an effect inside the arm: halves refuses
+    body.extend(store(5, 0)); // marker A
+    body.push(0x7E06_0281); // v_mov_b32 v3, 1 (the arm's value)
+    body.push(TWO_SLOT_RESTORE_EXEC);
+    body.push(S_BCNT1_S12_VCC); // the mask read at the join
+    body.push(V_MOV_V2_S12);
+    w.extend(body);
+    w.extend(store(0, 4)); // the console lane
+    w.extend(store(2, 8)); // the mask's count
+    w.extend(store(3, 12)); // the joined value
+    w.push(S_ENDPGM);
+    w
+}
+
+/// Cycle 62's hardware proof: two target-class shapes on one GPU, read back at
+/// **all 64 console lanes**, dispatched as one threadgroup of **32 host
+/// threads** (each carries console lane `h` and `h + 32`). Each fixture embeds
+/// a shape halves refuses, so the emitted program is the two-slot lowering.
+///
+/// 1. The region: every console lane reads the console's **64-bit** mask —
+///    count 40 and dword 1 `0xff`. A truncating lowering would give 32 bits
+///    (the lower half's `0xffff_ffff` count 32, or a high dword of 0).
+/// 2. The slot-divergent loop: lanes 0..31 run three passes and read 120,
+///    lanes 32..63 two and read 80. The union loop runs three iterations and
+///    the slot that has exited performs no further pass.
+#[test]
+#[ignore = "GPU: run with --ignored --test-threads=1"]
+fn a_two_slot_region_and_loop_run_lane_tagged_on_metal() {
+    let _ = converter().expect("IRConverter worker and library");
+
+    let want: Vec<u32> = (0..64u32).flat_map(|l| [l, 40, 0xff]).collect();
+    let got = run_two_slot(&two_slot_region_fixture());
+    assert_lanes("c62 two-slot region", &got, &want, 3);
+    for lane in [0u32, 31, 32, 39, 40, 63] {
+        println!(
+            "c62 gpu two-slot region: lane={lane} id={} count={} high=0x{:x}",
+            got[lane as usize * 8],
+            got[lane as usize * 8 + 1],
+            got[lane as usize * 8 + 2]
+        );
+    }
+
+    let want: Vec<u32> = (0..64u32)
+        .flat_map(|l| [40, l, if l < 32 { 120 } else { 80 }])
+        .collect();
+    let got = run_two_slot(&two_slot_loop_fixture());
+    assert_lanes("c62 two-slot loop", &got, &want, 3);
+    for lane in [0u32, 31, 32, 63] {
+        println!(
+            "c62 gpu two-slot loop: lane={lane} pass={} id={} total={}",
+            got[lane as usize * 8],
+            got[lane as usize * 8 + 1],
+            got[lane as usize * 8 + 2]
+        );
+    }
+
+    let want: Vec<u32> = (0..64u32)
+        .flat_map(|l| [if l < 40 { 5 } else { 0 }, l, 40, if l < 40 { 1 } else { 7 }])
+        .collect();
+    let got = run_two_slot(&two_slot_branch_fixture());
+    assert_lanes("c62 two-slot branch", &got, &want, 4);
+    for lane in [0u32, 31, 32, 39, 40, 63] {
+        println!(
+            "c62 gpu two-slot branch: lane={lane} marker={} id={} count={} joined={}",
+            got[lane as usize * 8],
+            got[lane as usize * 8 + 1],
+            got[lane as usize * 8 + 2],
+            got[lane as usize * 8 + 3]
+        );
+    }
 }

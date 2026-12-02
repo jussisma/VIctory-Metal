@@ -1089,19 +1089,13 @@ fn emit_pruned_shader(
         }
     } else if wants_two_slot(input.native, options) {
         // The caller declared a 32-lane host and opted into the two-slot
-        // model ([`Options::wave64_two_slot`]). Choose it per shader: the
-        // shader's own shapes decide, and a shape it cannot represent falls
-        // back to halves, which is exact for every shape it already admitted.
-        let two = Options {
-            host_wave32: true,
-            wave64_two_slot: true,
-            ..options
-        };
-        match emit_pruned_shader_with(input, two, keep) {
-            Ok(translated) => return Ok(translated),
-            Err(err) if is_two_slot_refusal(&err) => {}
-            Err(err) => return Err(err),
-        }
+        // model ([`Options::wave64_two_slot`]). Every shape the halves
+        // transport already admits keeps that lowering byte for byte, so
+        // halves is tried first; a shape it refuses (a mask read in a block
+        // `in_step` cannot prove) falls through to two slots, which needs no
+        // barrier there. A shape the two-slot model cannot represent is
+        // refused by name: the caller's host has no other exact transport, so
+        // the refusal is returned rather than silently widened to 64 lanes.
         let halved = Options {
             wave64_two_slot: false,
             ..options
@@ -1111,6 +1105,12 @@ fn emit_pruned_shader(
             Err(err) if is_halves_refusal(&err) => {}
             Err(err) => return Err(err),
         }
+        let two = Options {
+            host_wave32: true,
+            wave64_two_slot: true,
+            ..options
+        };
+        return emit_pruned_shader_with(input, two, keep);
     }
     emit_pruned_shader_with(input, options, keep)
 }
@@ -1147,18 +1147,6 @@ fn is_halves_refusal(error: &ShaderError) -> bool {
     match error {
         ShaderError::Unsupported { what, .. } => {
             what.contains("32-lane") || what.contains("halves")
-        }
-        _ => false,
-    }
-}
-
-/// Whether a two-slot lowering failed only because the program is outside the
-/// shapes it lowers (`lower::two_slot`'s named refusals). Those are the words
-/// "two-slot" and "two slots"; any other error is a real translation failure.
-fn is_two_slot_refusal(error: &ShaderError) -> bool {
-    match error {
-        ShaderError::Unsupported { what, .. } => {
-            what.contains("two-slot") || what.contains("two slots")
         }
         _ => false,
     }
