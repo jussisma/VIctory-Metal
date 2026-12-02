@@ -1614,11 +1614,21 @@ static PASS_EXTENT_MISMATCH_PASSES: AtomicU64 = AtomicU64::new(0);
 static PASS_EXTENT_MISMATCH_NOTES: AtomicU64 = AtomicU64::new(0);
 
 /// Records one admitted mismatched-extent pass and names it in the host log.
-pub(crate) fn note_pass_extent_mismatch(width: u32, height: u32) {
+pub(crate) fn note_pass_extent_mismatch(
+    width: u32,
+    height: u32,
+    color_extent: (u32, u32),
+    depth_extent: (u32, u32),
+) {
     let count = PASS_EXTENT_MISMATCH_PASSES.fetch_add(1, Ordering::Relaxed) + 1;
     if PASS_EXTENT_MISMATCH_NOTES.fetch_add(1, Ordering::Relaxed) < 16 {
+        // The two attachments' own extents name which side is the odd one: a
+        // 256x256 depth under a 3840x2160 colour target is a texture created
+        // at the wrong size, not a pass that needs a small area.
         eprintln!(
-            "victory-metal-host: pass_extent_mismatch admitted={count} size={width}x{height}"
+            "victory-metal-host: pass_extent_mismatch admitted={count} size={width}x{height} \
+             color={}x{} depth={}x{}",
+            color_extent.0, color_extent.1, depth_extent.0, depth_extent.1
         );
     }
 }
@@ -4205,8 +4215,9 @@ fn build_render_pass_descriptor(pass: &RenderPass) -> Result<objc::Id, MetalErro
     let mut width = color_extent.0;
     let mut height = color_extent.1;
     let mut mismatched = false;
+    let mut depth_extent = color_extent;
     if let Some(depth) = &pass.depth {
-        let depth_extent = (depth.target.width, depth.target.height);
+        depth_extent = (depth.target.width, depth.target.height);
         mismatched = depth_extent != color_extent;
         width = width.min(depth_extent.0);
         height = height.min(depth_extent.1);
@@ -4278,7 +4289,7 @@ fn build_render_pass_descriptor(pass: &RenderPass) -> Result<objc::Id, MetalErro
         );
     }
     if mismatched {
-        note_pass_extent_mismatch(width, height);
+        note_pass_extent_mismatch(width, height, color_extent, depth_extent);
     }
 
     Ok(descriptor)

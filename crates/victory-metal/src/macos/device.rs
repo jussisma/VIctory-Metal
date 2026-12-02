@@ -16272,6 +16272,10 @@ fn prepare_render_segment(    state: &mut DeviceState,
     let mut colors = Vec::with_capacity(pass.colors.len());
     let mut color_formats = Vec::with_capacity(pass.colors.len());
     let mut extent: Option<(u32, u32)> = None;
+    // The first colour attachment's own extent, and the depth attachment's:
+    // published beside the passed min so one log line names which side is odd.
+    let mut color_extent: Option<(u32, u32)> = None;
+    let mut depth_extent: Option<(u32, u32)> = None;
     // Cycle 66: D3D12 admits a depth attachment whose extent differs from the
     // colour attachments and clips the pass to the viewport/scissor. Metal
     // needs an explicit render-target extent for that pair, so the host admits
@@ -16304,6 +16308,7 @@ fn prepare_render_segment(    state: &mut DeviceState,
             .into());
         }
         extent_mismatch |= merge_pass_extent(&mut extent, info.width, info.height);
+        color_extent.get_or_insert((info.width, info.height));
         let mut format = color_attachment_view_format(info.format, color.view_format)?;
         if color.view_format == 0
             && let Some(desired) = desired_formats.as_ref().and_then(|formats| formats.get(index))
@@ -16429,6 +16434,7 @@ fn prepare_render_segment(    state: &mut DeviceState,
             // colour pass intersects it with the colour attachments, which is
             // the Metal render-target extent the pass descriptor carries.
             extent_mismatch |= merge_pass_extent(&mut extent, info.width, info.height);
+            depth_extent = Some((info.width, info.height));
             if u32::from(depth.mip_level) >= info.mip_levels
                 || u32::from(depth.slice) >= info.slices
             {
@@ -16464,7 +16470,12 @@ fn prepare_render_segment(    state: &mut DeviceState,
         return Err(MetalError::InvalidArg("render pass extent must be non-zero").into());
     }
     if extent_mismatch {
-        note_pass_extent_mismatch(width, height);
+        note_pass_extent_mismatch(
+            width,
+            height,
+            color_extent.unwrap_or((width, height)),
+            depth_extent.unwrap_or((width, height)),
+        );
     }
     // Cycle 31B: the depth words the pass descriptor declares. The pass line
     // publishes the *effective* load (a `Load` on an undefined attachment is
