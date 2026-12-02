@@ -1138,9 +1138,17 @@ pub(crate) fn module() -> HleModule {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 #[path = "../../../input_page.rs"]
 mod input_page;
+
+/// One shared-page read with latch bookkeeping. `record` is false on a
+/// read-only mapping; the guest passes its mapping's writability. Split out
+/// so a unit test drives the consumer without a Windows mapping.
+#[cfg(any(windows, test))]
+fn read_shared(page: &input_page::InputPage, record: bool) -> Option<[u64; 4]> {
+    page.read(record)
+}
 
 /// Host input: XInput pads, the keyboard while our process has focus.
 #[cfg(windows)]
@@ -1206,51 +1214,96 @@ mod host {
     use std::path::Path;
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Memory::{
-        CreateFileMappingW, FILE_MAP_READ, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile,
-        PAGE_READONLY, UnmapViewOfFile,
+        CreateFileMappingW, FILE_MAP_READ, FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile,
+        PAGE_READONLY, PAGE_READWRITE, UnmapViewOfFile,
     };
 
-    struct SharedInput(MEMORY_MAPPED_VIEW_ADDRESS);
+    struct SharedInput {
+        view: MEMORY_MAPPED_VIEW_ADDRESS,
+        /// The guest records latch observations only when it can write.
+        writable: bool,
+    }
 
-    // SAFETY: the view is read-only and owned by the serialized Host source.
+    // SAFETY: the view is owned by the serialized Host source; the guest's
+    // counter writes are atomics in shared memory.
     unsafe impl Send for SharedInput {}
 
     impl SharedInput {
         fn open(path: &Path) -> Option<Self> {
-            let file = std::fs::File::open(path).ok()?;
+            // The latch needs a writable mapping; fall back to version-1
+            // read-only semantics when the share cannot be opened for write.
+            if let Some(view) = Self::map(path, true) {
+                let mapped = Self {
+                    view,
+                    writable: true,
+                };
+                if mapped.page().valid() {
+                    return Some(mapped);
+                }
+            }
+            let view = Self::map(path, false)?;
+            let mapped = Self {
+                view,
+                writable: false,
+            };
+            mapped.page().valid().then_some(mapped)
+        }
+
+        fn map(path: &Path, writable: bool) -> Option<MEMORY_MAPPED_VIEW_ADDRESS> {
+            let file = if writable {
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(path)
+                    .ok()?
+            } else {
+                std::fs::File::open(path).ok()?
+            };
             if file.metadata().ok()?.len() != input_page::LEN as u64 {
                 return None;
             }
-            // SAFETY: the file is open for reads and contains a whole page.
+            // SAFETY: the file is open with the matching access and contains
+            // a whole page.
             let view = unsafe {
+                let (protect, access) = if writable {
+                    (PAGE_READWRITE, FILE_MAP_WRITE)
+                } else {
+                    (PAGE_READONLY, FILE_MAP_READ)
+                };
                 let mapping = CreateFileMappingW(
-                    file.as_raw_handle(), std::ptr::null(), PAGE_READONLY, 0, 0,
+                    file.as_raw_handle(),
+                    std::ptr::null(),
+                    protect,
+                    0,
+                    0,
                     std::ptr::null(),
                 );
                 if mapping.is_null() {
                     return None;
                 }
-                let view = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, input_page::LEN);
+                let view = MapViewOfFile(mapping, access, 0, 0, input_page::LEN);
                 CloseHandle(mapping);
                 view
             };
-            if view.Value.is_null() {
-                return None;
-            }
-            let mapped = Self(view);
-            mapped.page().valid().then_some(mapped)
+            (!view.Value.is_null()).then_some(view)
         }
 
         fn page(&self) -> &input_page::InputPage {
             // SAFETY: the view is page-aligned, full-sized, and remains mapped.
-            unsafe { &*self.0.Value.cast() }
+            unsafe { &*self.view.Value.cast() }
+        }
+
+        /// The consumer read used once per poll: instantaneous keys plus the
+        /// latch bookkeeping when the mapping is writable.
+        fn read_keys(&self) -> Option<[u64; 4]> {
+            read_shared(self.page(), self.writable)
         }
     }
 
     impl Drop for SharedInput {
         fn drop(&mut self) {
             // SAFETY: this object owns the view returned by MapViewOfFile.
-            unsafe { UnmapViewOfFile(self.0) };
+            unsafe { UnmapViewOfFile(self.view) };
         }
     }
 
@@ -1325,10 +1378,15 @@ mod host {
                 self.input_retry = Some(now + Duration::from_secs(1));
             }
             if let Some(input) = &self.input {
-                let bits = input.page().keys();
-                for vk in 0..=u8::MAX {
-                    if bits[usize::from(vk >> 6)] & (1 << (vk & 63)) != 0 && !down.contains(&vk) {
-                        down.push(vk);
+                // Same instantaneous key set as before; the read also records
+                // the latch observation on a successful read.
+                if let Some(bits) = input.read_keys() {
+                    for vk in 0..=u8::MAX {
+                        if bits[usize::from(vk >> 6)] & (1 << (vk & 63)) != 0
+                            && !down.contains(&vk)
+                        {
+                            down.push(vk);
+                        }
                     }
                 }
             }
@@ -2090,5 +2148,25 @@ mod tests {
         let back = current(hub, GAMEPAD_KIND, FALLBACK).unwrap();
         assert_eq!(pad(back).buttons, A);
         release(back);
+    }
+
+    #[test]
+    fn shared_page_read_records_latched_presses() {
+        let page = input_page::InputPage::new();
+        page.focus(true);
+        page.key(0x0D, true);
+        assert_eq!(read_shared(&page, true), Some([1 << 0x0D, 0, 0, 0]));
+        assert_eq!(read_shared(&page, true), Some([1 << 0x0D, 0, 0, 0]));
+        assert_eq!(page.observed(0x0D), 2);
+        page.key(0x0D, false);
+        assert_eq!(read_shared(&page, true), Some([0; 4]));
+        assert_eq!(page.cleared(0x0D), 1);
+
+        // A read-only mapping returns the same keys but records nothing.
+        let reads = page.reads();
+        page.key(b'K', true);
+        assert_eq!(read_shared(&page, false), Some([0, 1 << 11, 0, 0]));
+        assert_eq!(page.reads(), reads);
+        assert_eq!(page.observed(b'K'), 0);
     }
 }
