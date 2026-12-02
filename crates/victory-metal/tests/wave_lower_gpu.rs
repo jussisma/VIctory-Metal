@@ -2487,3 +2487,75 @@ fn a_two_slot_raw_read_runs_lane_tagged_on_metal() {
         );
     }
 }
+
+// ----- Cycle 64: a read beside a disjoint admitted atomic -------------------
+
+/// `v_mov_b32 v1, 1`: the atomic's addend.
+const C64_MOV_V1_1: u32 = 0x7E02_0281;
+/// `buffer_atomic_add v1, v16, s[40:43], 0 offen offset:8`.
+const C64_ATOMIC_ADD_V1_8: [u32; 2] = [0xE0C8_1008, 0x800A_0110];
+/// `buffer_load_dword v2, v16, s[40:43], 0 offen offset:0`.
+const C64_LOAD_V2_0: [u32; 2] = [0xE030_1000, 0x800A_0210];
+/// `v_add_nc_u32 v3, 1, v2`: a value derived from the read.
+const C64_ADD_V3_V2_1: u32 = 0x4A06_0481;
+
+/// A console program that atomically adds 1 at this lane's row `+8` and reads
+/// the row's dword 0, storing `read + 1` at `+4`. The atomic's four-byte
+/// window is inside the same 32-byte lane stride and disjoint from the read's,
+/// so the Cycle 64 proof admits the read; [`two_slot_poison_region`] makes
+/// halves refuse, so the emitted program is the two-slot lowering.
+fn two_slot_atomic_read_fixture() -> Vec<u32> {
+    let mut w = PROLOGUE.to_vec();
+    w.push(0x3420_0085); // v_lshlrev_b32 v16, 5, v0 (this lane's row)
+    w.extend(two_slot_poison_region());
+    w.push(C64_MOV_V1_1);
+    w.extend(C64_ATOMIC_ADD_V1_8);
+    w.extend(C64_LOAD_V2_0);
+    w.push(S_WAITCNT_LGKM);
+    w.push(C64_ADD_V3_V2_1);
+    w.extend(store(3, 4));
+    w.push(S_ENDPGM);
+    w
+}
+
+/// Cycle 64's hardware proof of a read beside an admitted atomic: all 64
+/// console lanes run one threadgroup of **32 host threads** (each carries
+/// console lane `h` in slot 0 and `h + 32` in slot 1). Every lane's row holds
+/// a distinct value at dword 0 (`0x3000 + lane`), its atomic adds one to dword
+/// 2, and the lane stores `read + 1` at dword 1. A pass that read the wrong
+/// slot's row, reused one read for both passes, or saw another lane's atomic
+/// update shows a value from another lane.
+#[test]
+#[ignore = "GPU: run with --ignored --test-threads=1"]
+fn a_two_slot_atomic_read_runs_lane_tagged_on_metal() {
+    let _ = converter().expect("IRConverter worker and library");
+
+    // Dword 0 of lane `k`'s row (index `8 k`) holds `0x3000 + k`; the atomic
+    // target at dword 2 starts at the fill's dead pattern.
+    let fill = |n: usize| {
+        if n % 8 == 0 {
+            0x3000 + (n / 8) as u32
+        } else {
+            0xdead_0000u32.wrapping_add(n as u32)
+        }
+    };
+    let got = run_two_slot_filled(&two_slot_atomic_read_fixture(), Some(&fill));
+    // Dword 0: the fill (read but not written); dword 1: the read plus one;
+    // dword 2: the atomic's update of the fill's dead pattern.
+    let want: Vec<u32> = (0..64u32)
+        .flat_map(|l| {
+            let read = 0x3000 + l;
+            let atomic = 0xdead_0000u32.wrapping_add(l * 8 + 2).wrapping_add(1);
+            [read, read + 1, atomic]
+        })
+        .collect();
+    assert_lanes("c64 two-slot atomic read", &got, &want, 3);
+    for lane in [0u32, 1, 31, 32, 63] {
+        println!(
+            "c64 gpu two-slot atomic read: lane={lane} loaded=0x{:x} stored=0x{:x} atomic=0x{:x}",
+            got[lane as usize * 8],
+            got[lane as usize * 8 + 1],
+            got[lane as usize * 8 + 2]
+        );
+    }
+}

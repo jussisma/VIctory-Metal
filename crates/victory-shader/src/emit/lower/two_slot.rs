@@ -142,7 +142,11 @@
 //! A program that writes keeps saying no unless the write is proven disjoint
 //! from every read **in address**, which holds in any block order and any
 //! control flow — this is *not* a "store before the load" proof, which would
-//! need the structured CFG's order in loops, branches and joins.
+//! need the structured CFG's order in loops, branches and joins. Cycle 64
+//! extends the same address proof to an admitted atomic (a commutative,
+//! result-free update at bytes no read touches) and to two accesses whose base
+//! and form agree but whose constant offset (and therefore byte window)
+//! differs; a read still keeps [`LOAD`] when either cannot be placed.
 //!
 //! * **Buffer reads.** Two buffer accesses are compared only when both name
 //!   the same descriptor (the same [`Source`]), the same `offen`/`idxen`
@@ -167,9 +171,12 @@
 //!   [`LOAD`] unless the program is write-free.
 //!
 //! A `ds_*` write is another memory space and cannot alias a buffer or raw
-//! read. A read beside an admitted atomic keeps [`LOAD`] too: a read after
-//! the atomic would see one pass's update where the console's one instruction
-//! shows both, so the admitted atomic class is read-free by construction.
+//! read. A read beside an atomic is admitted only when every atomic's own byte
+//! window is proven disjoint from the read's (the same descriptor or space and
+//! base, the same address form, and no overlapping bytes); any atomic whose
+//! window the proof cannot place keeps [`LOAD`] as well as [`ATOMIC`]. The
+//! read is then unchanged in either pass order, because the only update a pass
+//! can make is to bytes the read does not read.
 //! A scalar or descriptor read that needs a VGPR stays [`INDEX`].
 //!
 //! ## An atomic ([`ATOMIC`])
@@ -409,6 +416,14 @@ impl Form {
         }
         let at = self.constant.checked_add(offset)?;
         (at >= 0 && at.checked_add(width)? <= self.stride).then_some((at, at + width))
+    }
+
+    /// Whether two accesses are on the same per-lane base: the same per-wave
+    /// addend, the same lane symbol and the same stride. Their constant parts
+    /// may differ, because [`Form::window`] places each inside the same
+    /// `[0, stride)` lane window and compares the two windows directly.
+    fn same_base(self, other: Self) -> bool {
+        self.uniform == other.uniform && self.lane == other.lane && self.stride == other.stride
     }
 }
 
@@ -802,6 +817,23 @@ fn buffer_access<'a>(
     uniform: &HashSet<Value>,
 ) -> Option<Access<'a>> {
     let inst = &x.p.blocks[site.0].insts[site.1];
+    let bytes = buffer_width(inst.name())?;
+    if load != inst.name().starts_with("buffer_load_") {
+        return None;
+    }
+    buffer_access_with(x, site, bytes, uniform)
+}
+
+/// The comparable address of a plain buffer access of `bytes`, whatever its
+/// load/store/atomic name: the address fields, the descriptor source and the
+/// `[imm, imm + bytes)` window, for the read proof's write and atomic sides.
+fn buffer_access_with<'a>(
+    x: &'a Parts<'a>,
+    site: Site,
+    bytes: i64,
+    uniform: &HashSet<Value>,
+) -> Option<Access<'a>> {
+    let inst = &x.p.blocks[site.0].insts[site.1];
     let Fields::Buffer {
         addr,
         soffset,
@@ -817,10 +849,6 @@ fn buffer_access<'a>(
         return None;
     };
     if *lds || *tfe || format.is_some() {
-        return None;
-    }
-    let bytes = buffer_width(inst.name())?;
-    if load != inst.name().starts_with("buffer_load_") {
         return None;
     }
     let Operand::Vector { reg, .. } = addr else {
@@ -861,6 +889,21 @@ fn buffer_access<'a>(
         imm: i64::from(*offset),
         bytes,
     })
+}
+
+/// The comparable address of a `buffer_atomic_*` the atomic class admits, at
+/// `site`: the same descriptor and address form as a buffer access, with the
+/// atomic's own four-byte update window. `None` for a form the proof cannot
+/// place (an `idxen` scale it does not declare, an `lds`/`tfe` form, an
+/// operation the atomic class never admits).
+fn buffer_atomic_access<'a>(
+    x: &'a Parts<'a>,
+    site: Site,
+    uniform: &HashSet<Value>,
+) -> Option<Access<'a>> {
+    let inst = &x.p.blocks[site.0].insts[site.1];
+    commutative_atomic(inst.name())?;
+    buffer_access_with(x, site, 4, uniform)
 }
 
 /// The raw memory space a `global_*`/`flat_*`/`scratch_*` instruction names.
@@ -927,6 +970,36 @@ fn raw_access<'a>(
     if load != name.contains("_load_") || name.contains("_atomic_") {
         return None;
     }
+    let bytes = raw_width(name)?;
+    raw_access_with(x, site, space, bytes, uniform)
+}
+
+/// The comparable address of a `global_atomic_*` the atomic class admits, at
+/// `site`: its space, base and address form, with the atomic's own four-byte
+/// update window. `None` for a form the proof cannot place or an operation the
+/// atomic class never admits.
+fn raw_atomic_access<'a>(
+    x: &'a Parts<'a>,
+    site: Site,
+    uniform: &HashSet<Value>,
+) -> Option<RawAccess> {
+    let inst = &x.p.blocks[site.0].insts[site.1];
+    let name = inst.name();
+    let space = raw_space(name)?;
+    commutative_atomic(name)?;
+    raw_access_with(x, site, space, 4, uniform)
+}
+
+/// The comparable address of a raw access in `space` of `bytes`, whatever its
+/// load/store/atomic name.
+fn raw_access_with<'a>(
+    x: &'a Parts<'a>,
+    site: Site,
+    space: Space,
+    bytes: i64,
+    uniform: &HashSet<Value>,
+) -> Option<RawAccess> {
+    let inst = &x.p.blocks[site.0].insts[site.1];
     let Fields::Flat {
         addr,
         saddr,
@@ -940,7 +1013,6 @@ fn raw_access<'a>(
     if *lds {
         return None;
     }
-    let bytes = raw_width(name)?;
     let mut forms = Forms::new(x, uniform);
     let mut base = None;
     let mut form = Form::plain(0);
@@ -1013,6 +1085,74 @@ fn commutative_atomic(name: &str) -> Option<&'static str> {
     })
 }
 
+/// Why the two-slot read proof refused one per-lane read, named for the live
+/// diagnostic. The set is the families a real program can reach; the emitter
+/// reports each distinct one once per process, without payload bytes,
+/// addresses or title strings.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum ReadRefusal {
+    /// The program also has an atomic, and this read cannot be proven
+    /// disjoint from its update window.
+    ReadWithAtomic,
+    /// A non-atomic write's address is not the proof's named form.
+    WriteFormUnproven,
+    /// A write's descriptor, space or per-wave base is not the read's.
+    WriteBaseDiffers,
+    /// Read and write sit on the same base but their byte windows overlap.
+    WindowOverlaps,
+    /// Read and write share a base but their lane symbols or strides differ,
+    /// so the two windows are not comparable.
+    TwoReadsDiffer,
+    /// An `idxen` access whose scale is not a constant the program declares.
+    IdxenScaleUnknown,
+    /// A raw write in another memory space than the raw read.
+    SpaceMismatch,
+    /// A descriptor the proof cannot tie to a root/table used-resource entry.
+    DescriptorNotRoot,
+    /// The read's own address is not the proof's named form.
+    ReadFormUnproven,
+    /// A read or write whose per-lane byte window the form cannot place.
+    WindowUnproven,
+}
+
+impl ReadRefusal {
+    /// The stable family name the live diagnostic prints.
+    pub(super) const fn name(self) -> &'static str {
+        match self {
+            Self::ReadWithAtomic => "read-with-atomic",
+            Self::WriteFormUnproven => "write-form-unproven",
+            Self::WriteBaseDiffers => "write-base-differs",
+            Self::WindowOverlaps => "window-overlaps",
+            Self::TwoReadsDiffer => "two-reads-differ",
+            Self::IdxenScaleUnknown => "idxen-scale-unknown",
+            Self::SpaceMismatch => "space-mismatch",
+            Self::DescriptorNotRoot => "descriptor-not-root",
+            Self::ReadFormUnproven => "read-form-unproven",
+            Self::WindowUnproven => "window-unproven",
+        }
+    }
+}
+
+/// Whether the descriptor at a buffer `site` falls in a used-resource entry:
+/// `false` means its source cannot be tied to a root or table entry, the
+/// `descriptor-not-root` family. A built descriptor with a layout entry is
+/// always a root the emitter scales itself.
+fn descriptor_not_root(x: &Parts<'_>, site: Site) -> bool {
+    let Some(source) = x
+        .res
+        .descriptors
+        .iter()
+        .find(|d| d.site == site && d.role == Role::Resource)
+        .map(|d| &d.source)
+    else {
+        return true;
+    };
+    match source {
+        Source::Built { address, .. } if address.param < x.native.layout.len() => false,
+        _ => descriptor_used(x, source).is_none(),
+    }
+}
+
 /// What a program's memory accesses are, and which of the three memory
 /// classes the two-slot model proves exact for it.
 struct Memory {
@@ -1023,12 +1163,11 @@ struct Memory {
     /// access inside its lane's own window).
     lds_ok: bool,
     /// Whether every per-lane memory read is exact: the program writes no
-    /// memory at all, or every write is proven disjoint from every read.
+    /// memory at all, or every write (and every admitted atomic) is proven
+    /// disjoint from every read.
     loads_ok: bool,
     /// The load and write sites, for the refused-read diagnostic.
-    #[cfg(test)]
     loads: Vec<Site>,
-    #[cfg(test)]
     writes: Vec<Site>,
 }
 
@@ -1095,20 +1234,20 @@ impl Memory {
         };
         let lds_ok = !permutes && Self::lds_lane_local(x, &lds, &uniform);
         let atomics_ok = Self::atomics_commute(x, &atomics);
-        // A read beside an atomic would see one pass's update where the
-        // console's one instruction shows both, so no atomic may be present.
-        let loads_ok = atomics.is_empty()
-            && (write_free
-                || loads
-                    .iter()
-                    .all(|&site| Self::read_disjoint(x, site, &writes, &uniform)));
+        // A read may be admitted beside an atomic when every atomic's own
+        // update window is proven disjoint from it (Cycle 64), and beside a
+        // write whose base and form agree but whose constant window differs.
+        // Both are the same address-disjointness proof, so an unproven
+        // atomic or write still refuses the read.
+        let loads_ok = write_free
+            || loads
+                .iter()
+                .all(|&site| Self::read_refusal(x, site, &writes, &uniform).is_none());
         Self {
             atomics_ok,
             lds_ok,
             loads_ok,
-            #[cfg(test)]
             loads,
-            #[cfg(test)]
             writes,
         }
     }
@@ -1205,18 +1344,28 @@ impl Memory {
         writes: &[Site],
         uniform: &HashSet<Value>,
     ) -> bool {
+        Self::read_refusal(x, site, writes, uniform).is_none()
+    }
+
+    /// Why a read's byte window is not proven disjoint from every write and
+    /// every admitted atomic, or `None` when it is. One family names the first
+    /// shape that stopped the proof, so the live diagnostic can count it.
+    fn read_refusal(
+        x: &Parts<'_>,
+        site: Site,
+        writes: &[Site],
+        uniform: &HashSet<Value>,
+    ) -> Option<ReadRefusal> {
         let p = x.p;
         let inst = &p.blocks[site.0].insts[site.1];
         if raw_space(inst.name()).is_some() {
-            return Self::raw_read_disjoint(x, site, writes, uniform);
+            return Self::raw_read_refusal(x, site, writes, uniform);
         }
         let Some(load) = buffer_access(x, site, true, uniform) else {
-            // An image read or a ray query: no write can be shown disjoint
-            // from the address it computes.
-            return false;
+            return Some(Self::buffer_read_form_refusal(x, site));
         };
         let Some(window) = load.form.window(load.imm, load.bytes) else {
-            return false;
+            return Some(ReadRefusal::WindowUnproven);
         };
         for &(b, i) in writes {
             let write = &p.blocks[b].insts[i];
@@ -1225,59 +1374,128 @@ impl Memory {
             if matches!(write.fields, Fields::Ds { .. }) {
                 continue;
             }
+            if write.name().contains("atomic") {
+                // A read beside an atomic is exact only when the atomic's own
+                // update window is provably disjoint: same descriptor, same
+                // base and form, non-overlapping bytes. Anything unproven
+                // keeps the read refused.
+                let Some(atom) = buffer_atomic_access(x, (b, i), uniform) else {
+                    return Some(ReadRefusal::ReadWithAtomic);
+                };
+                if atom.source != load.source || !atom.form.same_base(load.form) {
+                    return Some(ReadRefusal::ReadWithAtomic);
+                }
+                let Some(atom_window) = atom.form.window(atom.imm, atom.bytes) else {
+                    return Some(ReadRefusal::ReadWithAtomic);
+                };
+                if window.0 < atom_window.1 && atom_window.0 < window.1 {
+                    return Some(ReadRefusal::ReadWithAtomic);
+                }
+                continue;
+            }
             let Some(store) = buffer_access(x, (b, i), false, uniform) else {
-                return false;
+                return Some(Self::buffer_write_form_refusal(x, (b, i)));
             };
-            if store.source != load.source || store.form != load.form {
-                return false;
+            if store.source != load.source || store.form.uniform != load.form.uniform {
+                return Some(ReadRefusal::WriteBaseDiffers);
+            }
+            if !store.form.same_base(load.form) {
+                return Some(ReadRefusal::TwoReadsDiffer);
             }
             let Some(store_window) = store.form.window(store.imm, store.bytes) else {
-                return false;
+                return Some(ReadRefusal::WindowUnproven);
             };
             if window.0 < store_window.1 && store_window.0 < window.1 {
-                return false;
+                return Some(ReadRefusal::WindowOverlaps);
             }
         }
-        true
+        None
     }
 
-    /// Whether every write is proven not to touch the bytes a raw
-    /// `global`/`flat`/`scratch` read touches: a write in the *same* space
-    /// with the same base and address form and a disjoint byte window.
-    fn raw_read_disjoint(
+    /// Why a buffer read's own address form is not the proof's, naming the
+    /// `idxen` scale and missing root/table entry cases separately.
+    fn buffer_read_form_refusal(x: &Parts<'_>, site: Site) -> ReadRefusal {
+        let inst = &x.p.blocks[site.0].insts[site.1];
+        if matches!(&inst.fields, Fields::Buffer { idxen: true, .. })
+            && buffer_scale(x, site).is_none()
+        {
+            if descriptor_not_root(x, site) {
+                return ReadRefusal::DescriptorNotRoot;
+            }
+            return ReadRefusal::IdxenScaleUnknown;
+        }
+        ReadRefusal::ReadFormUnproven
+    }
+
+    /// Why a buffer write's own address form is not the proof's.
+    fn buffer_write_form_refusal(x: &Parts<'_>, site: Site) -> ReadRefusal {
+        if descriptor_not_root(x, site) {
+            ReadRefusal::DescriptorNotRoot
+        } else {
+            ReadRefusal::WriteFormUnproven
+        }
+    }
+
+    /// Why a raw `global`/`flat`/`scratch` read is not proven disjoint from
+    /// every write: a write in another space, on another base, a form whose
+    /// window differs, or an atomic whose update window the proof cannot
+    /// place.
+    fn raw_read_refusal(
         x: &Parts<'_>,
         site: Site,
         writes: &[Site],
         uniform: &HashSet<Value>,
-    ) -> bool {
+    ) -> Option<ReadRefusal> {
         let p = x.p;
         let Some(read) = raw_access(x, site, true, uniform) else {
-            return false;
+            return Some(ReadRefusal::ReadFormUnproven);
         };
         let Some(window) = read.form.window(read.imm, read.bytes) else {
-            return false;
+            return Some(ReadRefusal::WindowUnproven);
         };
         for &(b, i) in writes {
             let write = &p.blocks[b].insts[i];
-            // LDS is another memory space: an LDS write cannot change what a
-            // global, flat or scratch read sees.
             if matches!(write.fields, Fields::Ds { .. }) {
                 continue;
             }
+            if write.name().contains("atomic") {
+                let Some(atom) = raw_atomic_access(x, (b, i), uniform) else {
+                    return Some(ReadRefusal::ReadWithAtomic);
+                };
+                if atom.space != read.space
+                    || atom.base != read.base
+                    || !atom.form.same_base(read.form)
+                {
+                    return Some(ReadRefusal::ReadWithAtomic);
+                }
+                let Some(atom_window) = atom.form.window(atom.imm, atom.bytes) else {
+                    return Some(ReadRefusal::ReadWithAtomic);
+                };
+                if window.0 < atom_window.1 && atom_window.0 < window.1 {
+                    return Some(ReadRefusal::ReadWithAtomic);
+                }
+                continue;
+            }
             let Some(store) = raw_access(x, (b, i), false, uniform) else {
-                return false;
+                return Some(ReadRefusal::WriteFormUnproven);
             };
-            if store.space != read.space || store.base != read.base || store.form != read.form {
-                return false;
+            if store.space != read.space {
+                return Some(ReadRefusal::SpaceMismatch);
+            }
+            if store.base != read.base || store.form.uniform != read.form.uniform {
+                return Some(ReadRefusal::WriteBaseDiffers);
+            }
+            if !store.form.same_base(read.form) {
+                return Some(ReadRefusal::TwoReadsDiffer);
             }
             let Some(store_window) = store.form.window(store.imm, store.bytes) else {
-                return false;
+                return Some(ReadRefusal::WindowUnproven);
             };
             if window.0 < store_window.1 && store_window.0 < window.1 {
-                return false;
+                return Some(ReadRefusal::WindowOverlaps);
             }
         }
-        true
+        None
     }
 }
 
@@ -1329,6 +1547,54 @@ pub(super) fn refused_read_families(x: &Parts<'_>) -> Vec<(&'static str, usize)>
         }
     }
     out
+}
+
+/// The refused byte-window families of `x`, one count per distinct shape in
+/// first-seen order: the live diagnostic's table. Unlike
+/// [`refused_read_families`] this names *why* the address proof stopped
+/// (`read-with-atomic`, `write-form-unproven`, ...), not the read instruction.
+pub(super) fn refused_read_reasons(x: &Parts<'_>) -> Vec<(&'static str, usize)> {
+    let mem = Memory::of(x);
+    if mem.loads.is_empty() {
+        return Vec::new();
+    }
+    let uniform = super::halves::lane_uniform(x);
+    let mut out: Vec<(&'static str, usize)> = Vec::new();
+    for &site in &mem.loads {
+        let Some(reason) = Memory::read_refusal(x, site, &mem.writes, &uniform) else {
+            continue;
+        };
+        let name = reason.name();
+        match out.iter_mut().find(|(n, _)| *n == name) {
+            Some((_, count)) => *count += 1,
+            None => out.push((name, 1)),
+        }
+    }
+    out
+}
+
+/// The live refused-read diagnostic: one bounded line for each distinct family
+/// the process meets, naming the shape and how many reads of that program it
+/// explains. No payload bytes, addresses or title strings are printed. A shape
+/// is emitted once per process so a boot's log stays bounded; later programs
+/// with the same shape are silent.
+pub(super) fn emit_refused_read_diagnostic(x: &Parts<'_>) {
+    use std::collections::HashSet;
+    use std::sync::{Mutex, OnceLock};
+    static SEEN: OnceLock<Mutex<HashSet<&'static str>>> = OnceLock::new();
+    let reasons = refused_read_reasons(x);
+    if reasons.is_empty() {
+        return;
+    }
+    let mut seen = SEEN
+        .get_or_init(|| Mutex::new(HashSet::new()))
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    for (family, reads) in reasons {
+        if seen.insert(family) {
+            eprintln!("victory-shader: two-slot refused read shape={family} reads={reads}");
+        }
+    }
 }
 
 impl Lower<'_> {
@@ -1401,6 +1667,9 @@ impl Lower<'_> {
                     return Some(LANE_INDEX);
                 }
                 if per_lane_read(inst) && !mem.loads_ok {
+                    // Name the exact shape once per process before refusing:
+                    // this is the live census a later boot reads.
+                    emit_refused_read_diagnostic(x);
                     return Some(LOAD);
                 }
                 // A scalar load (a descriptor or its address) that reads a VGPR
@@ -3010,6 +3279,173 @@ mod memory_tests {
     /// `buffer_load_dword v1, v0, s[40:43], 0` (neither offen nor idxen: an
     /// address form the proof does not name).
     const PLAIN_LOAD: [u32; 2] = [0xE030_0000, 0x800A_0110];
+
+    // ----- Cycle 64: the reason families of a refused read ----------------
+
+    /// [`refused_read_reasons`] for a program, through the two-slot gate's own
+    /// memory census.
+    fn reason_families(n: &NativeProgram) -> Vec<(&'static str, usize)> {
+        let p = ir::build(&n.code, n.wave64, n.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &n.layout, n.stage, Some(&st)).expect("track");
+        let raised = io::raise(&p, n).expect("io::raise");
+        super::refused_read_reasons(&Parts {
+            native: n,
+            p: &p,
+            st: &st,
+            io: &raised,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+            view_marks: false,
+            atomic_locks: false,
+            atomic_lock_rounds: false,
+            atomic_umax: false,
+            bias_as_gradients: false,
+            narrow_waves: false,
+            host_wave32: true,
+            two_slot: true,
+            bvh_no_hit: false,
+        })
+    }
+
+    fn reasons(words: &[u32], lds_bytes: u32) -> Vec<(&'static str, usize)> {
+        reason_families(&native(words, 64, lds_bytes))
+    }
+
+    /// The live diagnostic names each remaining refused-read shape once:
+    /// `read-with-atomic`, `write-form-unproven`, `write-base-differs`,
+    /// `window-overlaps`, `two-reads-differ`, `idxen-scale-unknown`,
+    /// `space-mismatch`, `descriptor-not-root`, `read-form-unproven` and
+    /// `window-unproven`. A read beside a disjoint admitted atomic has no
+    /// family at all.
+    #[test]
+    fn the_refused_read_reason_families_are_named_once() {
+        // Admitted: a read at +0 and an admitted atomic at +8 of one lane row.
+        let mut body = vec![0x7E02_0281]; // v1 = 1 (the atomic's addend)
+        body.extend(load(2, 0));
+        body.push(S_WAITCNT_LGKM);
+        body.extend(atomic_add(1, 8, false));
+        body.push(0x4A04_0482); // v2 = 2 + v2 (publish the read)
+        body.extend(store(2, 4));
+        assert!(
+            reasons(&program(&body), 0).is_empty(),
+            "a read beside a disjoint atomic has no refusal family"
+        );
+
+        let cases: [(&str, Vec<u32>); 10] = [
+            // The atomic's own window is the read's window.
+            ("read-with-atomic", {
+                let mut b = vec![0x7E02_0281];
+                b.extend(load(2, 0));
+                b.push(S_WAITCNT_LGKM);
+                b.extend(atomic_add(1, 0, false));
+                b.push(0x4A04_0482);
+                b.extend(store(2, 4));
+                b
+            }),
+            // A write through an idxen form whose scale is not declared.
+            ("write-form-unproven", {
+                let mut b = load(2, 0).to_vec();
+                b.push(S_WAITCNT_LGKM);
+                b.push(0x4A04_0482);
+                b.extend([0xE070_2000, 0x800A_0110]); // idxen store v1, v0
+                b
+            }),
+            // A write on a scalar soffset the read does not use.
+            ("write-base-differs", {
+                let mut b = load(2, 0).to_vec();
+                b.push(S_WAITCNT_LGKM);
+                b.push(0x4A04_0482);
+                b.extend([0xE070_1000, 0x0C0A_0110]); // store v1, v16, s12
+                b
+            }),
+            // A write at the read's own dword.
+            ("window-overlaps", {
+                let mut b = load(2, 0).to_vec();
+                b.push(S_WAITCNT_LGKM);
+                b.push(0x4A04_0482);
+                b.extend(store(1, 0));
+                b
+            }),
+            // A write with a different lane stride.
+            ("two-reads-differ", {
+                let mut b = load(2, 0).to_vec();
+                b.push(S_WAITCNT_LGKM);
+                b.push(0x4A04_0482);
+                b.push(0x3408_0084); // v_lshlrev_b32 v4, 4, v0
+                b.extend([0xE070_1000, 0x800A_0104]); // store v1, v4
+                b
+            }),
+            // An idxen read with a used-resource stride of zero.
+            ("idxen-scale-unknown", {
+                let mut b = IDXEN_LOAD.to_vec();
+                b.push(S_WAITCNT_LGKM);
+                b.push(0x4A04_0482); // v2 = 2 + v2
+                b.extend(store(2, 24));
+                b
+            }),
+            // A typed format read, whose address form the proof does not name.
+            ("read-form-unproven", {
+                let mut b = vec![0xE000_0000, 0x800A_0110]; // buffer_load_format_x v1, ...
+                b.push(S_WAITCNT_LGKM);
+                b.extend(store(1, 24));
+                b
+            }),
+            // An offen read with a one-byte stride and a four-byte access.
+            ("window-unproven", {
+                let mut b = vec![0xE030_1000, 0x800A_0100]; // load v1, v0 offen
+                b.push(S_WAITCNT_LGKM);
+                b.extend(store(1, 24));
+                b
+            }),
+            // A raw global read and a raw scratch write.
+            ("space-mismatch", {
+                let mut b = vec![0x3406_0085]; // v3 = v0 << 5
+                b.extend([
+                    0xDC00_0000 | 0x00C << 18 | 2 << 14,
+                    0x0202_0003, // global_load_dword v2, v3, s[2:3]
+                ]);
+                b.push(S_WAITCNT_LGKM);
+                b.extend([
+                    0xDC00_0000 | 0x01C << 18 | 2 << 14 | 16,
+                    0x0002_0103, // global_store_dword v1, v3, s[2:3] +16
+                ]);
+                b.extend([
+                    0xDC00_0000 | 0x01C << 18 | 1 << 14,
+                    125 << 16 | 2 << 8 | 3, // scratch_store_dword v2, v3
+                ]);
+                b
+            }),
+            // An idxen read whose descriptor has no used-resource entry.
+            ("descriptor-not-root", {
+                let mut b = IDXEN_LOAD.to_vec();
+                b.push(S_WAITCNT_LGKM);
+                b.push(0x4A04_0482);
+                b.extend(store(2, 24));
+                b
+            }),
+        ];
+
+        for (expected, body) in cases {
+            let mut n = if expected == "space-mismatch" {
+                native_raw(&raw_program(&body))
+            } else {
+                native(&program(&body), 64, 0)
+            };
+            if expected == "descriptor-not-root" {
+                n.used.clear();
+            }
+            let got = reason_families(&n);
+            assert_eq!(
+                got,
+                vec![(expected, 1)],
+                "the diagnostic names {expected} once: {got:?}"
+            );
+        }
+    }
 
     /// The refused read families of a program, through the gate.
     fn families(words: &[u32], lds_bytes: u32) -> Vec<(&'static str, usize)> {
