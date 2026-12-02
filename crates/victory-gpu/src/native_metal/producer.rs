@@ -1678,19 +1678,20 @@ struct PassState {
 
 /// A clear recorded before a pass can carry it.
 ///
-/// Keyed by [`ResourceId`] in recording order: a later clear of the same
-/// resource replaces the earlier one, because only the value at the time the
-/// clear executes is observable. Clears of different resources are independent,
+/// Keyed by resource and subresource in recording order: a later clear of the
+/// same subresource replaces the earlier one. Independent clears are retained,
 /// so their relative order does not change the result.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum PendingClear {
     Color {
         resource: ResourceId,
+        subresource: (u16, u16),
         view_format: u32,
         clear_color: [f64; 4],
     },
     Depth {
         resource: ResourceId,
+        subresource: (u16, u16),
         clear_depth: Option<f32>,
         clear_stencil: Option<u32>,
     },
@@ -3522,11 +3523,23 @@ impl MetalProducer {
         view_format: u32,
         clear_color: [f32; 4],
     ) -> Result<(), ProducerError> {
+        let subresource = self.recorded_subresource(target);
+        self.clear_render_target_subresource(target, subresource, view_format, clear_color)
+    }
+
+    pub(crate) fn clear_render_target_subresource(
+        &mut self,
+        target: ResourceId,
+        subresource: (u16, u16),
+        view_format: u32,
+        clear_color: [f32; 4],
+    ) -> Result<(), ProducerError> {
         ResourceId::new(target.allocation_id, target.generation)?;
         let clear_color = clear_color.map(f64::from);
         let bound = self.pass.colors.iter().position(|color| {
             color.allocation_id == target.allocation_id
                 && color.generation == target.generation
+                && (color.mip_level, color.slice) == subresource
                 && (view_format == 0 || view_format == color.view_format)
         });
         match bound {
@@ -3536,7 +3549,7 @@ impl MetalProducer {
                 // reopen the same attachments with `LoadOp::Load`.
                 let format = self.pass.colors[index].view_format;
                 self.close_pass_split()?;
-                self.push_color_clear_pass(target, format, clear_color)
+                self.push_color_clear_pass(target, subresource, format, clear_color)
             }
             Some(index) => {
                 let color = &mut self.pass.colors[index];
@@ -3550,7 +3563,7 @@ impl MetalProducer {
                     self.close_pass_split()?;
                 }
                 self.materialize_latent_clear()?;
-                self.record_pending_color(target, view_format, clear_color);
+                self.record_pending_color(target, subresource, view_format, clear_color);
                 Ok(())
             }
         }
@@ -3573,6 +3586,26 @@ impl MetalProducer {
         clear_stencil: bool,
         stencil: u8,
     ) -> Result<(), ProducerError> {
+        let subresource = self.recorded_subresource(target);
+        self.clear_depth_stencil_subresource(
+            target,
+            subresource,
+            clear_depth,
+            depth,
+            clear_stencil,
+            stencil,
+        )
+    }
+
+    pub(crate) fn clear_depth_stencil_subresource(
+        &mut self,
+        target: ResourceId,
+        subresource: (u16, u16),
+        clear_depth: bool,
+        depth: f32,
+        clear_stencil: bool,
+        stencil: u8,
+    ) -> Result<(), ProducerError> {
         if !clear_depth && !clear_stencil {
             return Ok(());
         }
@@ -3580,6 +3613,7 @@ impl MetalProducer {
         let bound = self.pass.depth_stencil.is_some_and(|attachment| {
             attachment.allocation_id == target.allocation_id
                 && attachment.generation == target.generation
+                && (attachment.mip_level, attachment.slice) == subresource
         });
         if bound && !self.pass_open {
             let attachment = self
@@ -3603,6 +3637,7 @@ impl MetalProducer {
             self.close_pass_split()?;
             return self.push_depth_clear_pass(
                 target,
+                subresource,
                 clear_depth.then_some(depth),
                 clear_stencil.then_some(u32::from(stencil)),
             );
@@ -3612,6 +3647,7 @@ impl MetalProducer {
         }
         self.record_pending_depth(
             target,
+            subresource,
             clear_depth.then_some(depth),
             clear_stencil.then_some(u32::from(stencil)),
         );
@@ -5446,9 +5482,10 @@ impl MetalProducer {
             let Some(index) = self.pending_clears.iter().position(|clear| {
                 matches!(
                     clear,
-                    PendingClear::Color { resource, view_format, .. }
+                    PendingClear::Color { resource, subresource, view_format, .. }
                         if resource.allocation_id == color.allocation_id
                             && resource.generation == color.generation
+                            && *subresource == (color.mip_level, color.slice)
                             && (*view_format == 0 || *view_format == color.view_format)
                 )
             }) else {
@@ -5467,9 +5504,10 @@ impl MetalProducer {
         let Some(index) = self.pending_clears.iter().position(|clear| {
             matches!(
                 clear,
-                PendingClear::Depth { resource, .. }
+                PendingClear::Depth { resource, subresource, .. }
                     if resource.allocation_id == depth.allocation_id
                         && resource.generation == depth.generation
+                        && *subresource == (depth.mip_level, depth.slice)
             )
         }) else {
             return;
@@ -5498,14 +5536,16 @@ impl MetalProducer {
     fn record_pending_color(
         &mut self,
         resource: ResourceId,
+        subresource: (u16, u16),
         view_format: u32,
         clear_color: [f64; 4],
     ) {
         self.pending_clears.retain(|clear| {
-            !matches!(clear, PendingClear::Color { resource: pending, .. } if *pending == resource)
+            !matches!(clear, PendingClear::Color { resource: pending, subresource: level, .. } if *pending == resource && *level == subresource)
         });
         self.pending_clears.push(PendingClear::Color {
             resource,
+            subresource,
             view_format,
             clear_color,
         });
@@ -5518,6 +5558,7 @@ impl MetalProducer {
     fn record_pending_depth(
         &mut self,
         resource: ResourceId,
+        subresource: (u16, u16),
         clear_depth: Option<f32>,
         clear_stencil: Option<u32>,
     ) {
@@ -5526,9 +5567,10 @@ impl MetalProducer {
         self.pending_clears.retain(|clear| match clear {
             PendingClear::Depth {
                 resource: pending,
+                subresource: level,
                 clear_depth,
                 clear_stencil,
-            } if *pending == resource => {
+            } if *pending == resource && *level == subresource => {
                 merged_depth = merged_depth.or(*clear_depth);
                 merged_stencil = merged_stencil.or(*clear_stencil);
                 false
@@ -5537,6 +5579,7 @@ impl MetalProducer {
         });
         self.pending_clears.push(PendingClear::Depth {
             resource,
+            subresource,
             clear_depth: merged_depth,
             clear_stencil: merged_stencil,
         });
@@ -5544,11 +5587,9 @@ impl MetalProducer {
 
     /// The mip level and array slice the recorded attachments give `resource`.
     ///
-    /// A standalone clear pass must clear the same subresource the title named
-    /// when it last bound that resource; the producer does not carry a
-    /// per-view mip/slice on the clear call itself, so the recorded attachment
-    /// is the only evidence. A resource that was never recorded is addressed
-    /// at mip 0, slice 0, exactly as its first bind would be.
+    /// The clear convenience methods inherit the currently bound view and
+    /// default to mip 0, slice 0 for an unbound resource. Guest descriptor
+    /// calls pass the exact subresource explicitly.
     fn recorded_subresource(&self, resource: ResourceId) -> (u16, u16) {
         if let Some(color) = self.pass.colors.iter().find(|color| {
             color.allocation_id == resource.allocation_id && color.generation == resource.generation
@@ -5567,10 +5608,11 @@ impl MetalProducer {
     fn push_color_clear_pass(
         &mut self,
         resource: ResourceId,
+        subresource: (u16, u16),
         view_format: u32,
         clear_color: [f64; 4],
     ) -> Result<(), ProducerError> {
-        let (mip_level, slice) = self.recorded_subresource(resource);
+        let (mip_level, slice) = subresource;
         let attachment = ColorAttachment {
             view_format,
             allocation_id: resource.allocation_id,
@@ -5602,11 +5644,12 @@ impl MetalProducer {
     fn push_depth_clear_pass(
         &mut self,
         resource: ResourceId,
+        subresource: (u16, u16),
         clear_depth: Option<f32>,
         clear_stencil: Option<u32>,
     ) -> Result<(), ProducerError> {
         let anchor = self.pass.colors.first().copied();
-        let (mip_level, slice) = self.recorded_subresource(resource);
+        let (mip_level, slice) = subresource;
         let depth = DepthStencilAttachment {
             allocation_id: resource.allocation_id,
             generation: resource.generation,
@@ -5666,14 +5709,16 @@ impl MetalProducer {
             match clear {
                 PendingClear::Color {
                     resource,
+                    subresource,
                     view_format,
                     clear_color,
-                } => self.push_color_clear_pass(resource, view_format, clear_color)?,
+                } => self.push_color_clear_pass(resource, subresource, view_format, clear_color)?,
                 PendingClear::Depth {
                     resource,
+                    subresource,
                     clear_depth,
                     clear_stencil,
-                } => self.push_depth_clear_pass(resource, clear_depth, clear_stencil)?,
+                } => self.push_depth_clear_pass(resource, subresource, clear_depth, clear_stencil)?,
             }
         }
         Ok(())
@@ -7255,6 +7300,27 @@ mod tests {
         assert_eq!(begins.len(), 2);
         assert_eq!(begins[0].colors[0].allocation_id, 0x1000);
         assert_eq!(begins[1].colors[0].allocation_id, 0x6000);
+    }
+
+    #[test]
+    fn clears_for_distinct_mips_keep_their_own_values() {
+        let mut producer = MetalProducer::new(0xc688, 1).unwrap();
+        let texture = ResourceId::new(0xc688, 1).unwrap();
+        producer
+            .clear_depth_stencil_subresource(texture, (1, 0), true, 0.25, false, 0)
+            .unwrap();
+        producer
+            .clear_depth_stencil_subresource(texture, (2, 0), true, 0.75, false, 0)
+            .unwrap();
+        let submission = producer.flush().unwrap();
+        let clears: Vec<_> = submission.commands.iter().filter_map(|command| {
+            let CommandV3::BeginRenderPass(pass) = command else {
+                return None;
+            };
+            pass.depth_stencil
+                .map(|attachment| (attachment.mip_level, attachment.clear_depth))
+        }).collect();
+        assert_eq!(clears, vec![(1, 0.25), (2, 0.75)]);
     }
 
     #[test]

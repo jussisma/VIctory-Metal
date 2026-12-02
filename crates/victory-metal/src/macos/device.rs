@@ -16237,6 +16237,15 @@ fn first_pipeline_color_formats(
     None
 }
 
+/// Extent of the mip bound as a render attachment.
+fn attachment_mip_extent(width: u32, height: u32, level: u16) -> (u32, u32) {
+    let level = u32::from(level);
+    (
+        width.checked_shr(level).unwrap_or(0).max(1),
+        height.checked_shr(level).unwrap_or(0).max(1),
+    )
+}
+
 /// Folds one attachment's extent into the pass minimum.
 ///
 /// Returns whether this attachment disagreed with the extent already seen, so
@@ -16307,8 +16316,9 @@ fn prepare_render_segment(    state: &mut DeviceState,
             )
             .into());
         }
-        extent_mismatch |= merge_pass_extent(&mut extent, info.width, info.height);
-        color_extent.get_or_insert((info.width, info.height));
+        let (width, height) = attachment_mip_extent(info.width, info.height, color.mip_level);
+        extent_mismatch |= merge_pass_extent(&mut extent, width, height);
+        color_extent.get_or_insert((width, height));
         let mut format = color_attachment_view_format(info.format, color.view_format)?;
         if color.view_format == 0
             && let Some(desired) = desired_formats.as_ref().and_then(|formats| formats.get(index))
@@ -16433,8 +16443,6 @@ fn prepare_render_segment(    state: &mut DeviceState,
             // A depth-only pass takes its extent from the depth attachment; a
             // colour pass intersects it with the colour attachments, which is
             // the Metal render-target extent the pass descriptor carries.
-            extent_mismatch |= merge_pass_extent(&mut extent, info.width, info.height);
-            depth_extent = Some((info.width, info.height));
             if u32::from(depth.mip_level) >= info.mip_levels
                 || u32::from(depth.slice) >= info.slices
             {
@@ -16443,6 +16451,9 @@ fn prepare_render_segment(    state: &mut DeviceState,
                 )
                 .into());
             }
+            let (width, height) = attachment_mip_extent(info.width, info.height, depth.mip_level);
+            extent_mismatch |= merge_pass_extent(&mut extent, width, height);
+            depth_extent = Some((width, height));
             depth_format = Some(info.format);
             Some(RawDepthAttachment {
                 texture,
@@ -24032,6 +24043,14 @@ fn query_device_info(device: &ObjcObject) -> VmDeviceInfo {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn attachment_extent_uses_selected_mip_in_each_dimension() {
+        assert_eq!(super::attachment_mip_extent(513, 255, 0), (513, 255));
+        assert_eq!(super::attachment_mip_extent(513, 255, 1), (256, 127));
+        assert_eq!(super::attachment_mip_extent(1, 16, 3), (1, 2));
+    }
+
     use std::collections::HashMap;
     use std::ffi::c_void;
     use std::fs;

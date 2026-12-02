@@ -816,3 +816,90 @@ fn c67_a_viewport_larger_than_the_pass_extent_is_clipped_not_refused() {
     );
     reset_pipeline_pass_compatibility();
 }
+
+
+#[test]
+fn matching_attachment_mip_extents_clear_and_read_back() {
+    use victory_metal::macos::registry::{
+        TextureDesc, TextureDimension, TextureSubresource, TextureUsage,
+    };
+
+    let transport = DirectMetalTransport::new().expect("Metal device");
+    reset_pipeline_pass_compatibility();
+    let color = 0xc680;
+    let depth = 0xc681;
+    for (id, edge, mip_levels, format, usage) in [
+        (
+            color,
+            64,
+            2,
+            TextureFormat::Rgba8Unorm,
+            TextureUsage::color_attachment(),
+        ),
+        (
+            depth,
+            128,
+            3,
+            TextureFormat::Depth32Float,
+            TextureUsage::depth_attachment(),
+        ),
+    ] {
+        transport
+            .register_registry_texture(
+                id,
+                TextureDesc {
+                    width: edge,
+                    height: edge,
+                    depth: 1,
+                    mip_levels,
+                    sample_count: 1,
+                    array_layers: 1,
+                    dimension: TextureDimension::D2,
+                    format,
+                    usage,
+                    label: None,
+                },
+            )
+            .expect("register attachment");
+    }
+    let mut color_attachment = colour_attachment(color, LoadOp::Clear, [1.0, 0.0, 0.0, 1.0]);
+    color_attachment.mip_level = 1;
+    let mut depth_attachment = depth_attachment(depth);
+    depth_attachment.mip_level = 2;
+    let submission = SubmissionV3 {
+        sequence: 1,
+        list: None,
+        commands: vec![
+            CommandV3::BeginRenderPass(BeginRenderPass {
+                colors: vec![color_attachment],
+                depth_stencil: Some(depth_attachment),
+            }),
+            CommandV3::EndRenderPass,
+        ],
+    };
+    let allocations = HashMap::from([
+        ((color, GENERATION), VmBufferId(color)),
+        ((depth, GENERATION), VmBufferId(depth)),
+    ]);
+    transport
+        .submit_v3(&submission, &allocations)
+        .expect("clear mip attachments");
+    transport.wait_for_gpu().expect("mip clear completes");
+    assert_eq!(pass_extent_mismatch_count(), 0);
+    let read = transport
+        .read_registry_texture_region(
+            color,
+            TextureSubresource {
+                base_mip_level: 1,
+                mip_level_count: 1,
+                base_array_layer: 0,
+                array_layer_count: 1,
+            },
+            [0, 0, 0],
+            [32, 32, 1],
+        )
+        .expect("read color mip");
+    assert_eq!(&read.bytes[..4], &[255, 0, 0, 255]);
+    let last = 31 * read.bytes_per_row + 31 * 4;
+    assert_eq!(&read.bytes[last..last + 4], &[255, 0, 0, 255]);
+}

@@ -625,6 +625,27 @@ impl RtvRecord {
         }
     }
 
+    /// The mip and first array slice addressed by this attachment view.
+    #[cfg(any(windows, test))]
+    pub(crate) fn attachment_subresource(&self) -> Option<(u16, u16)> {
+        if self.described == 0 {
+            return Some((0, 0));
+        }
+        let [_, dimension, a, b, c, _] = self.desc;
+        // The DSV flags word precedes its union. MSAA array views have
+        // a first slice but no mip field.
+        let (mip, slice) = match (self.tag, dimension) {
+            (RTV_TAG, 2 | 4 | 8) => (a, 0),
+            (RTV_TAG, 3 | 5) => (a, b),
+            (RTV_TAG, 7) => (0, a),
+            (DSV_TAG, 1 | 3) => (b, 0),
+            (DSV_TAG, 2 | 4) => (b, c),
+            (DSV_TAG, 6) => (0, b),
+            _ => (0, 0),
+        };
+        Some((mip.try_into().ok()?, slice.try_into().ok()?))
+    }
+
     /// All the view it records is made from: records with equal keys have
     /// equal views (of the same host texture).
     #[cfg(windows)]
@@ -2794,4 +2815,23 @@ pub(crate) mod tests {
         assert!(rtv_record(rtv_handle).is_some(), "the colour view is recorded");
         assert!(dsv_record(rtv_handle).is_none());
     }
+}
+
+
+#[cfg(test)]
+#[test]
+fn attachment_views_decode_mips_and_array_slices_from_their_own_union() {
+    let subresource = |tag, desc| RtvRecord {
+        tag,
+        described: 1,
+        resource: std::ptr::null_mut(),
+        desc,
+    }
+    .attachment_subresource();
+    assert_eq!(subresource(RTV_TAG, [0, 5, 2, 3, 1, 0]), Some((2, 3)));
+    assert_eq!(subresource(DSV_TAG, [0, 4, 1, 2, 3, 1]), Some((2, 3)));
+    assert_eq!(subresource(DSV_TAG, [0, 3, 1, 2, 0, 0]), Some((2, 0)));
+    assert_eq!(subresource(RTV_TAG, [0, 7, 3, 1, 0, 0]), Some((0, 3)));
+    assert_eq!(subresource(DSV_TAG, [0, 6, 1, 3, 1, 0]), Some((0, 3)));
+    assert_eq!(subresource(DSV_TAG, [0, 3, 0, u32::MAX, 0, 0]), None);
 }

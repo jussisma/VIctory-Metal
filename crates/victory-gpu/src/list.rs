@@ -5350,11 +5350,12 @@ extern "system" fn clear_rtv(
                 crate::native_metal::queue::texture_registered,
                 register_attachment_host,
             )?;
-            Ok((resource, record.color_view_format()))
+            let subresource = attachment_view_subresource(&record)?;
+            Ok((resource, subresource, record.color_view_format()))
         })();
         let result = match resolved {
-            Ok((resource, view_format)) => with_metal(this, |producer| {
-                producer.clear_render_target_view(resource, view_format, color)
+            Ok((resource, subresource, view_format)) => with_metal(this, |producer| {
+                producer.clear_render_target_subresource(resource, subresource, view_format, color)
             }),
             Err(error) => with_metal(this, |_| Err(error)),
         };
@@ -5404,6 +5405,17 @@ extern "system" fn clear_rtv(
     let _ = (this, handle, color, count, rects);
 }
 
+#[cfg(windows)]
+fn attachment_view_subresource(
+    record: &crate::descriptor::RtvRecord,
+) -> Result<(u16, u16), crate::native_metal::producer::ProducerError> {
+    record.attachment_subresource().ok_or(
+        crate::native_metal::producer::ProducerError::unsupported(
+            "attachment view subresource exceeds the wire range",
+        ),
+    )
+}
+
 /// `ClearDepthStencilView(handle, flags, depth, stencil, count, rects)`;
 /// flags: 1 depth, 2 stencil.
 extern "system" fn clear_dsv(
@@ -5445,18 +5457,20 @@ extern "system" fn clear_dsv(
         let resolved: Result<_, ProducerError> = (|| {
             let record = crate::descriptor::dsv_record(handle)
                 .ok_or(ProducerError::unsupported("ClearDepthStencilView: no recorded view"))?;
-            attachment_resource(
+            let resource = attachment_resource(
                 record.resource,
                 crate::resource::ATTACHMENT_USAGE_DEPTH,
                 "ClearDepthStencilView: depth target is not registered with the host",
                 crate::native_metal::queue::texture_registered,
                 register_attachment_host,
-            )
+            )?;
+            Ok((resource, attachment_view_subresource(&record)?))
         })();
         let result = match resolved {
-            Ok(resource) => with_metal(this, |producer| {
-                producer.clear_depth_stencil(
+            Ok((resource, subresource)) => with_metal(this, |producer| {
+                producer.clear_depth_stencil_subresource(
                     resource,
+                    subresource,
                     flags & 1 != 0,
                     depth,
                     flags & 2 != 0,
@@ -6647,7 +6661,10 @@ mod state {
                         crate::native_metal::queue::texture_registered,
                         super::register_attachment_host,
                     )?;
+                    let (mip_level, slice) = super::attachment_view_subresource(&record)?;
                     Ok(RenderTarget {
+                        mip_level,
+                        slice,
                         view_format: record.color_view_format(),
                         ..RenderTarget::new(resource)
                     })
@@ -6669,16 +6686,22 @@ mod state {
                             "OMSetRenderTargets: depth target with no recorded view",
                         ),
                     )?;
-                    super::attachment_resource(
+                    let resource = super::attachment_resource(
                         record.resource,
                         crate::resource::ATTACHMENT_USAGE_DEPTH,
                         "OMSetRenderTargets: depth target is not registered with the host",
                         crate::native_metal::queue::texture_registered,
                         super::register_attachment_host,
-                    )
+                    )?;
+                    let (mip_level, slice) = super::attachment_view_subresource(&record)?;
+                    Ok(DepthTarget {
+                        mip_level,
+                        slice,
+                        ..DepthTarget::new(resource)
+                    })
                 })();
                 match resolved {
-                    Ok(resource) => Some(DepthTarget::new(resource)),
+                    Ok(target) => Some(target),
                     Err(error) => {
                         with_metal(this, |_| Err(error));
                         return;
