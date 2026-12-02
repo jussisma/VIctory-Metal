@@ -166,6 +166,16 @@ pub enum PixelFormat {
     Rgba8Srgb,
     /// `MTLPixelFormatR8Unorm`, a one-channel colour attachment.
     R8Unorm,
+    /// `MTLPixelFormatR8Unorm_sRGB`, the Metal-only sRGB sibling of
+    /// [`Self::R8Unorm`] (DXGI has no single-channel 8-bit sRGB row).
+    R8UnormSrgb,
+    /// `MTLPixelFormatR8Uint`, an eight-bit unsigned integer colour target.
+    ///
+    /// Cycle 66: a guest `DXGI_FORMAT_R8_UINT` resource bound as an RTV reports
+    /// raw `MTLPixelFormat` **13**. The value was misread as the two-channel
+    /// sRGB sibling in the handoff; Metal's own enum makes 13 `R8Uint` and 31
+    /// `RG8Unorm_sRGB`, so this row is the one the live texture needs.
+    R8Uint,
     /// `MTLPixelFormatA8Unorm`.
     A8Unorm,
     /// `MTLPixelFormatR16Float`, a 16-bit float colour target.
@@ -174,6 +184,9 @@ pub enum PixelFormat {
     R16Unorm,
     /// `MTLPixelFormatRG8Unorm`, a two-channel 8-bit colour target.
     Rg8Unorm,
+    /// `MTLPixelFormatRG8Unorm_sRGB`, the Metal-only sRGB sibling of
+    /// [`Self::Rg8Unorm`] (raw value 31, not 13).
+    Rg8UnormSrgb,
     /// `MTLPixelFormatBGR5A1Unorm`, a packed 16-bit colour target.
     Bgr5a1Unorm,
     /// `MTLPixelFormatABGR4Unorm`, the packed 4-4-4-4 colour target that
@@ -233,16 +246,19 @@ pub enum PixelFormat {
 
 impl PixelFormat {
     /// Every attachment format, for round-trip lookups and tests.
-    pub const ALL: [Self; 33] = [
+    pub const ALL: [Self; 36] = [
         Self::Bgra8Unorm,
         Self::Bgra8Srgb,
         Self::Rgba8Unorm,
         Self::Rgba8Srgb,
         Self::R8Unorm,
+        Self::R8UnormSrgb,
+        Self::R8Uint,
         Self::A8Unorm,
         Self::R16Float,
         Self::R16Unorm,
         Self::Rg8Unorm,
+        Self::Rg8UnormSrgb,
         Self::Bgr5a1Unorm,
         Self::Abgr4Unorm,
         Self::R32Uint,
@@ -281,10 +297,13 @@ impl PixelFormat {
             Self::Rgba8Unorm => TextureFormat::Rgba8Unorm,
             Self::Rgba8Srgb => TextureFormat::Rgba8Srgb,
             Self::R8Unorm => TextureFormat::R8Unorm,
+            Self::R8UnormSrgb => TextureFormat::R8UnormSrgb,
+            Self::R8Uint => TextureFormat::R8Uint,
             Self::A8Unorm => TextureFormat::A8Unorm,
             Self::R16Float => TextureFormat::R16Float,
             Self::R16Unorm => TextureFormat::R16Unorm,
             Self::Rg8Unorm => TextureFormat::Rg8Unorm,
+            Self::Rg8UnormSrgb => TextureFormat::Rg8UnormSrgb,
             Self::Bgr5a1Unorm => TextureFormat::Bgr5a1Unorm,
             Self::Abgr4Unorm => TextureFormat::Bgra4Unorm,
             Self::R32Uint => TextureFormat::R32Uint,
@@ -337,6 +356,7 @@ impl PixelFormat {
         matches!(
             self,
             Self::R32Uint
+                | Self::R8Uint
                 | Self::R32Sint
                 | Self::Rg16Uint
                 | Self::Rg16Sint
@@ -384,10 +404,13 @@ impl PixelFormat {
             Self::Rgba8Unorm => "rgba8unorm",
             Self::Rgba8Srgb => "rgba8srgb",
             Self::R8Unorm => "r8unorm",
+            Self::R8UnormSrgb => "r8unorm-srgb",
+            Self::R8Uint => "r8uint",
             Self::A8Unorm => "a8unorm",
             Self::R16Float => "r16float",
             Self::R16Unorm => "r16unorm",
             Self::Rg8Unorm => "rg8unorm",
+            Self::Rg8UnormSrgb => "rg8unorm-srgb",
             Self::Bgr5a1Unorm => "bgr5a1unorm",
             Self::Abgr4Unorm => "abgr4unorm",
             Self::R32Uint => "r32uint",
@@ -1442,6 +1465,39 @@ impl DirectMetalTransport {
     }
 }
 
+/// Admitted render passes whose bound attachments did not all share one extent.
+///
+/// D3D12 lets a depth attachment be a different size from the colour
+/// attachments; the pass area is the viewport/scissor. Metal instead wants an
+/// explicit `renderTargetWidth`/`renderTargetHeight` no larger than any bound
+/// attachment, so the host admits the pair at the minimum extent and counts it
+/// here. The counter is bounded: a running total plus the first sixteen log
+/// rows, never a per-pass payload.
+static PASS_EXTENT_MISMATCH_PASSES: AtomicU64 = AtomicU64::new(0);
+static PASS_EXTENT_MISMATCH_NOTES: AtomicU64 = AtomicU64::new(0);
+
+/// Records one admitted mismatched-extent pass and names it in the host log.
+pub(crate) fn note_pass_extent_mismatch(width: u32, height: u32) {
+    let count = PASS_EXTENT_MISMATCH_PASSES.fetch_add(1, Ordering::Relaxed) + 1;
+    if PASS_EXTENT_MISMATCH_NOTES.fetch_add(1, Ordering::Relaxed) < 16 {
+        eprintln!(
+            "victory-metal-host: pass_extent_mismatch admitted={count} size={width}x{height}"
+        );
+    }
+}
+
+/// Total admitted render passes whose attachments had different extents.
+pub fn pass_extent_mismatch_count() -> u64 {
+    PASS_EXTENT_MISMATCH_PASSES.load(Ordering::Relaxed)
+}
+
+/// Clears the extent-mismatch counter (test/diagnostic only).
+#[doc(hidden)]
+pub fn reset_pass_extent_mismatch_count() {
+    PASS_EXTENT_MISMATCH_PASSES.store(0, Ordering::Relaxed);
+    PASS_EXTENT_MISMATCH_NOTES.store(0, Ordering::Relaxed);
+}
+
 /// One colour or depth attachment plus its load/store/clear state.
 pub struct RenderAttachment {
     target: RenderTarget,
@@ -1526,9 +1582,11 @@ impl RenderPass {
 
     /// Attaches a depth target.
     ///
-    /// The depth format must be [`PixelFormat::Depth32Float`] and its
-    /// dimensions must match the colour attachment exactly; otherwise
-    /// [`MetalError::InvalidArg`] is returned.
+    /// The depth format must be [`PixelFormat::Depth32Float`] or
+    /// [`PixelFormat::Depth32FloatStencil8`]. The depth extent may differ from
+    /// the colour extent: D3D12 legalises that pair and limits the pass area to
+    /// the viewport/scissor, so the descriptor is built with Metal's equivalent
+    /// minimum extent instead of refusing the pass.
     pub fn with_depth(mut self, depth: RenderAttachment) -> Result<Self, MetalError> {
         if !matches!(
             depth.target.pixel_format,
@@ -1536,13 +1594,6 @@ impl RenderPass {
         ) {
             return Err(MetalError::InvalidArg(
                 "depth attachment must be Depth32Float or Depth32Float_Stencil8",
-            ));
-        }
-        if depth.target.width != self.color.target.width
-            || depth.target.height != self.color.target.height
-        {
-            return Err(MetalError::InvalidArg(
-                "depth attachment size must match the colour attachment",
             ));
         }
         self.depth = Some(depth);
@@ -3998,7 +4049,33 @@ enum BufferStage {
 }
 
 /// Builds an autoreleased `MTLRenderPassDescriptor` for `pass`.
+///
+/// The descriptor's `renderTargetWidth`/`renderTargetHeight` are the minimum
+/// extent over the colour and depth attachments. D3D12 lets the depth plane be
+/// a different size while the viewport/scissor defines the pass area; Metal
+/// expresses the same pair with an explicit render-target extent, so a
+/// mismatched pass is admitted at the intersection and counted by
+/// [`pass_extent_mismatch_count`].
 fn build_render_pass_descriptor(pass: &RenderPass) -> Result<objc::Id, MetalError> {
+    let color_extent = (pass.color.target.width, pass.color.target.height);
+    let mut width = color_extent.0;
+    let mut height = color_extent.1;
+    let mut mismatched = false;
+    if let Some(depth) = &pass.depth {
+        let depth_extent = (depth.target.width, depth.target.height);
+        mismatched = depth_extent != color_extent;
+        width = width.min(depth_extent.0);
+        height = height.min(depth_extent.1);
+    }
+    // Metal requires a nonzero render-target extent; a zero attachment cannot
+    // produce a pass area, so it stays a named refusal instead of a silent
+    // clamp.
+    if width == 0 || height == 0 {
+        return Err(MetalError::InvalidArg(
+            "render pass extent must be non-zero",
+        ));
+    }
+
     let cls = objc::class(c"MTLRenderPassDescriptor");
     if cls.is_null() {
         return Err(MetalError::InternalError(
@@ -4040,6 +4117,24 @@ fn build_render_pass_descriptor(pass: &RenderPass) -> Result<objc::Id, MetalErro
             ));
         }
         configure_depth_attachment(depth_attachment, depth);
+    }
+
+    // SAFETY: `descriptor` is a live render pass descriptor and both extents
+    // are nonzero `NSUInteger` values no larger than every bound attachment.
+    unsafe {
+        msg_send_void_usize(
+            descriptor,
+            objc::sel(c"setRenderTargetWidth:"),
+            width as usize,
+        );
+        msg_send_void_usize(
+            descriptor,
+            objc::sel(c"setRenderTargetHeight:"),
+            height as usize,
+        );
+    }
+    if mismatched {
+        note_pass_extent_mismatch(width, height);
     }
 
     Ok(descriptor)
@@ -4302,16 +4397,29 @@ pub(crate) struct RawDepthAttachment {
 ///
 /// This is the v3 encoding path: every texture handle, level, slice and extent
 /// was validated against the registry before this call, so the descriptor is
-/// pure CPU object configuration.
+/// pure CPU object configuration. `render_width`/`render_height` are the minimum
+/// extent over the bound attachments; Metal needs them explicitly when the
+/// depth plane and the colour planes differ, because the pass area is then the
+/// intersection rather than any single attachment's extent.
 pub(crate) fn build_mrt_render_pass_descriptor(
     colors: &[RawColorAttachment],
     depth: Option<&RawDepthAttachment>,
+    render_width: u32,
+    render_height: u32,
 ) -> Result<objc::Id, MetalError> {
     // A depth-only pass (shadow map, Z pre-pass) has zero colour attachments
     // and one depth/stencil attachment; Metal rejects a pass with neither.
     if colors.len() > MAX_COLOR_ATTACHMENTS || (colors.is_empty() && depth.is_none()) {
         return Err(MetalError::InvalidArg(
             "render pass needs 0..=8 colour attachments and, without any, a depth attachment",
+        ));
+    }
+    // Metal requires a nonzero render-target extent. The callers compute the
+    // minimum over every attachment, so a zero here means an attachment with no
+    // area at all: a named refusal, never a silent clamp.
+    if render_width == 0 || render_height == 0 {
+        return Err(MetalError::InvalidArg(
+            "render pass extent must be non-zero",
         ));
     }
     let cls = objc::class(c"MTLRenderPassDescriptor");
@@ -4441,6 +4549,21 @@ pub(crate) fn build_mrt_render_pass_descriptor(
                 );
             }
         }
+    }
+
+    // SAFETY: `descriptor` is a live render pass descriptor and both extents
+    // are nonzero `NSUInteger` values no larger than every bound attachment.
+    unsafe {
+        msg_send_void_usize(
+            descriptor,
+            objc::sel(c"setRenderTargetWidth:"),
+            render_width as usize,
+        );
+        msg_send_void_usize(
+            descriptor,
+            objc::sel(c"setRenderTargetHeight:"),
+            render_height as usize,
+        );
     }
 
     Ok(descriptor)
@@ -9423,7 +9546,10 @@ mod tests {
         let expected = [
             (PixelFormat::R16Float, 25u32, 2u32),
             (PixelFormat::R16Unorm, 20, 2),
+            (PixelFormat::R8UnormSrgb, 11, 1),
+            (PixelFormat::R8Uint, 13, 1),
             (PixelFormat::Rg8Unorm, 30, 2),
+            (PixelFormat::Rg8UnormSrgb, 31, 2),
             (PixelFormat::Bgr5a1Unorm, 43, 2),
             (PixelFormat::Abgr4Unorm, 42, 2),
             (PixelFormat::R32Uint, 53, 4),
@@ -9502,6 +9628,7 @@ mod tests {
             let integer = matches!(
                 format,
                 PixelFormat::R32Uint
+                    | PixelFormat::R8Uint
                     | PixelFormat::R32Sint
                     | PixelFormat::Rg16Uint
                     | PixelFormat::Rg16Sint
@@ -9926,20 +10053,23 @@ mod tests {
             "unexpected zero-size error: {zero_size:?}"
         );
 
-        // A depth target of a different size must not be attachable.
+        // A depth target of a different size is legal input: D3D12 admits it and
+        // the pass area is the viewport/scissor. Cycle 66 builds Metal's
+        // equivalent minimum-extent descriptor instead of refusing the pair.
         let color = color_target(&transport);
         let small_depth = transport
             .create_render_target_2d(WIDTH / 2, HEIGHT / 2, PixelFormat::Depth32Float)
             .expect("depth target should be created");
         let pass = RenderPass::new(RenderAttachment::color(color))
-            .expect("colour-only render pass should validate");
-        let mismatch = pass
+            .expect("colour-only render pass should validate")
             .with_depth(RenderAttachment::depth(small_depth, 1.0))
-            .err()
-            .expect("mismatched depth attachment must be rejected");
-        assert!(
-            matches!(mismatch, MetalError::InvalidArg(_)),
-            "unexpected size-mismatch error: {mismatch:?}"
+            .expect("mismatched depth attachment is admitted at the minimum extent");
+        reset_pass_extent_mismatch_count();
+        build_render_pass_descriptor(&pass).expect("descriptor builds with the minimum extent");
+        assert_eq!(
+            pass_extent_mismatch_count(),
+            1,
+            "the admitted mismatched-extent pass is counted"
         );
 
         // Zero vertex count is rejected before the lazy command buffer exists.

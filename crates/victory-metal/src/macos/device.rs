@@ -29,7 +29,7 @@ use crate::macos::render::{
     PixelFormat, PrimitiveType, RawColorAttachment, RawDepthAttachment, RenderAttachment,
     RenderEncoder, RenderPass, RenderTarget, RootDomain, ScissorRect as RenderScissorRect,
     SegmentKind, StoreAction, Viewport as RenderViewport, build_mrt_render_pass_descriptor,
-    plan_encoder_segments, texture_geometry, texture_info,
+    note_pass_extent_mismatch, plan_encoder_segments, texture_geometry, texture_info,
 };
 use crate::macos::residency::ResidencySet;
 use crate::macos::retire::{BackpressureBudget, RetireQueue};
@@ -12444,8 +12444,10 @@ pub(crate) mod pipeline_pass_census {
              \"dynamic_slots_bound_without_stride\": {}, \"refusing_pipelines\": \
              [{refusing}], \"refusing_omitted\": {refusing_omitted}, \
              \"depth_only_pass_discarded\": [{depth_only}], \
-             \"depth_only_pass_omitted\": {depth_only_omitted}}}",
-            crate::macos::vertex_layout::dynamic_slots_bound_without_stride()
+             \"depth_only_pass_omitted\": {depth_only_omitted}, \
+             \"extent_mismatch_admitted\": {}}}",
+            crate::macos::vertex_layout::dynamic_slots_bound_without_stride(),
+            crate::macos::render::pass_extent_mismatch_count()
         )
     }
 
@@ -12525,6 +12527,7 @@ pub fn pipeline_pass_compatibility_json() -> String {
 #[doc(hidden)]
 pub fn reset_pipeline_pass_compatibility() {
     pipeline_pass_census::reset();
+    crate::macos::render::reset_pass_extent_mismatch_count();
 }
 
 /// One vertex binding a draw actually encoded, as the row publishes it.
@@ -16113,6 +16116,26 @@ fn first_pipeline_color_formats(
     None
 }
 
+/// Folds one attachment's extent into the pass minimum.
+///
+/// Returns whether this attachment disagreed with the extent already seen, so
+/// [`prepare_render_segment`] can count a mismatched-extent admission exactly
+/// once per pass instead of per sub-pass. A zero side stays zero: the caller
+/// refuses the pass by name rather than clamping it.
+fn merge_pass_extent(extent: &mut Option<(u32, u32)>, width: u32, height: u32) -> bool {
+    match *extent {
+        Some((current_width, current_height)) => {
+            let mismatch = (current_width, current_height) != (width, height);
+            *extent = Some((current_width.min(width), current_height.min(height)));
+            mismatch
+        }
+        None => {
+            *extent = Some((width, height));
+            false
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn prepare_render_segment(    state: &mut DeviceState,
     transport: &DirectMetalTransport,
@@ -16128,6 +16151,11 @@ fn prepare_render_segment(    state: &mut DeviceState,
     let mut colors = Vec::with_capacity(pass.colors.len());
     let mut color_formats = Vec::with_capacity(pass.colors.len());
     let mut extent: Option<(u32, u32)> = None;
+    // Cycle 66: D3D12 admits a depth attachment whose extent differs from the
+    // colour attachments and clips the pass to the viewport/scissor. Metal
+    // needs an explicit render-target extent for that pair, so the host admits
+    // it at the minimum over every attachment and counts the admission.
+    let mut extent_mismatch = false;
     // The pass's rasterization sample count: the first colour attachment's
     // texture `sampleCount`. Metal requires every attachment of one pass to
     // share it, so this is the pass's fact, read from the live object.
@@ -16160,16 +16188,7 @@ fn prepare_render_segment(    state: &mut DeviceState,
             )
             .into());
         }
-        match extent {
-            Some(existing) if existing != (info.width, info.height) => {
-                return Err(MetalError::InvalidArg(
-                    "all render pass attachments must share one extent",
-                )
-                .into());
-            }
-            Some(_) => {}
-            None => extent = Some((info.width, info.height)),
-        }
+        extent_mismatch |= merge_pass_extent(&mut extent, info.width, info.height);
         let mut format = color_attachment_view_format(info.format, color.view_format)?;
         if color.view_format == 0
             && let Some(desired) = desired_formats.as_ref().and_then(|formats| formats.get(index))
@@ -16297,16 +16316,9 @@ fn prepare_render_segment(    state: &mut DeviceState,
                 );
             }
             // A depth-only pass takes its extent from the depth attachment; a
-            // colour pass requires the depth plane to be the same size.
-            match extent {
-                Some(existing) if existing != (info.width, info.height) => {
-                    return Err(MetalError::InvalidArg(
-                        "depth attachment size must match the colour attachments",
-                    )
-                    .into());
-                }
-                _ => extent = Some((info.width, info.height)),
-            }
+            // colour pass intersects it with the colour attachments, which is
+            // the Metal render-target extent the pass descriptor carries.
+            extent_mismatch |= merge_pass_extent(&mut extent, info.width, info.height);
             if u32::from(depth.mip_level) >= info.mip_levels
                 || u32::from(depth.slice) >= info.slices
             {
@@ -16331,12 +16343,19 @@ fn prepare_render_segment(    state: &mut DeviceState,
         }
         None => None,
     };
-    // The pass extent is the colour attachments' extent, or the depth
-    // attachment's for a depth-only pass. The wire refuses a pass with no
-    // attachment at all; this is the host-side guard, never a silent default.
+    // The pass extent is the minimum over every bound colour attachment and the
+    // depth attachment, or that attachment's own extent when there is only one
+    // side. The wire refuses a pass with no attachment at all; this is the
+    // host-side guard, never a silent default.
     let (width, height) = extent.ok_or(MetalError::InvalidArg(
         "render pass needs a colour or depth attachment",
     ))?;
+    if width == 0 || height == 0 {
+        return Err(MetalError::InvalidArg("render pass extent must be non-zero").into());
+    }
+    if extent_mismatch {
+        note_pass_extent_mismatch(width, height);
+    }
     // Cycle 31B: the depth words the pass descriptor declares. The pass line
     // publishes the *effective* load (a `Load` on an undefined attachment is
     // promoted to `Clear`); this row republishes the declaration beside the
@@ -16484,8 +16503,12 @@ fn prepare_render_segment(    state: &mut DeviceState,
                 continuation_depth(depth.as_ref(), previous_clears, false),
             )
         };
-        let descriptor =
-            build_mrt_render_pass_descriptor(&descriptor_colors, descriptor_depth.as_ref())?;
+        let descriptor = build_mrt_render_pass_descriptor(
+            &descriptor_colors,
+            descriptor_depth.as_ref(),
+            width,
+            height,
+        )?;
         passes.push(PreparedRenderPass {
             descriptor,
             draws: draw_op_count(&ops),
@@ -16526,7 +16549,8 @@ fn prepare_render_segment(    state: &mut DeviceState,
             continuation_depth(depth.as_ref(), previous_clears, true),
         )
     };
-    let final_descriptor = build_mrt_render_pass_descriptor(&final_colors, final_depth.as_ref())?;
+    let final_descriptor =
+        build_mrt_render_pass_descriptor(&final_colors, final_depth.as_ref(), width, height)?;
     passes.push(PreparedRenderPass {
         descriptor: final_descriptor,
         draws: draw_op_count(&final_ops),
