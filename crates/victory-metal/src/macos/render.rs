@@ -3062,6 +3062,9 @@ impl<'a> RenderEncoder<'a> {
                 "render buffer offset must be 4-byte aligned",
             ));
         }
+        // C70B: the vertex path is the other entry point a non-index value can
+        // reach; it refuses the same `0xFF04`/31+ class as every other bind.
+        let index = crate::macos::bindings::validate_metal_buffer_index(index)?;
         let slot = u8::try_from(index).ok();
         let selector = match slot {
             Some(slot) => vertex_binding_selector(&self.dynamic_slots, slot, wire_stride)
@@ -3327,6 +3330,11 @@ impl<'a> RenderEncoder<'a> {
                 "render buffer offset must be 4-byte aligned",
             ));
         }
+        // C70B: every render buffer bind takes its index through the one
+        // provenance check. A kind discriminator (`0xFF04`), a register-space
+        // encoding or any value at or above 31 is refused here, before Metal
+        // sees it.
+        let index = crate::macos::bindings::validate_metal_buffer_index(index)?;
         self.ensure_encoder()?;
         let selector = match stage {
             BufferStage::Vertex => objc::sel(c"setVertexBuffer:offset:atIndex:"),
@@ -3368,6 +3376,7 @@ impl<'a> RenderEncoder<'a> {
                 "inline root constants must be 1..=4096 bytes",
             ));
         }
+        let index = crate::macos::bindings::validate_metal_buffer_index(index)?;
         self.ensure_encoder()?;
         let selector = match stage {
             BufferStage::Vertex => objc::sel(c"setVertexBytes:length:atIndex:"),

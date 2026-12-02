@@ -1209,6 +1209,493 @@ impl RootParameterMap {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Per-pipeline binding manifest and buffer-index provenance
+// ---------------------------------------------------------------------------
+//
+// A converted shader declares its Metal buffer arguments in the compiled AIR,
+// not in the converter reflection JSON: the JSON carries HLSL register indices
+// (`ConstantBufferIndices`, `SamplerIndices`, `UsedResources`) and the flattened
+// `TopLevelArgumentBuffer`, but no Metal `[[buffer(n)]]` index and no argument
+// buffer struct name. The only source that *does* carry those declarations is
+// Metal's own pipeline reflection
+// (`newRenderPipelineStateWithDescriptor:options:reflection:error:` with
+// `MTLPipelineOptionBindingInfo`), and pipeline creation lives in
+// `macos::registry`, which this task does not modify. The manifest therefore
+// records what the converter contract *does* prove:
+//
+// * the top-level argument buffer at the reflected index (always required);
+// * the converter's two implicit heap argument buffers at
+//   [`RESOURCE_DESCRIPTOR_HEAP_BUFFER_INDEX`] and
+//   [`SAMPLER_DESCRIPTOR_HEAP_BUFFER_INDEX`], declared but **not required**
+//   unless the submission itself carries a translated heap slice for that role.
+//
+// The last rule is what keeps a declared-but-unused heap from becoming a
+// refusal: the guest producer emits a heap slice exactly when its translated
+// shader reads a heap-indexed resource, so a missing slice is the submission's
+// own statement that the heap argument buffer is unused for that draw. An
+// unknown declaration (a layout this module cannot classify, or an index
+// outside `0..=30`) is never defaulted: [`BindingManifest::preflight`] refuses
+// it by name.
+
+/// The role a declared Metal buffer argument plays in the converted ABI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BindingRole {
+    /// The flattened root-signature argument buffer (`buffer(2)` for this
+    /// converter).
+    TopLevelArgumentBuffer,
+    /// The CBV/SRV/UAV descriptor heap argument buffer (`buffer(0)`).
+    ResourceHeap,
+    /// The sampler descriptor heap argument buffer (`buffer(1)`).
+    SamplerHeap,
+    /// Root constants bound through a dedicated `setBytes` index.
+    RootConstants,
+    /// A root CBV field of the top-level argument buffer.
+    Cbv,
+    /// A root SRV field of the top-level argument buffer.
+    Srv,
+    /// A root UAV field of the top-level argument buffer.
+    Uav,
+    /// A descriptor-table field of the top-level argument buffer.
+    Table,
+}
+
+impl BindingRole {
+    /// Every role, in census order.
+    pub const ALL: [Self; 8] = [
+        Self::TopLevelArgumentBuffer,
+        Self::ResourceHeap,
+        Self::SamplerHeap,
+        Self::RootConstants,
+        Self::Cbv,
+        Self::Srv,
+        Self::Uav,
+        Self::Table,
+    ];
+
+    /// Stable word used by counters, refusals and telemetry.
+    pub const fn word(self) -> &'static str {
+        match self {
+            Self::TopLevelArgumentBuffer => "top_level_argument_buffer",
+            Self::ResourceHeap => "resource_heap",
+            Self::SamplerHeap => "sampler_heap",
+            Self::RootConstants => "root_constants",
+            Self::Cbv => "cbv",
+            Self::Srv => "srv",
+            Self::Uav => "uav",
+            Self::Table => "table",
+        }
+    }
+
+    /// Role a flattened root parameter's value plays inside the argument buffer.
+    pub const fn from_root_kind(kind: RootParameterKind) -> Self {
+        match kind {
+            RootParameterKind::Constants => Self::RootConstants,
+            RootParameterKind::ConstantBufferView => Self::Cbv,
+            RootParameterKind::ShaderResourceView => Self::Srv,
+            RootParameterKind::UnorderedAccessView => Self::Uav,
+            RootParameterKind::DescriptorTable(_) => Self::Table,
+        }
+    }
+
+    const fn slot(self) -> usize {
+        match self {
+            Self::TopLevelArgumentBuffer => 0,
+            Self::ResourceHeap => 1,
+            Self::SamplerHeap => 2,
+            Self::RootConstants => 3,
+            Self::Cbv => 4,
+            Self::Srv => 5,
+            Self::Uav => 6,
+            Self::Table => 7,
+        }
+    }
+}
+
+impl ReflectedStage {
+    /// Stable word used by counters and refusals.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Compute => "compute",
+            Self::Vertex => "vertex",
+            Self::Fragment => "fragment",
+            Self::Other => "other",
+        }
+    }
+
+    const fn slot(self) -> usize {
+        match self {
+            Self::Compute => 0,
+            Self::Vertex => 1,
+            Self::Fragment => 2,
+            Self::Other => 3,
+        }
+    }
+}
+
+/// One Metal buffer argument a manifest declares.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ArgumentBinding {
+    /// Metal buffer argument index (`0..=30`).
+    pub index: usize,
+    /// Role of the buffer argument.
+    pub role: BindingRole,
+    /// Required byte extent. A heap declared but unused still states the
+    /// converter's minimum argument-buffer extent.
+    pub extent: usize,
+    /// Required alignment in bytes (a power of two).
+    pub alignment: usize,
+    /// Whether the encode must have a real binding for this index.
+    pub required: bool,
+}
+
+impl ArgumentBinding {
+    /// Builds one declaration, refusing an index a Metal encoder cannot take.
+    pub fn new(
+        index: usize,
+        role: BindingRole,
+        extent: usize,
+        alignment: usize,
+        required: bool,
+    ) -> Result<Self, MetalError> {
+        validate_metal_buffer_index(index)?;
+        if extent == 0 {
+            return Err(MetalError::InvalidArg(
+                "declared buffer argument extent must be nonzero",
+            ));
+        }
+        if alignment == 0 || !alignment.is_power_of_two() {
+            return Err(MetalError::InvalidArg(
+                "declared buffer argument alignment must be a power of two",
+            ));
+        }
+        Ok(Self {
+            index,
+            role,
+            extent,
+            alignment,
+            required,
+        })
+    }
+
+    /// Declaration of one flattened root parameter's value.
+    ///
+    /// The value lives *inside* the top-level argument buffer, so the declared
+    /// extent and alignment are the field's, not a Metal index's.
+    pub fn for_parameter(parameter: &RootParameter) -> Self {
+        let constants = parameter.kind() == RootParameterKind::Constants;
+        Self {
+            index: 0,
+            role: BindingRole::from_root_kind(parameter.kind()),
+            extent: parameter.size().max(DEVICE_ADDRESS_BYTES),
+            alignment: if constants {
+                4
+            } else {
+                DEVICE_ADDRESS_BYTES
+            },
+            required: true,
+        }
+    }
+
+    /// Whether this declaration names Metal buffer `index`.
+    pub fn names(&self, index: usize) -> bool {
+        self.index == index
+    }
+}
+
+/// Why a manifest refuses to let an encode proceed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ManifestRefusal {
+    /// Stable class word (`binding_missing` / `binding_unproven`).
+    pub class: &'static str,
+    /// Stage whose manifest refused.
+    pub stage: ReflectedStage,
+    /// Role of the missing argument, or [`BindingRole::TopLevelArgumentBuffer`]
+    /// for an unknown declaration.
+    pub role: BindingRole,
+    /// Metal buffer index.
+    pub index: usize,
+}
+
+impl ManifestRefusal {
+    /// The bounded class line a boot and telemetry report.
+    pub fn class_line(&self) -> String {
+        format!(
+            "{}:{}@{}:{}",
+            self.class,
+            self.role.word(),
+            self.stage.name(),
+            self.index
+        )
+    }
+
+    /// A fixed, content-free reason accepted by [`MetalError::InvalidArg`].
+    pub fn reason(&self) -> &'static str {
+        match self.class {
+            "binding_unproven" => {
+                "a converted shader's buffer declaration cannot be proven; encoding is refused"
+            }
+            _ => "a required declared shader buffer argument has no real binding",
+        }
+    }
+}
+
+/// A verified, cacheable declaration of one stage's Metal buffer arguments.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BindingManifest {
+    stage: ReflectedStage,
+    entries: Vec<ArgumentBinding>,
+    /// False when the declaration source proved nothing. A manifest that is not
+    /// known refuses every encode rather than defaulting an index.
+    known: bool,
+}
+
+impl BindingManifest {
+    /// Builds the manifest this converter's reflection contract proves for one
+    /// stage layout.
+    ///
+    /// The top-level argument buffer is required. The converter's two implicit
+    /// heap argument buffers are declared but optional; a submission that
+    /// supplies a heap-indexed resource marks the matching role required with
+    /// [`Self::require`].
+    pub fn from_layout(layout: &RootSignatureLayout) -> Self {
+        let mut entries = Vec::new();
+        if let Ok(top) = ArgumentBinding::new(
+            layout.argument_buffer_index(),
+            BindingRole::TopLevelArgumentBuffer,
+            layout.argument_buffer_len().max(DEVICE_ADDRESS_BYTES),
+            DEVICE_ADDRESS_BYTES,
+            true,
+        ) {
+            entries.push(top);
+        }
+        for (index, role) in [
+            (
+                RESOURCE_DESCRIPTOR_HEAP_BUFFER_INDEX,
+                BindingRole::ResourceHeap,
+            ),
+            (
+                SAMPLER_DESCRIPTOR_HEAP_BUFFER_INDEX,
+                BindingRole::SamplerHeap,
+            ),
+        ] {
+            if entries.iter().any(|entry| entry.index == index) {
+                continue;
+            }
+            if let Ok(entry) =
+                ArgumentBinding::new(index, role, DEVICE_ADDRESS_BYTES, DEVICE_ADDRESS_BYTES, false)
+            {
+                entries.push(entry);
+            }
+        }
+        entries.sort_by_key(|entry| entry.index);
+        note_manifest_built(entries.len());
+        Self {
+            stage: layout.stage(),
+            entries,
+            known: true,
+        }
+    }
+
+    /// Builds a manifest from an explicit, already-verified declaration set.
+    ///
+    /// Two declarations for one index are ambiguous, so the manifest is
+    /// refused rather than letting one silently win.
+    pub fn from_declarations(
+        stage: ReflectedStage,
+        declarations: &[ArgumentBinding],
+    ) -> Result<Self, MetalError> {
+        let mut entries = declarations.to_vec();
+        entries.sort_by_key(|entry| entry.index);
+        for pair in entries.windows(2) {
+            if pair[0].index == pair[1].index {
+                return Err(MetalError::InvalidArg(
+                    "two buffer declarations name the same Metal index",
+                ));
+            }
+        }
+        for entry in &entries {
+            validate_metal_buffer_index(entry.index)?;
+        }
+        note_manifest_built(entries.len());
+        Ok(Self {
+            stage,
+            entries,
+            known: true,
+        })
+    }
+
+    /// A manifest whose declaration source proved nothing.
+    ///
+    /// Every encode preflighted against it is refused by name; no index is
+    /// defaulted and no zero is bound.
+    pub fn unknown(stage: ReflectedStage) -> Self {
+        Self {
+            stage,
+            entries: Vec::new(),
+            known: false,
+        }
+    }
+
+    /// Marks one role/index pair as required for this encode.
+    ///
+    /// A role the manifest does not declare is left alone: the manifest is the
+    /// authority, and inventing an index here would be exactly the guess this
+    /// type exists to prevent.
+    pub fn require(&mut self, role: BindingRole, index: usize) {
+        if let Some(entry) = self
+            .entries
+            .iter_mut()
+            .find(|entry| entry.index == index && entry.role == role)
+        {
+            entry.required = true;
+        }
+    }
+
+    /// Refuses the encode unless every required declaration has a real
+    /// binding, and refuses an unknown declaration outright.
+    ///
+    /// `bound` answers whether a real resource is available for an index. A
+    /// declared-but-unused entry (`required == false`) is deliberately not a
+    /// refusal.
+    pub fn preflight(
+        &self,
+        mut bound: impl FnMut(&ArgumentBinding) -> bool,
+    ) -> Result<(), ManifestRefusal> {
+        if !self.known {
+            return Err(ManifestRefusal {
+                class: "binding_unproven",
+                stage: self.stage,
+                role: BindingRole::TopLevelArgumentBuffer,
+                index: 0,
+            });
+        }
+        for entry in &self.entries {
+            if entry.required && !bound(entry) {
+                return Err(ManifestRefusal {
+                    class: "binding_missing",
+                    stage: self.stage,
+                    role: entry.role,
+                    index: entry.index,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Stage this manifest describes.
+    pub fn stage(&self) -> ReflectedStage {
+        self.stage
+    }
+
+    /// Declarations in Metal-index order.
+    pub fn entries(&self) -> &[ArgumentBinding] {
+        &self.entries
+    }
+
+    /// The declaration naming `index`, when one exists.
+    pub fn declared(&self, index: usize) -> Option<&ArgumentBinding> {
+        self.entries.iter().find(|entry| entry.index == index)
+    }
+
+    /// Whether the manifest's declaration source proved anything.
+    pub fn is_known(&self) -> bool {
+        self.known
+    }
+}
+
+/// Validate one Metal buffer argument index (`0..=30`).
+///
+/// A kind discriminator, a register-space encoding, a translated user-data slot
+/// or any other value at or above 31 is not a Metal buffer index. Every
+/// `set*Buffer:atIndex:` / `set*Bytes:atIndex:` call site funnels through this
+/// check so such a value can never reach the encoder. The refusal is counted and
+/// the first eight occurrences name the offending value on stderr.
+pub fn validate_metal_buffer_index(index: usize) -> Result<usize, MetalError> {
+    if index >= MAX_METAL_BUFFER_ARGUMENT_INDEX {
+        BIND_INDEX_INVALID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        note_invalid_bind_index(index);
+        return Err(MetalError::InvalidArg(
+            "Metal buffer argument index must be below 31",
+        ));
+    }
+    Ok(index)
+}
+
+fn note_invalid_bind_index(index: usize) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NOTES: AtomicU64 = AtomicU64::new(0);
+    if NOTES.fetch_add(1, Ordering::Relaxed) < 8 {
+        eprintln!(
+            "victory-metal-host: bind_index_invalid index={index} outcome=refused-before-encoder"
+        );
+    }
+}
+
+static MANIFESTS_BUILT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MANIFEST_ENTRIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static REAL_HEAP_BINDINGS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static BIND_INDEX_INVALID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static MANIFEST_REFUSALS: [std::sync::atomic::AtomicU64; 32] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 32];
+
+fn note_manifest_built(entries: usize) {
+    MANIFESTS_BUILT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    MANIFEST_ENTRIES.fetch_add(entries as u64, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Counts one real (non-placeholder) heap argument-buffer binding.
+pub fn note_real_heap_binding() {
+    REAL_HEAP_BINDINGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Counts and reports one manifest refusal.
+pub fn note_manifest_refusal(refusal: ManifestRefusal) {
+    let slot = refusal.stage.slot() * 8 + refusal.role.slot();
+    let index = slot.min(MANIFEST_REFUSALS.len() - 1);
+    MANIFEST_REFUSALS[index].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NOTES: AtomicU64 = AtomicU64::new(0);
+    if NOTES.fetch_add(1, Ordering::Relaxed) < 16 {
+        eprintln!(
+            "victory-metal-host: {} outcome=refused-before-encoder",
+            refusal.class_line()
+        );
+    }
+}
+
+/// Bounded operational counters for the manifest and index provenance.
+pub fn binding_census() -> String {
+    let build = MANIFESTS_BUILT.load(std::sync::atomic::Ordering::Relaxed);
+    let entries = MANIFEST_ENTRIES.load(std::sync::atomic::Ordering::Relaxed);
+    let heaps = REAL_HEAP_BINDINGS.load(std::sync::atomic::Ordering::Relaxed);
+    let invalid = BIND_INDEX_INVALID.load(std::sync::atomic::Ordering::Relaxed);
+    let mut refusals = Vec::new();
+    for stage in [
+        ReflectedStage::Compute,
+        ReflectedStage::Vertex,
+        ReflectedStage::Fragment,
+        ReflectedStage::Other,
+    ] {
+        for role in BindingRole::ALL {
+            let slot = stage.slot() * 8 + role.slot();
+            let count = MANIFEST_REFUSALS[slot].load(std::sync::atomic::Ordering::Relaxed);
+            if count != 0 {
+                refusals.push(format!(
+                    "\"{}@{}:{count}\"",
+                    role.word(),
+                    stage.name()
+                ));
+            }
+        }
+    }
+    format!(
+        "manifests={build} manifest_entries={entries} real_heap_bindings={heaps} \
+         bind_index_invalid={invalid} manifest_refusals=[{}]",
+        refusals.join(",")
+    )
+}
+
 /// CPU encoder for the converted top-level argument buffer.
 ///
 /// Writes checked 64-bit device addresses, table addresses and inline root
@@ -4600,5 +5087,191 @@ mod tests {
             "root-signature graphics proof: 4 pixels == [255, 0, 128, 255] (CBV offset {})",
             layout.parameters()[0].argument_offset()
         );
+    }
+
+    // ------------------------------------------------ C70B binding manifest
+
+    use super::{
+        ArgumentBinding, BindingManifest, BindingRole, ManifestRefusal,
+        RESOURCE_DESCRIPTOR_HEAP_BUFFER_INDEX, SAMPLER_DESCRIPTOR_HEAP_BUFFER_INDEX,
+    };
+
+    fn manifest_layout(parameters: usize) -> RootSignatureLayout {
+        let specs: Vec<RootParameterSpec> = (0..parameters)
+            .map(|index| RootParameterSpec {
+                kind: RootParameterKind::ConstantBufferView,
+                size: DEVICE_ADDRESS_BYTES,
+                register: index as u32,
+                space: 0,
+            })
+            .collect();
+        RootSignatureLayout::from_parameters(ReflectedStage::Fragment, &specs)
+            .expect("a test layout must build")
+    }
+
+    #[test]
+    fn a_manifest_with_no_declared_argument_buffer_is_known_and_empty() {
+        let manifest = BindingManifest::from_declarations(ReflectedStage::Fragment, &[])
+            .expect("an empty declaration set is valid");
+        assert!(manifest.is_known());
+        assert!(manifest.entries().is_empty());
+        assert!(manifest.preflight(|_| false).is_ok());
+    }
+
+    #[test]
+    fn a_manifest_with_one_declared_argument_buffer_requires_it() {
+        let binding = ArgumentBinding::new(
+            2,
+            BindingRole::TopLevelArgumentBuffer,
+            48,
+            DEVICE_ADDRESS_BYTES,
+            true,
+        )
+        .expect("index 2 is valid");
+        let manifest =
+            BindingManifest::from_declarations(ReflectedStage::Fragment, &[binding]).unwrap();
+        assert_eq!(manifest.entries().len(), 1);
+        assert_eq!(manifest.entries()[0].role, BindingRole::TopLevelArgumentBuffer);
+        assert_eq!(manifest.entries()[0].extent, 48);
+        assert_eq!(manifest.entries()[0].alignment, DEVICE_ADDRESS_BYTES);
+        let refusal = manifest
+            .preflight(|_| false)
+            .expect_err("the top-level argument buffer is required");
+        assert_eq!(refusal.class, "binding_missing");
+        assert_eq!(refusal.index, 2);
+        assert_eq!(
+            refusal.class_line(),
+            "binding_missing:top_level_argument_buffer@fragment:2"
+        );
+        assert!(manifest.preflight(|entry| entry.index == 2).is_ok());
+    }
+
+    #[test]
+    fn a_manifest_with_three_declared_argument_buffers_checks_each_role() {
+        let bindings = [
+            ArgumentBinding::new(
+                0,
+                BindingRole::ResourceHeap,
+                DEVICE_ADDRESS_BYTES,
+                DEVICE_ADDRESS_BYTES,
+                true,
+            )
+            .unwrap(),
+            ArgumentBinding::new(
+                1,
+                BindingRole::SamplerHeap,
+                DEVICE_ADDRESS_BYTES,
+                DEVICE_ADDRESS_BYTES,
+                false,
+            )
+            .unwrap(),
+            ArgumentBinding::new(
+                2,
+                BindingRole::TopLevelArgumentBuffer,
+                24,
+                DEVICE_ADDRESS_BYTES,
+                true,
+            )
+            .unwrap(),
+        ];
+        let manifest =
+            BindingManifest::from_declarations(ReflectedStage::Compute, &bindings).unwrap();
+        assert_eq!(manifest.entries().len(), 3);
+        // The unused sampler heap is not a refusal, the missing resource heap is.
+        let refusal = manifest
+            .preflight(|entry| entry.index == 2)
+            .expect_err("the resource heap is required");
+        assert_eq!(refusal.role, BindingRole::ResourceHeap);
+        assert_eq!(refusal.index, 0);
+        assert_eq!(
+            refusal.class_line(),
+            "binding_missing:resource_heap@compute:0"
+        );
+        assert!(
+            manifest
+                .preflight(|entry| entry.index == 2 || entry.index == 0)
+                .is_ok(),
+            "a declared-but-unused slot must not be a refusal"
+        );
+    }
+
+    #[test]
+    fn an_unknown_declaration_is_refused_and_never_defaulted() {
+        let manifest = BindingManifest::unknown(ReflectedStage::Fragment);
+        assert!(!manifest.is_known());
+        assert!(manifest.entries().is_empty());
+        let refusal = manifest
+            .preflight(|_| true)
+            .expect_err("an unproven declaration must refuse");
+        assert_eq!(refusal.class, "binding_unproven");
+        assert!(refusal.reason().contains("cannot be proven"));
+    }
+
+    #[test]
+    fn manifest_layout_declaration_carries_role_extent_and_alignment() {
+        let layout = manifest_layout(3);
+        let manifest = BindingManifest::from_layout(&layout);
+        assert!(manifest.is_known());
+        let top = manifest
+            .declared(layout.argument_buffer_index())
+            .expect("top-level argument buffer");
+        assert_eq!(top.role, BindingRole::TopLevelArgumentBuffer);
+        assert_eq!(
+            top.extent,
+            layout.argument_buffer_len().max(DEVICE_ADDRESS_BYTES)
+        );
+        assert_eq!(top.alignment, DEVICE_ADDRESS_BYTES);
+        assert!(top.required);
+        let resource = manifest
+            .declared(RESOURCE_DESCRIPTOR_HEAP_BUFFER_INDEX)
+            .expect("resource heap declaration");
+        assert_eq!(resource.role, BindingRole::ResourceHeap);
+        assert!(!resource.required);
+        let sampler = manifest
+            .declared(SAMPLER_DESCRIPTOR_HEAP_BUFFER_INDEX)
+            .expect("sampler heap declaration");
+        assert_eq!(sampler.role, BindingRole::SamplerHeap);
+        assert!(!sampler.required);
+        // A root field's role, extent and alignment come from the parameter.
+        let parameter = &layout.parameters()[0];
+        let field = ArgumentBinding::for_parameter(parameter);
+        assert_eq!(field.role, BindingRole::Cbv);
+        assert_eq!(field.extent, DEVICE_ADDRESS_BYTES);
+        assert_eq!(field.alignment, DEVICE_ADDRESS_BYTES);
+    }
+
+    #[test]
+    fn requiring_a_role_marks_only_a_declared_index() {
+        let layout = manifest_layout(0);
+        let mut manifest = BindingManifest::from_layout(&layout);
+        // Not a declared role: must not invent an index.
+        manifest.require(BindingRole::RootConstants, 7);
+        assert!(!manifest.entries().iter().any(|entry| entry.index == 7));
+        manifest.require(BindingRole::SamplerHeap, SAMPLER_DESCRIPTOR_HEAP_BUFFER_INDEX);
+        assert!(
+            manifest
+                .declared(SAMPLER_DESCRIPTOR_HEAP_BUFFER_INDEX)
+                .expect("declared")
+                .required
+        );
+        let refusal = manifest
+            .preflight(|entry| entry.role == BindingRole::TopLevelArgumentBuffer)
+            .expect_err("the required sampler heap has no real binding");
+        assert_eq!(refusal.index, SAMPLER_DESCRIPTOR_HEAP_BUFFER_INDEX);
+    }
+
+    #[test]
+    fn index_validation_accepts_zero_through_thirty_and_refuses_the_rest() {
+        for index in 0..=30 {
+            assert_eq!(super::validate_metal_buffer_index(index).ok(), Some(index));
+        }
+        // `31` is Metal's first invalid index; `65284` is `0xFF04`, the Wire v3
+        // `UserDataStage::Compute` kind code that reached a bind call.
+        for index in [31, 32, 65284, 0xFF04, usize::MAX] {
+            assert!(
+                super::validate_metal_buffer_index(index).is_err(),
+                "index {index} must be refused"
+            );
+        }
     }
 }
