@@ -2523,7 +2523,7 @@ impl<'a> RenderEncoder<'a> {
         }
         // SAFETY: `cb` is the live command buffer whose render encoder just
         // closed, so a blit encoder can be appended to it.
-        let blit = unsafe { objc::msg_send_id_0(self.cb, objc::sel(c"blitCommandEncoder")) };
+        let blit = crate::macos::gpu_fault::begin_blit_encoder(self.cb, 0, 0);
         if blit.is_null() {
             // SAFETY: `buffer` was just retained by `newBufferWithLength:`.
             unsafe { objc::msg_send_void_0(buffer, objc::sel(c"release")) };
@@ -4138,9 +4138,14 @@ impl<'a> RenderEncoder<'a> {
             None => {
                 // SAFETY: `queue` is a valid `MTLCommandQueue`; the returned
                 // command buffer is autoreleased and stays alive for `pool`.
-                unsafe {
-                    objc::msg_send_id_0(self.transport.queue_raw(), objc::sel(c"commandBuffer"))
-                }
+                // The fault recorder labels it only while armed.
+                crate::macos::gpu_fault::create_command_buffer(
+                    self.transport.queue_raw(),
+                    "transport",
+                    crate::macos::gpu_fault::SiteKind::Render,
+                    0,
+                    0,
+                )
             }
         };
         if cb.is_null() {
@@ -4166,13 +4171,7 @@ impl<'a> RenderEncoder<'a> {
         }
         // SAFETY: `cb` is a live uncommitted command buffer and `descriptor`
         // is a live `MTLRenderPassDescriptor` in this pool.
-        let enc = unsafe {
-            objc::msg_send_id_1(
-                cb,
-                objc::sel(c"renderCommandEncoderWithDescriptor:"),
-                descriptor,
-            )
-        };
+        let enc = crate::macos::gpu_fault::begin_render_encoder(cb, descriptor, 0, 0);
         if enc.is_null() {
             return Err(MetalError::InternalError(
                 "MTLCommandBuffer.renderCommandEncoderWithDescriptor returned null".to_string(),
@@ -4852,10 +4851,16 @@ fn read_back_texture(transport: &DirectMetalTransport, target: &RenderTarget) ->
 
     // SAFETY: `queue` is a valid `MTLCommandQueue`; the command buffer is
     // autoreleased and stays alive for this pool.
-    let cb = unsafe { objc::msg_send_id_0(transport.queue_raw(), objc::sel(c"commandBuffer")) };
+    let cb = crate::macos::gpu_fault::create_command_buffer(
+        transport.queue_raw(),
+        "transport",
+        crate::macos::gpu_fault::SiteKind::Blit,
+        0,
+        0,
+    );
     assert!(!cb.is_null(), "readback command buffer should exist");
     // SAFETY: `cb` is a live uncommitted command buffer.
-    let enc = unsafe { objc::msg_send_id_0(cb, objc::sel(c"blitCommandEncoder")) };
+    let enc = crate::macos::gpu_fault::begin_blit_encoder(cb, 0, 0);
     assert!(!enc.is_null(), "readback blit encoder should exist");
 
     // SAFETY: `enc` is a live blit encoder, `target` is a live texture and

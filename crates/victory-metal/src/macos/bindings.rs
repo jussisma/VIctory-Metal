@@ -4269,12 +4269,16 @@ mod tests {
 
         // SAFETY: `queue` is a live `MTLCommandQueue`; the command buffer is
         // autoreleased into `_pool` and stays alive through completion.
-        let command_buffer =
-            unsafe { objc::msg_send_id_0(transport.queue_raw(), objc::sel(c"commandBuffer")) };
+        let command_buffer = crate::macos::gpu_fault::create_command_buffer(
+            transport.queue_raw(),
+            "transport",
+            crate::macos::gpu_fault::SiteKind::Compute,
+            0,
+            0,
+        );
         assert!(!command_buffer.is_null());
         // SAFETY: The command buffer is uncommitted.
-        let encoder =
-            unsafe { objc::msg_send_id_0(command_buffer, objc::sel(c"computeCommandEncoder")) };
+        let encoder = crate::macos::gpu_fault::begin_compute_encoder(command_buffer, 0, 0);
         assert!(!encoder.is_null());
         // SAFETY: `encoder` is a live compute encoder and `pipeline` a live PSO.
         unsafe {
@@ -4511,17 +4515,17 @@ mod tests {
         let (cbv_raw, cbv_address, cbv_len) = registered(&state, cbv_id);
 
         // SAFETY: `queue` is a live queue; objects are autoreleased into `_pool`.
-        let command_buffer =
-            unsafe { objc::msg_send_id_0(transport.queue_raw(), objc::sel(c"commandBuffer")) };
+        let command_buffer = crate::macos::gpu_fault::create_command_buffer(
+            transport.queue_raw(),
+            "transport",
+            crate::macos::gpu_fault::SiteKind::Render,
+            0,
+            0,
+        );
         assert!(!command_buffer.is_null());
         // SAFETY: The command buffer is uncommitted.
-        let encoder = unsafe {
-            objc::msg_send_id_1(
-                command_buffer,
-                objc::sel(c"renderCommandEncoderWithDescriptor:"),
-                pass,
-            )
-        };
+        let encoder =
+            crate::macos::gpu_fault::begin_render_encoder(command_buffer, pass, 0, 0);
         assert!(!encoder.is_null());
         // SAFETY: `encoder` is a live render encoder and `pipeline` a live PSO.
         unsafe {

@@ -1,0 +1,1745 @@
+//! Bounded, environment-gated first-GPU-error forensics for the Metal host.
+//!
+//! A real boot can leave a poisoned command queue with every later submission
+//! reported as `Ignored (for causing prior/excessive GPU errors)` and no line
+//! naming the buffer that failed first. This module records that first failure
+//! where it happens: every command buffer creation site, every render/compute/
+//! blit encoder and every compute/render buffer binding is attributed while the
+//! gate is armed, and the first `MTLCommandBufferStatusError` completion is
+//! reported with the command buffer's own context, Metal's `NSError`, the
+//! `MTLCommandBufferEncoderInfo` entries and the recorded encode trail.
+//!
+//! Gate: `VICTORY_METAL_GPU_FAULT_TRACE` (`1`/`true`/`yes`/`on` arm it; unset,
+//! `0`, empty or junk leave it off). The gate is parsed once. Disarmed, the
+//! only cost on the command-buffer path is one relaxed atomic load: no
+//! descriptor, no label, no completion handler, no allocation and no output.
+//!
+//! Output: one `gpu_fault first ...` line, up to eight `gpu_fault next ...`
+//! lines for later distinct signatures, and one `gpu_fault_summary ...` line.
+//! Each line goes to `stderr` (which reaches `host.log`), `tracing::error!` and
+//! an append-only file at `$VICTORY_METAL_SHARE_DIR/c70_gpu_fault.txt` (else
+//! `$TMPDIR/c70_gpu_fault.txt`). Lines are prefixed with `gpu_fault `, bounded
+//! to [`MAX_FAULT_LINE_BYTES`], and contain no host pointers or title strings.
+
+use std::collections::{HashMap, VecDeque};
+use std::ffi::CStr;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::{Mutex, MutexGuard};
+
+use super::device::{sanitize_gpu_reason, truncate_reason};
+use super::objc;
+
+/// Environment variable that arms the recorder.
+pub const TRACE_ENV: &str = "VICTORY_METAL_GPU_FAULT_TRACE";
+/// File-name/report key of a fault line.
+pub const LINE_PREFIX: &str = "gpu_fault";
+/// Upper bound on one emitted fault line.
+pub const MAX_FAULT_LINE_BYTES: usize = 2048;
+/// Hard cap on the global encode trail.
+pub const MAX_TRAIL_ENTRIES: usize = 16_384;
+/// Hard cap on trail entries for one submission.
+pub const MAX_TRAIL_PER_SUB: usize = 512;
+/// Hard cap on encoder-info entries reported from one `NSError`.
+pub const MAX_ENCODER_INFOS: usize = 64;
+/// Hard cap on up to eight later distinct failure signatures.
+pub const MAX_SIGNATURES: usize = 8;
+/// Hard cap on bound buffers reported for the faulted encoder.
+pub const MAX_FAULTED_BUFFERS: usize = 8;
+/// Hard cap on the command-buffer -> sequence attribution map.
+const MAX_SUBMISSIONS: usize = 4096;
+/// Hard cap on the encoder -> trail attribution map.
+const MAX_ENCODERS: usize = 8192;
+/// `MTLCommandBufferStatusError`.
+const MTL_COMMAND_BUFFER_STATUS_ERROR: usize = 5;
+/// `MTLCommandBufferErrorOptionEncoderExecutionStatus`.
+const MTL_COMMAND_BUFFER_ERROR_OPTION_ENCODER_EXECUTION_STATUS: usize = 1;
+/// `MTLTextureType2D`.
+const MTL_TEXTURE_TYPE_2D: usize = 2;
+/// `MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget`.
+const MTL_TEXTURE_USAGE_SHADER_READ_RENDER_TARGET: usize = 1 | 4;
+/// `MTLTextureStorageModeShared`.
+const MTL_TEXTURE_STORAGE_MODE_SHARED: usize = 0;
+/// `MTLPixelFormatRGBA8Unorm`.
+const MTL_PIXEL_FORMAT_RGBA8_UNORM: usize = 70;
+
+const GATE_UNSET: u8 = 0;
+const GATE_OFF: u8 = 1;
+const GATE_ON: u8 = 2;
+
+static GATE: AtomicU8 = AtomicU8::new(GATE_UNSET);
+static NEXT_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+static FIRST_TAKEN: AtomicBool = AtomicBool::new(false);
+static DESCRIPTOR_UNAVAILABLE: AtomicBool = AtomicBool::new(false);
+static SUMMARY_DONE: AtomicBool = AtomicBool::new(false);
+
+/// Rendered command family a command buffer or encoder carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SiteKind {
+    /// Render pass / render encoder.
+    Render,
+    /// Compute dispatch / compute encoder.
+    Compute,
+    /// Blit / copy encoder.
+    Blit,
+    /// Drawable presentation work.
+    Present,
+}
+
+impl SiteKind {
+    /// Stable lowercase name used in labels and fault lines.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Render => "render",
+            Self::Compute => "compute",
+            Self::Blit => "blit",
+            Self::Present => "present",
+        }
+    }
+
+    const fn code(self) -> u8 {
+        match self {
+            Self::Render => 0,
+            Self::Compute => 1,
+            Self::Blit => 2,
+            Self::Present => 3,
+        }
+    }
+
+    const fn from_code(code: u8) -> Self {
+        match code {
+            0 => Self::Render,
+            1 => Self::Compute,
+            2 => Self::Blit,
+            _ => Self::Present,
+        }
+    }
+}
+
+/// Parses the gate value once. Only explicit truthy words arm the recorder.
+fn parse_gate(raw: Option<&str>) -> bool {
+    matches!(
+        raw.map(str::trim),
+        Some(value)
+            if value.eq_ignore_ascii_case("1")
+                || value.eq_ignore_ascii_case("true")
+                || value.eq_ignore_ascii_case("yes")
+                || value.eq_ignore_ascii_case("on")
+    )
+}
+
+/// Returns whether the recorder is armed.
+///
+/// The steady-state path is one relaxed atomic load; the environment is read
+/// only on the first call in the process.
+pub fn armed() -> bool {
+    match GATE.load(Ordering::Relaxed) {
+        GATE_ON => true,
+        GATE_OFF => false,
+        _ => init_gate(),
+    }
+}
+
+fn init_gate() -> bool {
+    let raw = std::env::var_os(TRACE_ENV);
+    let armed = parse_gate(raw.as_deref().and_then(|value| value.to_str()));
+    GATE.store(if armed { GATE_ON } else { GATE_OFF }, Ordering::Relaxed);
+    armed
+}
+
+/// Forces the gate for hardware tests, without touching the process environment.
+///
+/// Production never calls this; it exists so an integration test can prove the
+/// armed and disarmed paths inside one process, where the environment is parsed
+/// only once.
+#[doc(hidden)]
+pub fn force_gate_for_tests(armed: bool) {
+    GATE.store(if armed { GATE_ON } else { GATE_OFF }, Ordering::Relaxed);
+}
+
+/// Resets every recorder latch and counter. Hardware tests only.
+#[doc(hidden)]
+pub fn reset_for_tests() {
+    FIRST_TAKEN.store(false, Ordering::SeqCst);
+    DESCRIPTOR_UNAVAILABLE.store(false, Ordering::SeqCst);
+    SUMMARY_DONE.store(false, Ordering::SeqCst);
+    let mut recorder = lock_recorder();
+    *recorder = Recorder::new();
+}
+
+/// `sub=<seq> kind=<kind> #<index> frame=<frame>` command-buffer label.
+pub fn format_command_buffer_label(
+    sequence: u64,
+    kind: SiteKind,
+    index: usize,
+    frame: u64,
+) -> String {
+    format!(
+        "sub={sequence} kind={} #{index} frame={frame}",
+        kind.as_str()
+    )
+}
+
+/// Returns `MTLCommandEncoderErrorState` as its stable name.
+pub const fn error_state_name(state: i64) -> &'static str {
+    match state {
+        0 => "Unknown",
+        1 => "Completed",
+        2 => "Affected",
+        3 => "Pending",
+        4 => "Faulted",
+        _ => "Unknown",
+    }
+}
+
+/// Commits `latch` exactly once across any number of threads.
+fn latch_first(latch: &AtomicBool) -> bool {
+    latch
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+}
+
+// ---------------------------------------------------------------------------
+// Bounded encode trail
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+struct TrailEntry {
+    op: u64,
+    sequence: u64,
+    frame: u64,
+    kind: SiteKind,
+    index: usize,
+    pipeline_id: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct BufferBinding {
+    gpu_address: u64,
+    length: usize,
+}
+
+#[derive(Debug, Clone)]
+struct EncoderTrail {
+    sequence: u64,
+    op: u64,
+}
+
+/// Pure ring used by the recorder and the unit tests.
+#[derive(Debug, Default)]
+struct TrailRing {
+    entries: VecDeque<TrailEntry>,
+    per_submission: HashMap<u64, usize>,
+    overflow: u64,
+}
+
+impl TrailRing {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    /// Appends one op, enforcing both the per-submission and global caps.
+    fn push(&mut self, mut entry: TrailEntry, next_op: &mut u64) -> Option<u64> {
+        if self.per_submission.get(&entry.sequence).copied().unwrap_or(0) >= MAX_TRAIL_PER_SUB {
+            self.overflow = self.overflow.saturating_add(1);
+            return None;
+        }
+        if self.entries.len() >= MAX_TRAIL_ENTRIES {
+            if let Some(old) = self.entries.pop_front()
+                && let Some(old_count) = self.per_submission.get_mut(&old.sequence)
+            {
+                *old_count = old_count.saturating_sub(1);
+            }
+            self.overflow = self.overflow.saturating_add(1);
+        }
+        let count = self.per_submission.entry(entry.sequence).or_insert(0);
+        *count = count.saturating_add(1);
+        entry.op = *next_op;
+        *next_op = next_op.saturating_add(1);
+        self.entries.push_back(entry.clone());
+        Some(entry.op)
+    }
+
+    fn entries_for(&self, sequence: u64) -> Vec<TrailEntry> {
+        self.entries
+            .iter()
+            .filter(|entry| entry.sequence == sequence)
+            .cloned()
+            .collect()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Distinct signatures
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Default)]
+struct SignatureSet {
+    signatures: Vec<String>,
+    dropped: u64,
+}
+
+impl SignatureSet {
+    /// Records a signature if it is new and the cap allows it. Returns `true`
+    /// when the caller should emit a `gpu_fault next` line.
+    fn insert(&mut self, signature: String) -> bool {
+        if self.signatures.iter().any(|known| *known == signature) {
+            return false;
+        }
+        if self.signatures.len() >= MAX_SIGNATURES {
+            self.dropped = self.dropped.saturating_add(1);
+            return false;
+        }
+        self.signatures.push(signature);
+        true
+    }
+
+    fn len(&self) -> usize {
+        self.signatures.len()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Recorder state
+// ---------------------------------------------------------------------------
+
+struct Recorder {
+    submissions: HashMap<usize, (u64, u64)>,
+    submission_order: VecDeque<usize>,
+    encoders: HashMap<usize, EncoderTrail>,
+    bindings: HashMap<u64, Vec<BufferBinding>>,
+    ring: TrailRing,
+    next_op: u64,
+    signatures: SignatureSet,
+    errors: u64,
+    first_frame: u64,
+    first_sequence: u64,
+    suppressed: u64,
+}
+
+impl Recorder {
+    fn new() -> Self {
+        Self {
+            submissions: HashMap::new(),
+            submission_order: VecDeque::new(),
+            encoders: HashMap::new(),
+            bindings: HashMap::new(),
+            ring: TrailRing::new(),
+            next_op: 1,
+            signatures: SignatureSet {
+                signatures: Vec::new(),
+                dropped: 0,
+            },
+            errors: 0,
+            first_frame: 0,
+            first_sequence: 0,
+            suppressed: 0,
+        }
+    }
+
+    fn remember_submission(&mut self, raw: usize, sequence: u64, frame: u64) {
+        if self.submissions.len() >= MAX_SUBMISSIONS
+            && let Some(oldest) = self.submission_order.pop_front()
+        {
+            self.submissions.remove(&oldest);
+        }
+        self.submissions.insert(raw, (sequence, frame));
+        self.submission_order.push_back(raw);
+    }
+
+    fn forget_submission(&mut self, raw: usize) -> Option<(u64, u64)> {
+        self.submissions.remove(&raw)
+    }
+
+    fn sequence_for(&self, raw: usize) -> (u64, u64) {
+        self.submissions
+            .get(&raw)
+            .copied()
+            .unwrap_or((0, 0))
+    }
+
+    fn remember_encoder(&mut self, raw: usize, sequence: u64, op: u64) {
+        if self.encoders.len() >= MAX_ENCODERS {
+            self.encoders.clear();
+            self.bindings.clear();
+        }
+        self.encoders.insert(raw, EncoderTrail { sequence, op });
+        self.bindings.entry(op).or_default();
+    }
+
+    fn note_binding(&mut self, raw: usize, binding: BufferBinding) {
+        let Some(encoder) = self.encoders.get(&raw) else {
+            return;
+        };
+        if encoder.sequence == 0 {
+            return;
+        }
+        let Some(bindings) = self.bindings.get_mut(&encoder.op) else {
+            return;
+        };
+        if bindings.len() < MAX_FAULTED_BUFFERS {
+            bindings.push(binding);
+        }
+    }
+
+    fn trail_facts(&self, sequence: u64) -> Vec<TrailFact> {
+        self.ring
+            .entries_for(sequence)
+            .into_iter()
+            .map(|entry| {
+                let buffers = self
+                    .bindings
+                    .get(&entry.op)
+                    .map(|buffers| {
+                        buffers
+                            .iter()
+                            .map(|binding| (binding.gpu_address, binding.length))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                TrailFact {
+                    label: encoder_label(entry.index, entry.kind, entry.pipeline_id),
+                    kind: entry.kind,
+                    index: entry.index,
+                    pipeline_id: entry.pipeline_id,
+                    frame: entry.frame,
+                    buffers,
+                }
+            })
+            .collect()
+    }
+}
+
+impl Default for Recorder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+static RECORDER: std::sync::OnceLock<Mutex<Recorder>> = std::sync::OnceLock::new();
+
+fn lock_recorder() -> MutexGuard<'static, Recorder> {
+    RECORDER
+        .get_or_init(|| Mutex::new(Recorder::new()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+// ---------------------------------------------------------------------------
+// Labels
+// ---------------------------------------------------------------------------
+
+fn encoder_label(index: usize, kind: SiteKind, pipeline_id: u64) -> String {
+    format!("pass={index} kind={} pipe={pipeline_id}", kind.as_str())
+}
+
+/// Sets `-[NSObject setLabel:]` when armed. Shared by queues and command buffers.
+fn set_label(target: objc::Id, label: &str) {
+    if target.is_null() {
+        return;
+    }
+    if let Some(text) = objc::nsstring(label) {
+        // SAFETY: `target` is a live Metal object that responds to `setLabel:`;
+        // `text` is a retained `NSString`.
+        unsafe { objc::msg_send_void_1(target, objc::sel(c"setLabel:"), text.as_raw()) };
+    }
+}
+
+/// Labels one `MTLCommandQueue` at creation so a fault line can name it.
+pub fn label_queue(queue: objc::Id, label: &str) {
+    if armed() {
+        set_label(queue, &format!("queue={label}"));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Command buffer creation
+// ---------------------------------------------------------------------------
+
+/// Creates one `MTLCommandBuffer` and, while armed, attaches the recorder.
+///
+/// Disarmed this is exactly `-[MTLCommandQueue commandBuffer]`, so existing
+/// behaviour and labels are untouched.
+pub fn create_command_buffer(
+    queue: objc::Id,
+    queue_label: &str,
+    kind: SiteKind,
+    index: usize,
+    frame: u64,
+) -> objc::Id {
+    if !armed() {
+        // SAFETY: `queue` is a live `MTLCommandQueue`.
+        return unsafe { objc::msg_send_id_0(queue, objc::sel(c"commandBuffer")) };
+    }
+    create_armed(queue, queue_label, kind, index, frame, true)
+}
+
+/// Creates one unretained command buffer for the hardware fault probe.
+///
+/// `retainedReferences = NO` means the caller owns resource lifetime; the probe
+/// releases a bound buffer before commit, the documented cause of
+/// `MTLCommandBufferErrorInvalidResource`. Production never calls this, and the
+/// recorder never weakens retention for a real submission.
+#[doc(hidden)]
+pub fn create_unretained_command_buffer(
+    queue: objc::Id,
+    queue_label: &str,
+    kind: SiteKind,
+    index: usize,
+    frame: u64,
+) -> objc::Id {
+    if !armed() {
+        // SAFETY: `queue` is a live `MTLCommandQueue`; the default path retains
+        // its resources, so the probe cannot fault when the gate is off.
+        return unsafe { objc::msg_send_id_0(queue, objc::sel(c"commandBuffer")) };
+    }
+    create_armed(queue, queue_label, kind, index, frame, false)
+}
+
+fn create_armed(
+    queue: objc::Id,
+    queue_label: &str,
+    kind: SiteKind,
+    index: usize,
+    frame: u64,
+    retained: bool,
+) -> objc::Id {
+    let sequence = NEXT_SEQUENCE.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+    let label = format_command_buffer_label(sequence, kind, index, frame);
+    let descriptor_cb = create_with_descriptor(queue, &label, retained);
+    let command_buffer = match descriptor_cb {
+        Some(command_buffer) => command_buffer,
+        None => {
+            DESCRIPTOR_UNAVAILABLE.store(true, Ordering::Relaxed);
+            // SAFETY: `queue` is a live `MTLCommandQueue`.
+            unsafe { objc::msg_send_id_0(queue, objc::sel(c"commandBuffer")) }
+        }
+    };
+    if command_buffer.is_null() {
+        return command_buffer;
+    }
+    // A direct label keeps the fallback path attributed too; `setLabel:` is a
+    // no-op when Metal already copied the descriptor's label.
+    set_label(command_buffer, &label);
+    lock_recorder().remember_submission(command_buffer as usize, sequence, frame);
+    attach_completion_handler(command_buffer, sequence, frame, kind, index, queue_label);
+    command_buffer
+}
+
+/// Creates a labelled descriptor-backed command buffer, or `None` when the
+/// descriptor class or `commandBufferWithDescriptor:` is unavailable.
+fn create_with_descriptor(queue: objc::Id, _label: &str, retained: bool) -> Option<objc::Id> {
+    let class = objc::class(c"MTLCommandBufferDescriptor");
+    if class.is_null() {
+        return None;
+    }
+    // SAFETY: `class` is `MTLCommandBufferDescriptor` and both selectors are
+    // documented NSObject/Metal entry points.
+    if !unsafe { objc::msg_send_responds_to(queue, objc::sel(c"commandBufferWithDescriptor:")) } {
+        return None;
+    }
+    // SAFETY: `alloc`/`init` return a retained (+1) descriptor.
+    let raw = unsafe { objc::msg_send_id_0(class, objc::sel(c"alloc")) };
+    if raw.is_null() {
+        return None;
+    }
+    // SAFETY: `raw` is a freshly allocated descriptor.
+    let initialized = unsafe { objc::msg_send_id_0(raw, objc::sel(c"init")) };
+    if initialized.is_null() {
+        return None;
+    }
+    let descriptor = objc::ObjcObject::from_retained(initialized)?;
+    // SAFETY: `descriptor` is a live `MTLCommandBufferDescriptor`.
+    unsafe {
+        objc::msg_send_void_usize(
+            descriptor.as_raw(),
+            objc::sel(c"setErrorOptions:"),
+            MTL_COMMAND_BUFFER_ERROR_OPTION_ENCODER_EXECUTION_STATUS,
+        );
+        objc::msg_send_void_u8(
+            descriptor.as_raw(),
+            objc::sel(c"setRetainedReferences:"),
+            u8::from(retained),
+        );
+    }
+    // SAFETY: `queue` is a live `MTLCommandQueue`; the selector is available
+    // (checked above) and `descriptor` is a live descriptor.
+    let created =
+        unsafe { objc::msg_send_id_1(queue, objc::sel(c"commandBufferWithDescriptor:"), descriptor.as_raw()) };
+    if created.is_null() { None } else { Some(created) }
+}
+
+// ---------------------------------------------------------------------------
+// Completion handler
+// ---------------------------------------------------------------------------
+
+#[repr(C)]
+struct FaultBlock {
+    isa: *const std::ffi::c_void,
+    flags: i32,
+    reserved: i32,
+    invoke: unsafe extern "C" fn(*mut FaultBlock, objc::Id),
+    descriptor: *const FaultBlockDescriptor,
+    sequence: u64,
+    frame: u64,
+    kind: u8,
+    index: usize,
+    queue_len: usize,
+    queue_label: [u8; 32],
+}
+
+#[repr(C)]
+struct FaultBlockDescriptor {
+    reserved: usize,
+    size: usize,
+}
+
+static FAULT_BLOCK_DESCRIPTOR: FaultBlockDescriptor = FaultBlockDescriptor {
+    reserved: 0,
+    size: std::mem::size_of::<FaultBlock>(),
+};
+
+// `_NSConcreteStackBlock` is the libclosure class object every stack block
+// literal carries as `isa`; the address is all we need.
+unsafe extern "C" {
+    static _NSConcreteStackBlock: *const std::ffi::c_void;
+}
+
+fn attach_completion_handler(
+    command_buffer: objc::Id,
+    sequence: u64,
+    frame: u64,
+    kind: SiteKind,
+    index: usize,
+    queue_label: &str,
+) {
+    let mut bytes = [0u8; 32];
+    let source = queue_label.as_bytes();
+    let len = source.len().min(bytes.len());
+    let len = if source.len() > bytes.len() {
+        let mut end = len;
+        while end > 0 && !queue_label.is_char_boundary(end) {
+            end -= 1;
+        }
+        end
+    } else {
+        len
+    };
+    bytes[..len].copy_from_slice(&source[..len]);
+    let block = FaultBlock {
+        // SAFETY: `_NSConcreteStackBlock` is the libclosure class object; its
+        // address is the `isa` every stack block literal carries.
+        isa: std::ptr::addr_of!(_NSConcreteStackBlock).cast(),
+        flags: 0,
+        reserved: 0,
+        invoke: fault_block_invoke,
+        descriptor: &FAULT_BLOCK_DESCRIPTOR,
+        sequence,
+        frame,
+        kind: kind.code(),
+        index,
+        queue_len: len,
+        queue_label: bytes,
+    };
+    // SAFETY: `command_buffer` is live and uncommitted; the stack literal is
+    // copied by `addCompletedHandler:` before this frame returns. Metal runs
+    // every attached handler, so the transport's own handler is never replaced.
+    unsafe {
+        objc::msg_send_void_1(
+            command_buffer,
+            objc::sel(c"addCompletedHandler:"),
+            std::ptr::addr_of!(block).cast_mut().cast(),
+        );
+    }
+}
+
+unsafe extern "C" fn fault_block_invoke(block: *mut FaultBlock, command_buffer: objc::Id) {
+    // SAFETY: libdispatch invokes a block literal built by
+    // `attach_completion_handler`; `block` names those captured fields.
+    let captured = unsafe { &*block };
+    let queue_label = std::str::from_utf8(&captured.queue_label[..captured.queue_len.min(32)])
+        .unwrap_or("?");
+    // SAFETY: `command_buffer` is the completed command buffer this handler was
+    // attached to; it is live for the duration of the handler.
+    unsafe {
+        on_completion(
+            captured.sequence,
+            captured.frame,
+            SiteKind::from_code(captured.kind),
+            captured.index,
+            queue_label,
+            command_buffer,
+        );
+    }
+}
+
+unsafe fn on_completion(
+    sequence: u64,
+    frame: u64,
+    kind: SiteKind,
+    index: usize,
+    queue_label: &str,
+    command_buffer: objc::Id,
+) {
+    // SAFETY: `command_buffer` is live; `status` is an immutable property.
+    let status = unsafe { objc::msg_send_usize_0(command_buffer, objc::sel(c"status")) };
+    {
+        let mut recorder = lock_recorder();
+        recorder.forget_submission(command_buffer as usize);
+        if status == MTL_COMMAND_BUFFER_STATUS_ERROR {
+            recorder.errors = recorder.errors.saturating_add(1);
+        }
+    }
+    if status != MTL_COMMAND_BUFFER_STATUS_ERROR {
+        return;
+    }
+    // SAFETY: the command buffer completed with an error; `error` is a live
+    // `NSError *` and the userInfo encoder info is safe to read until the
+    // handler returns.
+    let facts = unsafe {
+        collect_fault_facts(
+            sequence,
+            frame,
+            kind,
+            index,
+            queue_label,
+            command_buffer,
+        )
+    };
+    if latch_first(&FIRST_TAKEN) {
+        {
+            let mut recorder = lock_recorder();
+            recorder.first_frame = frame;
+            recorder.first_sequence = sequence;
+        }
+        let line = first_line(&facts);
+        emit(&line);
+    } else {
+        let signature = follow_up_signature(&facts);
+        let (emit_line, suppressed) = {
+            let mut recorder = lock_recorder();
+            let is_new = recorder.signatures.insert(signature);
+            if !is_new {
+                recorder.suppressed = recorder.suppressed.saturating_add(1);
+            }
+            (is_new, recorder.signatures.dropped)
+        };
+        if emit_line {
+            emit(&next_line(&facts, suppressed));
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct TrailFact {
+    label: String,
+    kind: SiteKind,
+    index: usize,
+    pipeline_id: u64,
+    frame: u64,
+    buffers: Vec<(u64, usize)>,
+}
+
+#[derive(Debug, Clone)]
+struct EncoderFact {
+    label: String,
+    state: i64,
+    signposts: String,
+}
+
+#[derive(Debug, Clone, Default)]
+struct FaultFacts {
+    sequence: u64,
+    frame: u64,
+    kind: SiteKind,
+    index: usize,
+    queue: String,
+    domain: String,
+    code: i64,
+    description: String,
+    encoders: Vec<EncoderFact>,
+    trail: Vec<TrailFact>,
+    ring_overflow: u64,
+}
+
+impl Default for SiteKind {
+    fn default() -> Self {
+        Self::Blit
+    }
+}
+
+unsafe fn collect_fault_facts(
+    sequence: u64,
+    frame: u64,
+    kind: SiteKind,
+    index: usize,
+    queue_label: &str,
+    command_buffer: objc::Id,
+) -> FaultFacts {
+    // SAFETY: `[command_buffer error]` returns null or an autoreleased `NSError *`.
+    let error_raw = unsafe { objc::msg_send_id_0(command_buffer, objc::sel(c"error")) };
+    let (domain, code, description) = unsafe { read_error(error_raw) };
+    let encoders = unsafe { read_encoder_infos(error_raw) };
+    let (trail, ring_overflow) = {
+        let recorder = lock_recorder();
+        (recorder.trail_facts(sequence), recorder.ring.overflow)
+    };
+    FaultFacts {
+        sequence,
+        frame,
+        kind,
+        index,
+        queue: queue_label.to_string(),
+        domain,
+        code,
+        description,
+        encoders,
+        trail,
+        ring_overflow,
+    }
+}
+
+unsafe fn read_error(error: objc::Id) -> (String, i64, String) {
+    if error.is_null() {
+        return ("?".to_string(), 0, "no NSError".to_string());
+    }
+    // SAFETY: `error` is a live `NSError`; `domain` returns a live `NSString *`.
+    let domain_raw = unsafe { objc::msg_send_id_0(error, objc::sel(c"domain")) };
+    let domain = unsafe { nsstring(domain_raw) }.unwrap_or_else(|| "?".to_string());
+    // SAFETY: `error` is live; `code` is an `NSInteger`.
+    let code = unsafe { objc::msg_send_u64_0(error, objc::sel(c"code")) } as i64;
+    // SAFETY: `error` is live; `localizedDescription` is sanitised by the caller.
+    let description = unsafe { objc::nserror_message(error) };
+    (domain, code, description)
+}
+
+unsafe fn read_encoder_infos(error: objc::Id) -> Vec<EncoderFact> {
+    if error.is_null() {
+        return Vec::new();
+    }
+    // SAFETY: `error` is live; `userInfo` returns a live `NSDictionary *`.
+    let user_info = unsafe { objc::msg_send_id_0(error, objc::sel(c"userInfo")) };
+    if user_info.is_null() {
+        return Vec::new();
+    }
+    let mut list: objc::Id = std::ptr::null_mut();
+    #[link(name = "Metal", kind = "framework")]
+    unsafe extern "C" {
+        static MTLCommandBufferEncoderInfoErrorKey: *const std::ffi::c_void;
+    }
+    // SAFETY: the constant is exported by the Metal framework; its value is the
+    // `NSString *` key. When unavailable the array is found by shape below.
+    let key = unsafe { MTLCommandBufferEncoderInfoErrorKey };
+    if !key.is_null() {
+        // SAFETY: `user_info` is a live dictionary; `objectForKey:` returns the
+        // array under the Metal key or nil.
+        list = unsafe {
+            objc::msg_send_id_1(user_info, objc::sel(c"objectForKey:"), key as *mut std::ffi::c_void)
+        };
+    }
+    if list.is_null() {
+        // SAFETY: `allValues` returns a live `NSArray *`; the encoder-info array
+        // is the only array of objects exposing `errorState`.
+        let values = unsafe { objc::msg_send_id_0(user_info, objc::sel(c"allValues")) };
+        if values.is_null() {
+            return Vec::new();
+        }
+        // SAFETY: `values` is a live `NSArray *`.
+        let count = unsafe { objc::msg_send_usize_0(values, objc::sel(c"count")) };
+        for position in 0..count.min(MAX_ENCODER_INFOS) {
+            // SAFETY: `position` is in bounds of the live array.
+            let candidate =
+                unsafe { objc::msg_send_id_usize(values, objc::sel(c"objectAtIndex:"), position) };
+            if candidate.is_null() {
+                continue;
+            }
+            // SAFETY: `candidate` is a live Objective-C object.
+            if unsafe { objc::msg_send_responds_to(candidate, objc::sel(c"errorState")) } {
+                list = candidate;
+                break;
+            }
+        }
+    }
+    if list.is_null() {
+        return Vec::new();
+    }
+    // SAFETY: `list` is a live `NSArray *` of `MTLCommandBufferEncoderInfo`.
+    let count = unsafe { objc::msg_send_usize_0(list, objc::sel(c"count")) };
+    let mut infos = Vec::with_capacity(count.min(MAX_ENCODER_INFOS));
+    for position in 0..count.min(MAX_ENCODER_INFOS) {
+        // SAFETY: `position` is in bounds of the live array.
+        let info = unsafe { objc::msg_send_id_usize(list, objc::sel(c"objectAtIndex:"), position) };
+        if info.is_null() {
+            continue;
+        }
+        // SAFETY: `info` is a live `MTLCommandBufferEncoderInfo`.
+        let label_raw = unsafe { objc::msg_send_id_0(info, objc::sel(c"label")) };
+        let label = unsafe { nsstring(label_raw) }.unwrap_or_else(|| "?".to_string());
+        // SAFETY: `info` is live; `errorState` is an `NSInteger`.
+        let state = unsafe { objc::msg_send_u64_0(info, objc::sel(c"errorState")) } as i64;
+        let signposts = unsafe { read_signposts(info) };
+        infos.push(EncoderFact {
+            label,
+            state,
+            signposts,
+        });
+    }
+    infos
+}
+
+unsafe fn read_signposts(info: objc::Id) -> String {
+    // SAFETY: `info` is a live `MTLCommandBufferEncoderInfo`; `debugSignposts`
+    // returns a live `NSArray<NSString *> *`.
+    let array = unsafe { objc::msg_send_id_0(info, objc::sel(c"debugSignposts")) };
+    if array.is_null() {
+        return String::new();
+    }
+    // SAFETY: `array` is live.
+    let count = unsafe { objc::msg_send_usize_0(array, objc::sel(c"count")) };
+    let mut parts = Vec::new();
+    for position in 0..count.min(8) {
+        // SAFETY: `position` is in bounds of the live array.
+        let text = unsafe { objc::msg_send_id_usize(array, objc::sel(c"objectAtIndex:"), position) };
+        if let Some(text) = unsafe { nsstring(text) } {
+            parts.push(text);
+        }
+    }
+    parts.join("|")
+}
+
+unsafe fn nsstring(text: objc::Id) -> Option<String> {
+    if text.is_null() {
+        return None;
+    }
+    // SAFETY: `text` is a live `NSString *`; `UTF8String` returns a NUL-terminated
+    // UTF-8 pointer valid while the autorelease pool lives.
+    let cstr = unsafe { objc::msg_send_cstr_0(text, objc::sel(c"UTF8String")) };
+    if cstr.is_null() {
+        return None;
+    }
+    // SAFETY: `cstr` is a valid NUL-terminated C string.
+    Some(unsafe { CStr::from_ptr(cstr) }.to_string_lossy().into_owned())
+}
+
+// ---------------------------------------------------------------------------
+// Line formatting
+// ---------------------------------------------------------------------------
+
+fn follow_up_signature(facts: &FaultFacts) -> String {
+    let faulted = facts
+        .encoders
+        .iter()
+        .find(|encoder| encoder.state == 4)
+        .map(|encoder| sanitize_gpu_reason(&encoder.label))
+        .unwrap_or_else(|| "?".to_string());
+    format!(
+        "{}:{}:{}:{}",
+        sanitize_gpu_reason(&facts.queue),
+        sanitize_gpu_reason(&facts.domain),
+        facts.code,
+        faulted
+    )
+}
+
+fn first_line(facts: &FaultFacts) -> String {
+    let faulted = facts
+        .encoders
+        .iter()
+        .find(|encoder| encoder.state == 4)
+        .map(|encoder| encoder.label.clone());
+    let mut line = format!(
+        "{LINE_PREFIX} first sub={} seq={} frame={} site={}#{} queue={} domain={} code={} desc={}",
+        facts.sequence,
+        facts.sequence,
+        facts.frame,
+        facts.kind.as_str(),
+        facts.index,
+        sanitize_gpu_reason(&facts.queue),
+        sanitize_gpu_reason(&facts.domain),
+        facts.code,
+        sanitize_gpu_reason(&facts.description),
+    );
+    if let Some(faulted) = &faulted {
+        line.push_str(" faulted=");
+        line.push_str(&sanitize_gpu_reason(faulted));
+    }
+    if let Some(trail) = facts
+        .trail
+        .iter()
+        .rev()
+        .find(|entry| faulted.as_deref() == Some(entry.label.as_str()))
+    {
+        line.push_str(&format!(" pipe={}", trail.pipeline_id));
+        if !trail.buffers.is_empty() {
+            line.push_str(" bufs=");
+            for (position, (address, length)) in
+                trail.buffers.iter().take(MAX_FAULTED_BUFFERS).enumerate()
+            {
+                if position > 0 {
+                    line.push(',');
+                }
+                line.push_str(&format!("0x{address:x}@{length}"));
+            }
+        }
+    }
+    line.push_str(&format!(" ring_overflow={}", facts.ring_overflow));
+    line.push_str(" encoders=");
+    if facts.encoders.is_empty() {
+        line.push_str("none");
+    } else {
+        for (position, encoder) in facts.encoders.iter().take(MAX_ENCODER_INFOS).enumerate() {
+            if position > 0 {
+                line.push(';');
+            }
+            line.push_str(&format!(
+                "{}:{}",
+                sanitize_gpu_reason(&encoder.label),
+                error_state_name(encoder.state)
+            ));
+            if !encoder.signposts.is_empty() {
+                line.push(':');
+                line.push_str(&sanitize_gpu_reason(&encoder.signposts));
+            }
+        }
+    }
+    line.push_str(" trail=");
+    let trail_len = facts.trail.len();
+    for (position, entry) in facts
+        .trail
+        .iter()
+        .skip(trail_len.saturating_sub(16))
+        .enumerate()
+    {
+        if position > 0 {
+            line.push(';');
+        }
+        line.push_str(&format!(
+            "{}#{}p{}",
+            entry.kind.as_str(),
+            entry.index,
+            entry.pipeline_id
+        ));
+        if entry.frame != 0 {
+            line.push_str(&format!("@{}", entry.frame));
+        }
+    }
+    truncate_reason(&line, MAX_FAULT_LINE_BYTES)
+}
+
+fn next_line(facts: &FaultFacts, suppressed: u64) -> String {
+    let faulted = facts
+        .encoders
+        .iter()
+        .find(|encoder| encoder.state == 4)
+        .map(|encoder| encoder.label.clone())
+        .unwrap_or_else(|| "?".to_string());
+    let line = format!(
+        "{LINE_PREFIX} next sub={} frame={} site={}#{} queue={} domain={} code={} desc={} faulted={} suppressed={}",
+        facts.sequence,
+        facts.frame,
+        facts.kind.as_str(),
+        facts.index,
+        sanitize_gpu_reason(&facts.queue),
+        sanitize_gpu_reason(&facts.domain),
+        facts.code,
+        sanitize_gpu_reason(&facts.description),
+        sanitize_gpu_reason(&faulted),
+        suppressed,
+    );
+    truncate_reason(&line, MAX_FAULT_LINE_BYTES)
+}
+
+/// Writes the process-end summary. Called from the host transport's `Drop`.
+pub fn finish() {
+    if !armed() {
+        return;
+    }
+    if SUMMARY_DONE.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let (errors, first_frame, first_sequence, signatures, overflow, dropped) = {
+        let recorder = lock_recorder();
+        (
+            recorder.errors,
+            recorder.first_frame,
+            recorder.first_sequence,
+            recorder.signatures.len(),
+            recorder.ring.overflow,
+            recorder.signatures.dropped,
+        )
+    };
+    let descriptor_unavailable = u8::from(DESCRIPTOR_UNAVAILABLE.load(Ordering::Relaxed));
+    let line = format!(
+        "{LINE_PREFIX}_summary errors={errors} first_frame={first_frame} first_seq={first_sequence} signatures={signatures} descriptor_unavailable={descriptor_unavailable} ring_overflow={overflow} lines_dropped={dropped}"
+    );
+    emit(&line);
+}
+
+fn output_path() -> PathBuf {
+    if let Some(directory) = std::env::var_os("VICTORY_METAL_SHARE_DIR") {
+        return PathBuf::from(directory).join("c70_gpu_fault.txt");
+    }
+    let temp = std::env::var_os("TMPDIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    temp.join("c70_gpu_fault.txt")
+}
+
+fn emit(line: &str) {
+    let line = truncate_reason(line, MAX_FAULT_LINE_BYTES);
+    eprintln!("{line}");
+    tracing::error!(target: "victory_metal::gpu_fault", "{line}");
+    let path = output_path();
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    match std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        Ok(mut file) => {
+            use std::io::Write as _;
+            let _ = writeln!(file, "{line}");
+        }
+        Err(_) => {
+            let mut recorder = lock_recorder();
+            recorder.suppressed = recorder.suppressed.saturating_add(1);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Encoder creation
+// ---------------------------------------------------------------------------
+
+fn begin_encoder(
+    command_buffer: objc::Id,
+    kind: SiteKind,
+    index: usize,
+    pipeline_id: u64,
+    create: impl FnOnce() -> objc::Id,
+) -> objc::Id {
+    if !armed() {
+        return create();
+    }
+    let encoder = create();
+    if encoder.is_null() {
+        return encoder;
+    }
+    let label = encoder_label(index, kind, pipeline_id);
+    set_label(encoder, &label);
+    let mut recorder = lock_recorder();
+    let (sequence, frame) = recorder.sequence_for(command_buffer as usize);
+    let mut next_op = recorder.next_op;
+    if let Some(op) = recorder.ring.push(
+        TrailEntry {
+            op: 0,
+            sequence,
+            frame,
+            kind,
+            index,
+            pipeline_id,
+        },
+        &mut next_op,
+    ) {
+        recorder.next_op = next_op;
+        recorder.remember_encoder(encoder as usize, sequence, op);
+    } else {
+        recorder.next_op = next_op;
+    }
+    encoder
+}
+
+/// Creates a compute encoder, labels it and records the op while armed.
+pub fn begin_compute_encoder(
+    command_buffer: objc::Id,
+    index: usize,
+    pipeline_id: u64,
+) -> objc::Id {
+    begin_encoder(command_buffer, SiteKind::Compute, index, pipeline_id, || {
+        // SAFETY: `command_buffer` is live and uncommitted.
+        unsafe { objc::msg_send_id_0(command_buffer, objc::sel(c"computeCommandEncoder")) }
+    })
+}
+
+/// Creates a blit encoder, labels it and records the op while armed.
+pub fn begin_blit_encoder(command_buffer: objc::Id, index: usize, pipeline_id: u64) -> objc::Id {
+    begin_encoder(command_buffer, SiteKind::Blit, index, pipeline_id, || {
+        // SAFETY: `command_buffer` is live and uncommitted.
+        unsafe { objc::msg_send_id_0(command_buffer, objc::sel(c"blitCommandEncoder")) }
+    })
+}
+
+/// Creates a render encoder, labels it and records the op while armed.
+pub fn begin_render_encoder(
+    command_buffer: objc::Id,
+    descriptor: objc::Id,
+    index: usize,
+    pipeline_id: u64,
+) -> objc::Id {
+    begin_encoder(command_buffer, SiteKind::Render, index, pipeline_id, || {
+        // SAFETY: `command_buffer` is live and uncommitted; `descriptor` is a
+        // live `MTLRenderPassDescriptor`.
+        unsafe {
+            objc::msg_send_id_1(
+                command_buffer,
+                objc::sel(c"renderCommandEncoderWithDescriptor:"),
+                descriptor,
+            )
+        }
+    })
+}
+
+/// Records up to [`MAX_FAULTED_BUFFERS`] bound buffers for the active encoder.
+///
+/// Called from the buffer-binding FFI helpers; a no-op while disarmed.
+pub fn note_buffer_binding(encoder: objc::Id, buffer: objc::Id) {
+    if !armed() || encoder.is_null() || buffer.is_null() {
+        return;
+    }
+    // SAFETY: `buffer` is a live `MTLBuffer`; both properties are immutable.
+    let gpu_address = unsafe { objc::msg_send_u64_0(buffer, objc::sel(c"gpuAddress")) };
+    // SAFETY: `buffer` is live; `length` is an immutable `NSUInteger`.
+    let length = unsafe { objc::msg_send_usize_0(buffer, objc::sel(c"length")) };
+    if gpu_address == 0 || length == 0 {
+        return;
+    }
+    lock_recorder().note_binding(
+        encoder as usize,
+        BufferBinding {
+            gpu_address,
+            length,
+        },
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Hardware probe (integration-test seam)
+// ---------------------------------------------------------------------------
+
+/// Result of one hardware probe run.
+#[doc(hidden)]
+#[derive(Debug, Clone, Default)]
+pub struct HardwareProbe {
+    /// `MTLCommandBuffer.status` of the deliberately faulting submission.
+    pub fault_status: usize,
+    /// `MTLCommandBuffer.status` of the control submission on a second queue.
+    pub control_status: usize,
+    /// Bytes already present in the output file before the probe ran.
+    pub output_len_before: u64,
+    /// Bytes present after the probe ran.
+    pub output_len_after: u64,
+}
+
+/// Runs one hardware probe on fresh queues, never the transport queue.
+///
+/// With the gate armed, a labelled command buffer is created with
+/// `retainedReferences = NO`, a compute encoder reads one shared buffer, and the
+/// caller's reference to that buffer is dropped before commit. Metal reports
+/// `MTLCommandBufferErrorInvalidResource` (code 9), the first real
+/// `MTLCommandBufferStatusError` the recorder can capture without wedging the
+/// GPU. A second command buffer on a second queue copies a valid 64x64 region
+/// afterwards, proving the completion wiring neither swallows completions nor
+/// misattributes them. With the gate disarmed the same probe uses the ordinary
+/// retaining command buffer and completes, so it is the negative control.
+#[doc(hidden)]
+pub fn run_hardware_probe() -> Option<HardwareProbe> {
+    let _pool = objc::AutoreleasePool::new();
+    let device = objc::create_system_default_device()?;
+    let fault_queue = new_queue(device.as_raw())?;
+    let control_queue = new_queue(device.as_raw())?;
+    label_queue(fault_queue.as_raw(), "probe_fault");
+    label_queue(control_queue.as_raw(), "probe_control");
+    let source = new_texture_2d(device.as_raw(), 64, 64)?;
+    let destination = new_texture_2d(device.as_raw(), 64, 64)?;
+    let source_buffer = new_shared_buffer(device.as_raw(), 16)?;
+    let destination_buffer = new_shared_buffer(device.as_raw(), 16)?;
+    let pipeline = new_compute_pipeline(device.as_raw())?;
+    let output_len_before = file_len();
+
+    // Deliberate fault: an unretained command buffer whose bound buffer is
+    // released before commit.
+    let fault = create_unretained_command_buffer(
+        fault_queue.as_raw(),
+        "probe_fault",
+        SiteKind::Compute,
+        0,
+        4242,
+    );
+    if fault.is_null() {
+        return None;
+    }
+    let encoder = begin_compute_encoder(fault, 0, 0);
+    if encoder.is_null() {
+        return None;
+    }
+    let mut source_owner = Some(source_buffer);
+    // SAFETY: `encoder`, `pipeline` and both buffers are live Metal objects.
+    unsafe {
+        objc::msg_send_void_1(
+            encoder,
+            objc::sel(c"setComputePipelineState:"),
+            pipeline.as_raw(),
+        );
+        objc::msg_send_set_buffer(
+            encoder,
+            source_owner
+                .as_ref()
+                .map_or(std::ptr::null_mut(), |buffer| buffer.as_raw()),
+            0,
+            0,
+        );
+        objc::msg_send_set_buffer(encoder, destination_buffer.as_raw(), 0, 1);
+        objc::msg_send_dispatch_threads(
+            encoder,
+            objc::MTLSize {
+                width: 1,
+                height: 1,
+                depth: 1,
+            },
+            objc::MTLSize {
+                width: 1,
+                height: 1,
+                depth: 1,
+            },
+        );
+        objc::msg_send_void_0(encoder, objc::sel(c"endEncoding"));
+    }
+    // Armed, the command buffer does not hold the resource; dropping the caller
+    // reference here leaves the GPU a deallocated binding. Disarmed, the
+    // ordinary command buffer retained it, so the probe simply completes.
+    drop(source_owner.take());
+    // SAFETY: `fault` is live and uncommitted.
+    unsafe {
+        objc::msg_send_void_0(fault, objc::sel(c"commit"));
+        objc::msg_send_void_0(fault, objc::sel(c"waitUntilCompleted"));
+    }
+    let fault_status = status_of(fault);
+
+    // Control: a valid copy on a second queue, committed after the fault.
+    let control = create_command_buffer(
+        control_queue.as_raw(),
+        "probe_control",
+        SiteKind::Blit,
+        0,
+        4243,
+    );
+    if control.is_null() {
+        return None;
+    }
+    let control_blit = begin_blit_encoder(control, 0, 0);
+    if control_blit.is_null() {
+        return None;
+    }
+    // SAFETY: both textures are live 64x64 RGBA8 and the copied region fits.
+    unsafe {
+        encode_texture_copy(
+            control_blit,
+            source.as_raw(),
+            0,
+            0,
+            64,
+            64,
+            destination.as_raw(),
+            0,
+            0,
+            0,
+            0,
+        );
+        objc::msg_send_void_0(control_blit, objc::sel(c"endEncoding"));
+        objc::msg_send_void_0(control, objc::sel(c"commit"));
+        objc::msg_send_void_0(control, objc::sel(c"waitUntilCompleted"));
+    }
+    let control_status = status_of(control);
+    Some(HardwareProbe {
+        fault_status,
+        control_status,
+        output_len_before,
+        output_len_after: file_len(),
+    })
+}
+
+fn new_queue(device: objc::Id) -> Option<objc::ObjcObject> {
+    // SAFETY: `device` is a live `MTLDevice`; `newCommandQueue` returns +1.
+    let raw = unsafe { objc::msg_send_id_0(device, objc::sel(c"newCommandQueue")) };
+    objc::ObjcObject::from_retained(raw)
+}
+
+fn new_texture_2d(device: objc::Id, width: usize, height: usize) -> Option<objc::ObjcObject> {
+    let class = objc::class(c"MTLTextureDescriptor");
+    if class.is_null() {
+        return None;
+    }
+    // SAFETY: `class` is `MTLTextureDescriptor`; the class method returns an
+    // autoreleased descriptor.
+    let descriptor = unsafe {
+        type Fn = unsafe extern "C" fn(objc::Id, objc::Sel, usize, usize, usize, u8) -> objc::Id;
+        let send: Fn = std::mem::transmute(objc::msg_send_entry());
+        send(
+            class,
+            objc::sel(c"texture2DDescriptorWithPixelFormat:width:height:mipmapped:"),
+            MTL_PIXEL_FORMAT_RGBA8_UNORM,
+            width,
+            height,
+            0,
+        )
+    };
+    if descriptor.is_null() {
+        return None;
+    }
+    // SAFETY: `descriptor` is a live `MTLTextureDescriptor`.
+    unsafe {
+        objc::msg_send_void_usize(descriptor, objc::sel(c"setUsage:"), MTL_TEXTURE_USAGE_SHADER_READ_RENDER_TARGET);
+        objc::msg_send_void_usize(
+            descriptor,
+            objc::sel(c"setStorageMode:"),
+            MTL_TEXTURE_STORAGE_MODE_SHARED,
+        );
+        objc::msg_send_void_usize(descriptor, objc::sel(c"setTextureType:"), MTL_TEXTURE_TYPE_2D);
+    }
+    // SAFETY: `device` is live and `descriptor` is a live texture descriptor.
+    let raw =
+        unsafe { objc::msg_send_id_1(device, objc::sel(c"newTextureWithDescriptor:"), descriptor) };
+    objc::ObjcObject::from_retained(raw)
+}
+
+const PROBE_MSL: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+
+kernel void c70_fault_kernel(device uint *source [[buffer(0)]],
+                             device uint *destination [[buffer(1)]],
+                             uint gid [[thread_position_in_grid]])
+{
+    destination[gid] = source[gid];
+}
+"#;
+
+fn new_shared_buffer(device: objc::Id, len: usize) -> Option<objc::ObjcObject> {
+    new_storage_buffer(
+        device,
+        len,
+        MTL_TEXTURE_STORAGE_MODE_SHARED,
+    )
+}
+
+fn new_storage_buffer(device: objc::Id, len: usize, storage: usize) -> Option<objc::ObjcObject> {
+    // SAFETY: `device` is a live `MTLDevice`; the result is retained (+1).
+    let raw = unsafe { objc::msg_send_new_buffer(device, len, storage) };
+    objc::ObjcObject::from_retained(raw)
+}
+
+fn new_compute_pipeline(device: objc::Id) -> Option<objc::ObjcObject> {
+    let source = objc::nsstring(PROBE_MSL)?;
+    let mut error: objc::Id = std::ptr::null_mut();
+    // SAFETY: `device` is live; a nil options dictionary is accepted and the
+    // error slot receives null or an autoreleased `NSError *`.
+    let library = unsafe {
+        type Fn = unsafe extern "C" fn(objc::Id, objc::Sel, objc::Id, objc::Id, *mut objc::Id) -> objc::Id;
+        let send: Fn = std::mem::transmute(objc::msg_send_entry());
+        send(
+            device,
+            objc::sel(c"newLibraryWithSource:options:error:"),
+            source.as_raw(),
+            std::ptr::null_mut(),
+            &mut error,
+        )
+    };
+    if library.is_null() {
+        return None;
+    }
+    let library = objc::ObjcObject::from_retained(library)?;
+    let name = objc::nsstring("c70_fault_kernel")?;
+    // SAFETY: `library` is live; `newFunctionWithName:` returns null or a
+    // retained `MTLFunction *`.
+    let function =
+        unsafe { objc::msg_send_id_1(library.as_raw(), objc::sel(c"newFunctionWithName:"), name.as_raw()) };
+    let function = objc::ObjcObject::from_retained(function)?;
+    // SAFETY: `device` and `function` are live; the error slot receives null or
+    // an autoreleased `NSError *`.
+    let pipeline = unsafe {
+        type Fn = unsafe extern "C" fn(objc::Id, objc::Sel, objc::Id, *mut objc::Id) -> objc::Id;
+        let send: Fn = std::mem::transmute(objc::msg_send_entry());
+        send(
+            device,
+            objc::sel(c"newComputePipelineStateWithFunction:error:"),
+            function.as_raw(),
+            &mut error,
+        )
+    };
+    objc::ObjcObject::from_retained(pipeline)
+}
+
+fn status_of(command_buffer: objc::Id) -> usize {
+    // SAFETY: `command_buffer` is live and completed.
+    unsafe { objc::msg_send_usize_0(command_buffer, objc::sel(c"status")) }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn encode_texture_copy(
+    encoder: objc::Id,
+    source: objc::Id,
+    source_slice: usize,
+    source_level: usize,
+    width: usize,
+    height: usize,
+    destination: objc::Id,
+    destination_slice: usize,
+    destination_level: usize,
+    destination_x: usize,
+    destination_y: usize,
+) {
+    #[repr(C)]
+    struct Origin {
+        x: usize,
+        y: usize,
+        z: usize,
+    }
+    #[repr(C)]
+    struct Size {
+        width: usize,
+        height: usize,
+        depth: usize,
+    }
+    type Fn = unsafe extern "C" fn(
+        objc::Id,
+        objc::Sel,
+        objc::Id,
+        usize,
+        usize,
+        Origin,
+        Size,
+        objc::Id,
+        usize,
+        usize,
+        Origin,
+    );
+    // SAFETY: `send` matches the selector's documented argument layout.
+    let send: Fn = unsafe { std::mem::transmute(objc::msg_send_entry()) };
+    // SAFETY: caller supplies a live blit encoder and live textures.
+    unsafe {
+        send(
+            encoder,
+            objc::sel(c"copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:"),
+            source,
+            source_slice,
+            source_level,
+            Origin { x: 0, y: 0, z: 0 },
+            Size {
+                width,
+                height,
+                depth: 1,
+            },
+            destination,
+            destination_slice,
+            destination_level,
+            Origin {
+                x: destination_x,
+                y: destination_y,
+                z: 0,
+            },
+        );
+    }
+}
+
+fn file_len() -> u64 {
+    std::fs::metadata(output_path())
+        .map(|metadata| metadata.len())
+        .unwrap_or(0)
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gate_parses_every_documented_form() {
+        assert!(!parse_gate(None));
+        assert!(!parse_gate(Some("")));
+        assert!(!parse_gate(Some("0")));
+        assert!(!parse_gate(Some("junk")));
+        assert!(parse_gate(Some("1")));
+        assert!(parse_gate(Some("true")));
+        assert!(parse_gate(Some("TRUE")));
+        assert!(parse_gate(Some("yes")));
+        assert!(parse_gate(Some("on")));
+    }
+
+    #[test]
+    fn labels_name_the_sequence_and_the_encoder() {
+        assert_eq!(
+            format_command_buffer_label(7, SiteKind::Render, 3, 2700),
+            "sub=7 kind=render #3 frame=2700"
+        );
+        assert_eq!(
+            format_command_buffer_label(0, SiteKind::Blit, 0, 0),
+            "sub=0 kind=blit #0 frame=0"
+        );
+        assert_eq!(encoder_label(2, SiteKind::Compute, 11), "pass=2 kind=compute pipe=11");
+        assert_eq!(encoder_label(0, SiteKind::Present, 0), "pass=0 kind=present pipe=0");
+    }
+
+    #[test]
+    fn ring_enforces_the_per_submission_cap_and_counts_overflow() {
+        let mut ring = TrailRing::new();
+        let mut next_op = 1;
+        for index in 0..(MAX_TRAIL_PER_SUB + 40) {
+            ring.push(
+                TrailEntry {
+                    op: 0,
+                    sequence: 9,
+                    frame: 1,
+                    kind: SiteKind::Compute,
+                    index,
+                    pipeline_id: 0,
+                },
+                &mut next_op,
+            );
+        }
+        assert_eq!(ring.entries.len(), MAX_TRAIL_PER_SUB);
+        assert_eq!(ring.overflow, 40);
+        assert_eq!(ring.entries_for(9).len(), MAX_TRAIL_PER_SUB);
+        assert_eq!(ring.entries_for(9)[0].index, 0);
+    }
+
+    #[test]
+    fn ring_enforces_the_global_cap() {
+        let mut ring = TrailRing::new();
+        let mut next_op = 1;
+        for sequence in 0..((MAX_TRAIL_ENTRIES / MAX_TRAIL_PER_SUB) + 2) {
+            for index in 0..MAX_TRAIL_PER_SUB {
+                ring.push(
+                    TrailEntry {
+                        op: 0,
+                        sequence: sequence as u64,
+                        frame: 1,
+                        kind: SiteKind::Blit,
+                        index,
+                        pipeline_id: 0,
+                    },
+                    &mut next_op,
+                );
+            }
+        }
+        assert!(ring.entries.len() <= MAX_TRAIL_ENTRIES);
+        assert!(ring.overflow > 0);
+    }
+
+    #[test]
+    fn first_latch_is_exactly_once_under_a_concurrent_burst() {
+        let latch = AtomicBool::new(false);
+        let winners = AtomicU64::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..16 {
+                scope.spawn(|| {
+                    if latch_first(&latch) {
+                        winners.fetch_add(1, Ordering::SeqCst);
+                    }
+                });
+            }
+        });
+        assert_eq!(winners.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn signatures_dedupe_and_stop_at_the_cap() {
+        let mut set = SignatureSet::default();
+        assert!(set.insert("a".to_string()));
+        assert!(!set.insert("a".to_string()));
+        for index in 0..(MAX_SIGNATURES + 4) {
+            set.insert(format!("sig-{index}"));
+        }
+        assert_eq!(set.len(), MAX_SIGNATURES);
+        assert_eq!(set.dropped, 5);
+    }
+
+    #[test]
+    fn encoder_info_states_name_faulted_explicitly() {
+        let infos = vec![
+            ("pass=0 kind=compute pipe=4".to_string(), 1),
+            ("pass=1 kind=render pipe=0".to_string(), 4),
+        ];
+        let facts: Vec<EncoderFact> = infos
+            .into_iter()
+            .map(|(label, state)| EncoderFact {
+                label,
+                state,
+                signposts: String::new(),
+            })
+            .collect();
+        let fault = &facts[1];
+        assert_eq!(error_state_name(fault.state), "Faulted");
+        assert_eq!(
+            error_state_name(0),
+            "Unknown"
+        );
+        assert_eq!(error_state_name(1), "Completed");
+        assert_eq!(error_state_name(2), "Affected");
+        assert_eq!(error_state_name(3), "Pending");
+        let line = first_line(&FaultFacts {
+            sequence: 5,
+            frame: 2700,
+            kind: SiteKind::Compute,
+            index: 1,
+            queue: "transport".to_string(),
+            domain: "MTLCommandBufferErrorDomain".to_string(),
+            code: 1,
+            description: "GPU fault".to_string(),
+            encoders: facts,
+            trail: Vec::new(),
+            ring_overflow: 0,
+        });
+        assert!(line.starts_with("gpu_fault first "));
+        assert!(line.contains("faulted=pass=1 kind=render pipe=0"));
+        assert!(line.contains("encoders=pass=0 kind=compute pipe=4:Completed"));
+        assert!(line.contains("pass=1 kind=render pipe=0:Faulted"));
+    }
+
+    #[test]
+    fn four_kib_error_text_is_bounded() {
+        let text = "x".repeat(4096);
+        let bounded = sanitize_gpu_reason(&text);
+        assert!(bounded.len() <= crate::macos::device::MAX_GPU_REASON_BYTES);
+        let line = truncate_reason(&format!("gpu_fault first desc={bounded}"), MAX_FAULT_LINE_BYTES);
+        assert!(line.len() <= MAX_FAULT_LINE_BYTES);
+    }
+
+    #[test]
+    fn faulted_trail_reports_pipeline_and_buffers() {
+        let facts = FaultFacts {
+            sequence: 3,
+            frame: 9,
+            kind: SiteKind::Render,
+            index: 2,
+            queue: "transport".to_string(),
+            domain: "MTLCommandBufferErrorDomain".to_string(),
+            code: 1,
+            description: "GPU fault".to_string(),
+            encoders: vec![EncoderFact {
+                label: "pass=2 kind=render pipe=77".to_string(),
+                state: 4,
+                signposts: "draw".to_string(),
+            }],
+            trail: vec![TrailFact {
+                label: "pass=2 kind=render pipe=77".to_string(),
+                kind: SiteKind::Render,
+                index: 2,
+                pipeline_id: 77,
+                frame: 9,
+                buffers: vec![(0xdead_0000, 4096)],
+            }],
+            ring_overflow: 2,
+        };
+        let line = first_line(&facts);
+        assert!(line.contains("pipe=77"));
+        assert!(line.contains("bufs=0xdead0000@4096"));
+        assert!(line.contains("ring_overflow=2"));
+    }
+}

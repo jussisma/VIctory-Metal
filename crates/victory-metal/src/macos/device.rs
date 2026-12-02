@@ -156,7 +156,7 @@ pub(crate) fn sanitize_gpu_reason(text: &str) -> String {
 
 /// Truncates `text` to at most `max` bytes on a UTF-8 boundary, with an ASCII
 /// marker when anything was dropped.
-fn truncate_reason(text: &str, max: usize) -> String {
+pub(crate) fn truncate_reason(text: &str, max: usize) -> String {
     if text.len() <= max {
         return text.to_string();
     }
@@ -564,15 +564,22 @@ fn read_back_render_target(
         MetalError::InternalError("readback MTLBuffer allocation returned null".to_string())
     })?;
     // SAFETY: `queue_raw()` is a valid `MTLCommandQueue`; the command buffer is
-    // autoreleased and lives for this pool.
-    let cb = unsafe { objc::msg_send_id_0(transport.queue_raw(), objc::sel(c"commandBuffer")) };
+    // autoreleased and lives for this pool. The fault recorder labels it (and
+    // attaches its completion handler) only while armed.
+    let cb = crate::macos::gpu_fault::create_command_buffer(
+        transport.queue_raw(),
+        "transport",
+        crate::macos::gpu_fault::SiteKind::Blit,
+        0,
+        0,
+    );
     if cb.is_null() {
         return Err(MetalError::InternalError(
             "readback command buffer is null".to_string(),
         ));
     }
     // SAFETY: `cb` is a live uncommitted command buffer.
-    let enc = unsafe { objc::msg_send_id_0(cb, objc::sel(c"blitCommandEncoder")) };
+    let enc = crate::macos::gpu_fault::begin_blit_encoder(cb, 0, 0);
     if enc.is_null() {
         return Err(MetalError::InternalError(
             "readback blit encoder is null".to_string(),
@@ -1417,6 +1424,7 @@ impl DirectMetalTransport {
         let queue = ObjcObject::from_retained(queue_raw).ok_or_else(|| {
             MetalError::InternalError("MTLDevice.newCommandQueue returned null".to_string())
         })?;
+        crate::macos::gpu_fault::label_queue(queue.as_raw(), "transport");
 
         let info = query_device_info(&device);
 
@@ -2805,7 +2813,11 @@ impl DirectMetalTransport {
             return Ok(());
         }
         // SAFETY: `cb` is a live uncommitted command buffer.
-        let enc = unsafe { objc::msg_send_id_0(cb, objc::sel(c"computeCommandEncoder")) };
+        let enc = crate::macos::gpu_fault::begin_compute_encoder(
+            cb,
+            stats.compute_encoders as usize,
+            0,
+        );
         if enc.is_null() {
             return Err(MetalError::InternalError(
                 "MTLCommandBuffer.computeCommandEncoder returned null".to_string(),
@@ -4214,17 +4226,25 @@ impl DirectMetalTransport {
         }
 
         // SAFETY: `self.queue` is a valid `MTLCommandQueue`; the returned command
-        // buffer is autoreleased and stays alive for this pool's lifetime.
-        let cb = unsafe { objc::msg_send_id_0(self.queue.as_raw(), objc::sel(c"commandBuffer")) };
+        // buffer is autoreleased and stays alive for this pool's lifetime. The
+        // fault recorder labels it and attaches its handler only while armed.
+        let cb = crate::macos::gpu_fault::create_command_buffer(
+            self.queue.as_raw(),
+            "transport",
+            crate::macos::gpu_fault::SiteKind::Compute,
+            0,
+            0,
+        );
         if cb.is_null() {
             return Err(MetalError::InternalError(
                 "MTLCommandQueue.commandBuffer returned null".to_string(),
             ));
         }
 
-        for dispatch in &prepared {
+        for (dispatch_index, dispatch) in prepared.iter().enumerate() {
             // SAFETY: `cb` is a valid uncommitted `MTLCommandBuffer`.
-            let enc = unsafe { objc::msg_send_id_0(cb, objc::sel(c"computeCommandEncoder")) };
+            let enc =
+                crate::macos::gpu_fault::begin_compute_encoder(cb, dispatch_index, 0);
             if enc.is_null() {
                 return Err(MetalError::InternalError(
                     "MTLCommandBuffer.computeCommandEncoder returned null".to_string(),
@@ -4488,14 +4508,20 @@ impl DirectMetalTransport {
         msc::write_uav_address(arguments_bytes, request.layout, device_address)?;
 
         // SAFETY: `self.queue` is a valid `MTLCommandQueue`; returns an autoreleased command buffer.
-        let cb = unsafe { objc::msg_send_id_0(self.queue.as_raw(), objc::sel(c"commandBuffer")) };
+        let cb = crate::macos::gpu_fault::create_command_buffer(
+            self.queue.as_raw(),
+            "transport",
+            crate::macos::gpu_fault::SiteKind::Compute,
+            0,
+            0,
+        );
         if cb.is_null() {
             return Err(MetalError::InternalError(
                 "MTLCommandQueue.commandBuffer returned null".to_string(),
             ));
         }
         // SAFETY: `cb` is a valid uncommitted `MTLCommandBuffer`.
-        let enc = unsafe { objc::msg_send_id_0(cb, objc::sel(c"computeCommandEncoder")) };
+        let enc = crate::macos::gpu_fault::begin_compute_encoder(cb, 0, 0);
         if enc.is_null() {
             return Err(MetalError::InternalError(
                 "MTLCommandBuffer.computeCommandEncoder returned null".to_string(),
@@ -20538,14 +20564,20 @@ impl DirectMetalTransport {
         })?;
         // SAFETY: `queue_raw()` is a valid `MTLCommandQueue`; the command buffer
         // is autoreleased and lives for this pool.
-        let cb = unsafe { objc::msg_send_id_0(self.queue_raw(), objc::sel(c"commandBuffer")) };
+        let cb = crate::macos::gpu_fault::create_command_buffer(
+            self.queue_raw(),
+            "transport",
+            crate::macos::gpu_fault::SiteKind::Blit,
+            0,
+            0,
+        );
         if cb.is_null() {
             return Err(MetalError::InternalError(
                 "readback command buffer is null".to_string(),
             ));
         }
         // SAFETY: `cb` is a live uncommitted command buffer.
-        let enc = unsafe { objc::msg_send_id_0(cb, objc::sel(c"blitCommandEncoder")) };
+        let enc = crate::macos::gpu_fault::begin_blit_encoder(cb, 0, 0);
         if enc.is_null() {
             return Err(MetalError::InternalError(
                 "readback blit encoder is null".to_string(),
@@ -20970,9 +21002,31 @@ impl DirectMetalTransport {
         MetalError,
     > {
         let _pool = AutoreleasePool::new();
+        let site_kind = segments
+            .iter()
+            .find_map(|segment| match segment {
+                PreparedSegment::Compute(ops) if !ops.is_empty() => {
+                    Some(crate::macos::gpu_fault::SiteKind::Compute)
+                }
+                PreparedSegment::Render { passes, .. } if !passes.is_empty() => {
+                    Some(crate::macos::gpu_fault::SiteKind::Render)
+                }
+                PreparedSegment::Blit(ops) if !ops.is_empty() => {
+                    Some(crate::macos::gpu_fault::SiteKind::Blit)
+                }
+                _ => None,
+            })
+            .unwrap_or(crate::macos::gpu_fault::SiteKind::Compute);
         // SAFETY: `queue_raw()` is a valid `MTLCommandQueue`; the command buffer
-        // is autoreleased and stays alive for this pool.
-        let cb = unsafe { objc::msg_send_id_0(self.queue_raw(), objc::sel(c"commandBuffer")) };
+        // is autoreleased and stays alive for this pool. The fault recorder
+        // labels it and attaches its handler only while armed.
+        let cb = crate::macos::gpu_fault::create_command_buffer(
+            self.queue_raw(),
+            "transport",
+            site_kind,
+            0,
+            0,
+        );
         if cb.is_null() {
             return Err(MetalError::InternalError(
                 "MTLCommandQueue.commandBuffer returned null".to_string(),
@@ -21003,9 +21057,13 @@ impl DirectMetalTransport {
         for segment in segments {
             match segment {
                 PreparedSegment::Compute(ops) => {
+                    let encoder_index = stats.compute_encoders as usize;
                     // SAFETY: `cb` is a live uncommitted command buffer.
-                    let enc =
-                        unsafe { objc::msg_send_id_0(cb, objc::sel(c"computeCommandEncoder")) };
+                    let enc = crate::macos::gpu_fault::begin_compute_encoder(
+                        cb,
+                        encoder_index,
+                        0,
+                    );
                     if enc.is_null() {
                         return Err(MetalError::InternalError(
                             "MTLCommandBuffer.computeCommandEncoder returned null".to_string(),
@@ -21776,9 +21834,13 @@ impl DirectMetalTransport {
                     }
                 }
                 PreparedSegment::Blit(ops) => {
+                    let encoder_index = stats.blit_encoders as usize;
                     // SAFETY: `cb` is a live uncommitted command buffer.
-                    let mut enc =
-                        unsafe { objc::msg_send_id_0(cb, objc::sel(c"blitCommandEncoder")) };
+                    let mut enc = crate::macos::gpu_fault::begin_blit_encoder(
+                        cb,
+                        encoder_index,
+                        0,
+                    );
                     if enc.is_null() {
                         return Err(MetalError::InternalError(
                             "MTLCommandBuffer.blitCommandEncoder returned null".to_string(),
@@ -21875,9 +21937,11 @@ impl DirectMetalTransport {
                                 stats.render_encoders += 1;
                                 // SAFETY: `cb` is the live uncommitted command
                                 // buffer used for every segment.
-                                enc = unsafe {
-                                    objc::msg_send_id_0(cb, objc::sel(c"blitCommandEncoder"))
-                                };
+                                enc = crate::macos::gpu_fault::begin_blit_encoder(
+                                    cb,
+                                    stats.blit_encoders as usize,
+                                    0,
+                                );
                                 if enc.is_null() {
                                     return Err(MetalError::InternalError(
                                         "MTLCommandBuffer.blitCommandEncoder returned null"
@@ -21939,6 +22003,7 @@ impl Drop for DirectMetalTransport {
     /// handler can still reference freed memory.
     fn drop(&mut self) {
         let _ = self.wait_for_gpu();
+        crate::macos::gpu_fault::finish();
     }
 }
 
@@ -22762,8 +22827,11 @@ impl DirectMetalTransport {
                 Some(encoder) => encoder,
                 None => {
                     // SAFETY: `cb` is a live uncommitted command buffer.
-                    let encoder =
-                        unsafe { objc::msg_send_id_0(cb, objc::sel(c"blitCommandEncoder")) };
+                    let encoder = crate::macos::gpu_fault::begin_blit_encoder(
+                        cb,
+                        stats.blit_encoders as usize,
+                        0,
+                    );
                     if encoder.is_null() {
                         return Err(MetalError::InternalError(
                             "MTLCommandBuffer.blitCommandEncoder returned null for a \
@@ -22868,13 +22936,12 @@ fn encode_indirect_render_segment(
     let _pool = AutoreleasePool::new();
     // SAFETY: `cb` is a live uncommitted command buffer and `descriptor` is a
     // live render pass descriptor owned by the prepared segment.
-    let enc = unsafe {
-        objc::msg_send_id_1(
-            cb,
-            objc::sel(c"renderCommandEncoderWithDescriptor:"),
-            descriptor,
-        )
-    };
+    let enc = crate::macos::gpu_fault::begin_render_encoder(
+        cb,
+        descriptor,
+        stats.render_encoders as usize,
+        0,
+    );
     if enc.is_null() {
         return Err(MetalError::InternalError(
             "MTLCommandBuffer.renderCommandEncoderWithDescriptor returned null".to_string(),
@@ -23564,6 +23631,7 @@ unsafe fn msg_send_set_vertex_buffer(enc: objc::Id, buffer: objc::Id, offset: us
             index,
         )
     }
+    crate::macos::gpu_fault::note_buffer_binding(enc, buffer);
 }
 
 /// `-[MTLRenderCommandEncoder setVertexBuffer:offset:attributeStride:atIndex:]`.
@@ -23594,6 +23662,7 @@ unsafe fn msg_send_set_vertex_buffer_attribute_stride(
             index,
         )
     }
+    crate::macos::gpu_fault::note_buffer_binding(enc, buffer);
 }
 
 /// `-[MTLRenderCommandEncoder useResource:usage:stages:]`.
@@ -23640,6 +23709,7 @@ unsafe fn msg_send_set_mesh_buffer(enc: objc::Id, buffer: objc::Id, offset: usiz
             index,
         )
     }
+    crate::macos::gpu_fault::note_buffer_binding(enc, buffer);
 }
 
 /// `-[MTLRenderCommandEncoder setVertex|Fragment|Mesh|ObjectBuffer:offset:atIndex:]`.
@@ -23663,6 +23733,7 @@ unsafe fn msg_send_set_stage_buffer(
         let send: Fn = std::mem::transmute(objc::msg_send_entry());
         send(enc, selector, buffer, offset, index);
     }
+    crate::macos::gpu_fault::note_buffer_binding(enc, buffer);
 }
 
 /// `-[MTLRenderCommandEncoder setVertex|Fragment|Mesh|ObjectBytes:length:atIndex:]`.
@@ -24115,14 +24186,20 @@ impl MetalTransport for DirectMetalTransport {
         let tpg = (threads_per_group as usize).min(pso_max);
 
         // SAFETY: `self.queue` is a valid `MTLCommandQueue`; returns an autoreleased command buffer.
-        let cb = unsafe { objc::msg_send_id_0(self.queue.as_raw(), objc::sel(c"commandBuffer")) };
+        let cb = crate::macos::gpu_fault::create_command_buffer(
+            self.queue.as_raw(),
+            "transport",
+            crate::macos::gpu_fault::SiteKind::Compute,
+            0,
+            0,
+        );
         if cb.is_null() {
             return Err(MetalError::InternalError(
                 "MTLCommandQueue.commandBuffer returned null".to_string(),
             ));
         }
         // SAFETY: `cb` is a valid uncommitted `MTLCommandBuffer`.
-        let enc = unsafe { objc::msg_send_id_0(cb, objc::sel(c"computeCommandEncoder")) };
+        let enc = crate::macos::gpu_fault::begin_compute_encoder(cb, 0, 0);
         if enc.is_null() {
             return Err(MetalError::InternalError(
                 "MTLCommandBuffer.computeCommandEncoder returned null".to_string(),

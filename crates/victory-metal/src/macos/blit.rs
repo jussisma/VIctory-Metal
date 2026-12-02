@@ -1995,13 +1995,8 @@ pub(crate) fn encode_resolve(
 
     // SAFETY: `command_buffer` is live and uncommitted with no open encoder;
     // `descriptor` is live for this pool.
-    let encoder = unsafe {
-        objc::msg_send_id_1(
-            command_buffer,
-            objc::sel(c"renderCommandEncoderWithDescriptor:"),
-            descriptor,
-        )
-    };
+    let encoder =
+        crate::macos::gpu_fault::begin_render_encoder(command_buffer, descriptor, 0, 0);
     if encoder.is_null() {
         return Err(MetalError::InternalError(
             "MTLCommandBuffer.renderCommandEncoderWithDescriptor returned null".to_string(),

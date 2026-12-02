@@ -1138,16 +1138,20 @@ impl DirectMetalTransport {
 
         // SAFETY: `queue_raw()` is a live `MTLCommandQueue`; the command buffer
         // is autoreleased in this pool.
-        let command_buffer =
-            unsafe { objc::msg_send_id_0(self.queue_raw(), objc::sel(c"commandBuffer")) };
+        let command_buffer = crate::macos::gpu_fault::create_command_buffer(
+            self.queue_raw(),
+            "transport",
+            crate::macos::gpu_fault::SiteKind::Blit,
+            0,
+            0,
+        );
         if command_buffer.is_null() {
             return Err(ResourceError::Metal(MetalError::InternalError(
                 "MTLCommandQueue.commandBuffer returned null".to_string(),
             )));
         }
         // SAFETY: `command_buffer` is a live uncommitted command buffer.
-        let encoder =
-            unsafe { objc::msg_send_id_0(command_buffer, objc::sel(c"blitCommandEncoder")) };
+        let encoder = crate::macos::gpu_fault::begin_blit_encoder(command_buffer, 0, 0);
         if encoder.is_null() {
             return Err(ResourceError::Metal(MetalError::InternalError(
                 "MTLCommandBuffer.blitCommandEncoder returned null".to_string(),
