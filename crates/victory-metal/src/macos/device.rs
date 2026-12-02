@@ -5632,6 +5632,7 @@ struct PreparedV3Dispatch {
     pipeline: objc::Id,
     /// Wire pipeline handle this dispatch bound, for fault attribution.
     pipeline_id: u64,
+    shader: Option<u64>,
     grid: PreparedGrid,
     bindings: Vec<BoundRange>,
 }
@@ -5692,6 +5693,7 @@ enum PreparedComputeOp {
         pipeline: objc::Id,
         /// Wire pipeline handle named by the indirect-dispatch command.
         pipeline_id: u64,
+        shader: Option<u64>,
         threads_per_group: MTLSize,
         arguments: indirect::IndirectArguments,
     },
@@ -16582,6 +16584,7 @@ fn validate_scissor(
 struct ResolvedComputePipeline {
     raw: objc::Id,
     thread_limit: u64,
+    shader: Option<u64>,
 }
 
 /// Resolves a compute handle through the legacy map or the content registry.
@@ -16593,6 +16596,7 @@ fn resolve_compute_pipeline(
         return Ok(ResolvedComputePipeline {
             raw: pso.as_raw(),
             thread_limit: pipeline_thread_limit(pso),
+            shader: None,
         });
     }
     note_unknown_site("pipeline:compute");
@@ -16603,6 +16607,13 @@ fn resolve_compute_pipeline(
     Ok(ResolvedComputePipeline {
         raw: entry.raw(),
         thread_limit: limit as u64,
+        shader: crate::macos::gpu_fault::armed().then(|| {
+            u64::from_le_bytes(
+                entry.canonical_digest()[..8]
+                    .try_into()
+                    .expect("digest prefix"),
+            )
+        }),
     })
 }
 
@@ -16808,6 +16819,7 @@ fn prepare_compute_segment(
                 ops.push(PreparedComputeOp::Dispatch(PreparedV3Dispatch {
                     pipeline: pso.raw,
                     pipeline_id: dispatch.pipeline_id,
+                    shader: pso.shader,
                     grid: PreparedGrid::OneD {
                         threads: dispatch.threads as usize,
                         threads_per_group,
@@ -16860,6 +16872,7 @@ fn prepare_compute_segment(
                 ops.push(PreparedComputeOp::Dispatch(PreparedV3Dispatch {
                     pipeline: pso.raw,
                     pipeline_id: dispatch.pipeline_id,
+                    shader: pso.shader,
                     grid: PreparedGrid::ThreeD {
                         group_counts: MTLSize {
                             width: dispatch.group_counts[0] as usize,
@@ -16943,6 +16956,7 @@ fn prepare_compute_segment(
                 ops.push(PreparedComputeOp::DispatchIndirect {
                     pipeline: pso.raw,
                     pipeline_id: dispatch.pipeline_id,
+                    shader: pso.shader,
                     threads_per_group: MTLSize {
                         width: dispatch.threads_per_group[0] as usize,
                         height: dispatch.threads_per_group[1] as usize,
@@ -22229,7 +22243,12 @@ impl DirectMetalTransport {
                                         dispatch.pipeline,
                                     );
                                 }
-                                note_compute_pipeline(enc, dispatch.pipeline_id);
+                                crate::macos::gpu_fault::note_encoder_pipeline(
+                                    enc,
+                                    dispatch.pipeline_id,
+                                    dispatch.shader,
+                                );
+                                capture_encoder_label(enc);
                                 unsafe {
                                     for (buffer, offset, slot) in &dispatch.bindings {
                                         objc::msg_send_set_buffer(enc, *buffer, *offset, *slot);
@@ -22265,6 +22284,7 @@ impl DirectMetalTransport {
                             PreparedComputeOp::DispatchIndirect {
                                 pipeline,
                                 pipeline_id,
+                                shader,
                                 threads_per_group,
                                 arguments,
                             } => {
@@ -22278,7 +22298,12 @@ impl DirectMetalTransport {
                                         *pipeline,
                                     );
                                 }
-                                note_compute_pipeline(enc, *pipeline_id);
+                                crate::macos::gpu_fault::note_encoder_pipeline(
+                                    enc,
+                                    *pipeline_id,
+                                    *shader,
+                                );
+                                capture_encoder_label(enc);
                                 indirect::encode_dispatch_threadgroups(
                                     enc,
                                     *threads_per_group,
