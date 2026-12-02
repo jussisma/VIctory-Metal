@@ -6051,6 +6051,96 @@ fn validate_compute_state(state: &[u8]) -> Result<(), &'static str> {
     }
 }
 
+/// The exact reason a vertex-only graphics state is not a depth-only pipeline.
+///
+/// A D3D12 graphics PSO with no pixel shader cannot write colour: its RTV
+/// formats are inert, so `colour_formats` alone never makes the state
+/// malformed. The state must still name no fragment function the absent pixel
+/// stage cannot provide, no object entry a graphics set cannot carry, and one
+/// depth attachment Metal can compile `fragmentFunction = nil` against.
+///
+/// Returned as `&'static str` so the rejection reason stays a named class; the
+/// numeric shape is published separately by [`note_depth_only_graphics_shape`].
+fn depth_only_graphics_mismatch(state: &PipelineState) -> Option<&'static str> {
+    if state
+        .fragment_entry
+        .as_deref()
+        .is_some_and(|entry| !entry.is_empty())
+    {
+        return Some(
+            "the depth-only graphics pipeline state names a fragment entry but the frame carries \
+             no pixel stage",
+        );
+    }
+    if state.object_entry.is_some() {
+        return Some(
+            "the depth-only graphics pipeline state names an object entry but the frame carries \
+             no object stage",
+        );
+    }
+    if state.depth_format.is_none() {
+        return Some(
+            "the depth-only graphics pipeline state needs one depth attachment format and declares \
+             none",
+        );
+    }
+    // Without the depth/stencil state a real depth pass declares, a colour
+    // format in a pixel-less state is not provably inert. Keep the historical
+    // named refusal rather than silently dropping a possibly meaningful shape.
+    if !state.color_formats.is_empty() && state.depth_stencil.is_none() {
+        return Some(
+            "the depth-only graphics pipeline state declares colour formats but no depth/stencil \
+             state, so the colour shape cannot be proved inert",
+        );
+    }
+    None
+}
+
+/// Publishes the numeric shape of a vertex-only graphics state once per shape.
+///
+/// The title sends two distinct depth-only PSOs; a live boot must say what the
+/// blob actually carries instead of only that it was refused. The line is
+/// bounded to one per distinct `(colour count, depth, fragment, object,
+/// accepted)` shape and at most eight lines per process, so it can never grow
+/// with the frame count. Only host-side enum numbers reach it.
+fn note_depth_only_graphics_shape(
+    state: &PipelineState,
+    stage_count: usize,
+    mismatch: Option<&'static str>,
+) {
+    use std::sync::Mutex;
+    use std::sync::OnceLock;
+    static SEEN: OnceLock<Mutex<Vec<(u8, bool, bool, bool, bool)>>> = OnceLock::new();
+    let key = (
+        u8::try_from(state.color_formats.len()).unwrap_or(u8::MAX),
+        state.depth_format.is_some(),
+        state.fragment_entry.as_deref().is_some_and(|entry| !entry.is_empty()),
+        state.object_entry.is_some(),
+        mismatch.is_none(),
+    );
+    let Ok(mut seen) = SEEN.get_or_init(|| Mutex::new(Vec::new())).lock() else {
+        return;
+    };
+    if seen.contains(&key) || seen.len() >= 8 {
+        return;
+    }
+    seen.push(key);
+    let depth = state
+        .depth_format
+        .map_or("none".to_string(), |format| {
+            format!("{}#{}", format.name(), format.mtl_pixel_format())
+        });
+    eprintln!(
+        "victory-metal-host: depth-only graphics state stages={stage_count} \
+         colors={} depth={depth} fragment={} object={} accepted={} reason={}",
+        state.color_formats.len(),
+        key.2,
+        key.3,
+        mismatch.is_none(),
+        mismatch.unwrap_or("accepted"),
+    );
+}
+
 /// Validates a version 3 request before any file is opened or GPU work exists.
 fn validate_pipeline_v3(request: &PipelineRequestV3, state: &[u8]) -> Result<(), &'static str> {
     let mut seen = Vec::with_capacity(request.stages.len());
@@ -6101,17 +6191,10 @@ fn validate_pipeline_v3(request: &PipelineRequestV3, state: &[u8]) -> Result<(),
                 }
                 let state = PipelineState::decode_for(state, RegistryPipelineStage::Graphics)
                     .map_err(|_| "the graphics pipeline state is not a valid VPS1 blob")?;
-                if state
-                    .fragment_entry
-                    .as_deref()
-                    .is_some_and(|entry| !entry.is_empty())
-                    || !state.color_formats.is_empty()
-                    || state.depth_format.is_none()
-                    || state.object_entry.is_some()
-                {
-                    return Err(
-                        "the depth-only graphics pipeline state does not match the vertex stage",
-                    );
+                let mismatch = depth_only_graphics_mismatch(&state);
+                note_depth_only_graphics_shape(&state, stage_count, mismatch);
+                if let Some(reason) = mismatch {
+                    return Err(reason);
                 }
             } else {
                 if stage_count != 2
@@ -6232,14 +6315,9 @@ fn validate_pipeline_v2(request: &PipelineRequestV2) -> Result<PipelineAbi, ()> 
                 let state =
                     PipelineState::decode_for(&request.state, RegistryPipelineStage::Graphics)
                         .map_err(|_| ())?;
-                if state
-                    .fragment_entry
-                    .as_deref()
-                    .is_some_and(|entry| !entry.is_empty())
-                    || !state.color_formats.is_empty()
-                    || state.depth_format.is_none()
-                    || state.object_entry.is_some()
-                {
+                let mismatch = depth_only_graphics_mismatch(&state);
+                note_depth_only_graphics_shape(&state, stage_count, mismatch);
+                if mismatch.is_some() {
                     return Err(());
                 }
             } else {
@@ -6980,6 +7058,30 @@ mod tests {
     const ALLOCATION_ID: u64 = 1;
     const BYTES: usize = 65_536;
     const PIPELINE_ID: u64 = 7;
+
+    /// A complete depth/stencil state, the evidence a live depth-only PSO
+    /// always carries.
+    fn depth_stencil_state() -> crate::wire_v3::DepthStencilState {
+        use crate::wire_v3::{
+            CompareFunction, DepthStencilState, StencilFaceState, StencilOperation,
+        };
+        let face = StencilFaceState {
+            fail: StencilOperation::Keep,
+            depth_fail: StencilOperation::Keep,
+            pass: StencilOperation::Keep,
+            func: CompareFunction::Always,
+            read_mask: 0xff,
+            write_mask: 0xff,
+        };
+        DepthStencilState {
+            depth_enable: true,
+            depth_write: true,
+            depth_func: CompareFunction::Less,
+            stencil_enable: false,
+            front: face,
+            back: face,
+        }
+    }
 
     /// One transport envelope on a test peer.
     fn send(stream: &mut TcpStream, kind: u8, payload: &[u8]) {
@@ -10938,9 +11040,10 @@ exit 0
         assert!(error.contains("threadgroup record is malformed"), "{error}");
     }
 
-    /// A lone vertex stage with a depth format and no colour attachment is the
-    /// legal depth-only graphics shape; a colour format or a missing depth
-    /// format keeps the version 3 frame refused by name.
+    /// The vertex-only depth-only graphics rule: a depth attachment is
+    /// required, stale colour formats and blend are inert without a pixel
+    /// stage, and a fragment/object entry the stage set cannot supply stays a
+    /// named refusal.
     #[test]
     fn validate_pipeline_v3_accepts_a_depth_only_graphics_state() {
         let file = stage_name(b"vertex-depth-only");
@@ -10958,26 +11061,81 @@ exit 0
         };
         let mut state = PipelineState::default();
         state.depth_format = Some(TextureFormat::Depth32Float);
+        state.depth_stencil = Some(depth_stencil_state());
         let encoded = state.encode(RegistryPipelineStage::Graphics);
         assert!(
             validate_pipeline_v3(&request(&encoded), &encoded).is_ok(),
             "a lone vertex stage with a depth format is a depth-only graphics pipeline"
         );
 
-        // A colour format with no pixel stage is never silently depth-only.
-        let mut colour = state.clone();
-        colour.color_formats = vec![TextureFormat::Rgba8Unorm];
-        let colour_state = colour.encode(RegistryPipelineStage::Graphics);
-        let error = validate_pipeline_v3(&request(&colour_state), &colour_state)
-            .expect_err("a colour format with no pixel stage stays refused");
-        assert!(error.contains("depth-only graphics pipeline"), "{error}");
+        // The live shape: RTV formats the guest left in a PSO that has no pixel
+        // stage, beside the depth/stencil state a real depth pass declares.
+        // They are inert (D3D12 cannot write colour without a fragment shader)
+        // and must not refuse the pipeline.
+        let mut stale_colour = state.clone();
+        stale_colour.color_formats = vec![TextureFormat::Rgba8Unorm, TextureFormat::Rgba8Unorm];
+        let stale_state = stale_colour.encode(RegistryPipelineStage::Graphics);
+        assert!(
+            validate_pipeline_v3(&request(&stale_state), &stale_state).is_ok(),
+            "stale colour formats with no pixel stage are inert"
+        );
+
+        // Without the depth/stencil evidence, a colour format in a pixel-less
+        // state is not provably inert and keeps the named refusal.
+        let mut unproved_colour = state.clone();
+        unproved_colour.color_formats = vec![TextureFormat::Rgba8Unorm];
+        unproved_colour.depth_stencil = None;
+        let unproved_state = unproved_colour.encode(RegistryPipelineStage::Graphics);
+        let error = validate_pipeline_v3(&request(&unproved_state), &unproved_state)
+            .expect_err("a colour shape without depth/stencil evidence stays refused");
+        assert!(
+            error.contains("colour shape cannot be proved inert"),
+            "{error}"
+        );
+
+        // Blend is equally inert without a colour attachment.
+        let mut blended = stale_colour.clone();
+        blended.blend = Some(crate::wire_v3::BlendState {
+            independent_blend: false,
+            alpha_to_coverage: false,
+            attachments: vec![crate::wire_v3::BlendAttachment {
+                enable: true,
+                src_color: crate::wire_v3::BlendFactor::One,
+                dst_color: crate::wire_v3::BlendFactor::Zero,
+                color_op: crate::wire_v3::BlendOperation::Add,
+                src_alpha: crate::wire_v3::BlendFactor::One,
+                dst_alpha: crate::wire_v3::BlendFactor::Zero,
+                alpha_op: crate::wire_v3::BlendOperation::Add,
+                write_mask: 0xf,
+            }],
+        });
+        let blend_state = blended.encode(RegistryPipelineStage::Graphics);
+        assert!(
+            validate_pipeline_v3(&request(&blend_state), &blend_state).is_ok(),
+            "blend state is inert without a fragment stage"
+        );
+
+        // A fragment entry the vertex-only frame cannot supply is malformed.
+        let mut fragment = state.clone();
+        fragment.fragment_entry = Some("ps_main".to_string());
+        let fragment_state = fragment.encode(RegistryPipelineStage::Graphics);
+        let error = validate_pipeline_v3(&request(&fragment_state), &fragment_state)
+            .expect_err("a fragment entry with no pixel stage stays refused");
+        assert!(error.contains("names a fragment entry"), "{error}");
+
+        // A graphics state cannot name an object entry either.
+        let mut object = state.clone();
+        object.object_entry = Some("as_main".to_string());
+        let object_state = object.encode(RegistryPipelineStage::Graphics);
+        let error = validate_pipeline_v3(&request(&object_state), &object_state)
+            .expect_err("an object entry in a graphics state stays refused");
+        assert!(error.contains("names an object entry"), "{error}");
 
         // A lone vertex with no depth format has no attachment at all.
         let no_depth = PipelineState::default().encode(RegistryPipelineStage::Graphics);
-        assert!(
-            validate_pipeline_v3(&request(&no_depth), &no_depth).is_err(),
-            "a vertex-only state with no depth attachment is refused"
-        );
+        let error = validate_pipeline_v3(&request(&no_depth), &no_depth)
+            .expect_err("a vertex-only state with no depth attachment is refused");
+        assert!(error.contains("needs one depth attachment"), "{error}");
     }
 
     /// A rejected reply always carries a non-empty bounded reason, even when the

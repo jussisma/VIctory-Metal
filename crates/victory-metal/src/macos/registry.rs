@@ -4591,24 +4591,37 @@ fn require_entries(state: &PipelineState, stage: PipelineStage) -> Result<(), Re
                 "a depth-only mesh pipeline has no colour attachment to blend",
             ),
         };
-        if !state.color_formats.is_empty() {
-            return Err(RegistryError::InvalidState(colour_why));
-        }
         if state.depth_format.is_none() {
             return Err(RegistryError::InvalidState(depth_why));
         }
-        if state.blend.is_some() {
-            return Err(RegistryError::InvalidState(blend_why));
+        // A graphics state with no pixel stage cannot write colour: D3D12's
+        // `RTVFormats`/blend description is inert for it. The guest may still
+        // carry the formats it would have used (a depth prepass PSO built from
+        // the same description as a colour PSO), but only when the state also
+        // carries the depth/stencil state a real depth pass declares. Without
+        // that evidence the colour format is not provably stale, so the
+        // historical named refusal stays. A mesh depth-only state keeps its
+        // refusal unconditionally: no live mesh shape has proved stale colour
+        // formats there.
+        let stale_colour = stage == PipelineStage::Graphics && state.depth_stencil.is_some();
+        if stage == PipelineStage::Mesh || !stale_colour {
+            if !state.color_formats.is_empty() {
+                return Err(RegistryError::InvalidState(colour_why));
+            }
+            if state.blend.is_some() {
+                return Err(RegistryError::InvalidState(blend_why));
+            }
         }
     } else if state.color_formats.is_empty() || state.color_formats.len() > 8 {
         return Err(RegistryError::InvalidState(
             "graphics/mesh pipelines need 1..=8 colour formats",
         ));
     }
-    if state
-        .color_formats
-        .iter()
-        .any(|format| !format.is_color_render_target())
+    if !(depth_only && stage == PipelineStage::Graphics)
+        && state
+            .color_formats
+            .iter()
+            .any(|format| !format.is_color_render_target())
     {
         return Err(RegistryError::InvalidState(
             "colour attachments must be colour, non-block-compressed formats",
@@ -4718,6 +4731,13 @@ fn depth_only_pipeline(
     kind: binary_archive::Kind,
     key: binary_archive::Key,
 ) -> Option<Arc<DepthOnlyPipeline>> {
+    // A graphics or mesh state that already has no fragment function is the
+    // depth-only pipeline itself; there is no fragment-preserving variant to
+    // compile. Only a state with a fragment stage (a colour PSO) needs the
+    // separate depth-only variant that keeps discard/resource writes.
+    if state.fragment_entry.as_deref().is_none_or(str::is_empty) {
+        return None;
+    }
     if state.depth_format.is_none() || state.color_formats.is_empty() {
         return None;
     }
@@ -5513,38 +5533,59 @@ fn set_attachment_formats(
             "pipeline descriptor colorAttachments is nil".to_string(),
         )));
     }
-    for (index, format) in state.color_formats.iter().enumerate() {
-        let (pixel_format, _) = attachment_pixel_format(*format)?;
-        let attachment = unsafe {
-            objc::msg_send_id_usize(attachments, objc::sel(c"objectAtIndexedSubscript:"), index)
-        };
-        if attachment.is_null() {
-            return Err(RegistryError::Metal(MetalError::InternalError(
-                "colour attachment descriptor is nil".to_string(),
-            )));
-        }
-        unsafe {
-            objc::msg_send_void_usize(attachment, objc::sel(c"setPixelFormat:"), pixel_format);
-            // Blending is pipeline state in Metal. The shared
-            // (`IndependentBlendEnable = FALSE`) form applies entry 0 to every
-            // target, exactly like D3D12. `apply_blend_attachment` is the one
-            // D3D12 -> MTLBlendFactor/Operation/mask mapping (macos::state).
-            if let Some(blend) = state.blend.as_ref() {
-                let entry = if blend.independent_blend {
-                    blend.attachments.get(index)
-                } else {
-                    blend.attachments.first()
-                };
-                if let Some(entry) = entry {
-                    crate::macos::state::apply_blend_attachment(attachment, pixel_format, entry)?;
+    // A depth-only pipeline has no fragment function, so it cannot write a
+    // colour attachment. A guest PSO may carry the colour formats it would have
+    // used in a colour variant; those are inert here and must not reach Metal's
+    // descriptor, or the compile fails with "fragment function is nil".
+    let depth_only = state
+        .fragment_entry
+        .as_deref()
+        .is_none_or(str::is_empty)
+        && state.depth_format.is_some();
+    if !depth_only {
+        for (index, format) in state.color_formats.iter().enumerate() {
+            let (pixel_format, _) = attachment_pixel_format(*format)?;
+            let attachment = unsafe {
+                objc::msg_send_id_usize(
+                    attachments,
+                    objc::sel(c"objectAtIndexedSubscript:"),
+                    index,
+                )
+            };
+            if attachment.is_null() {
+                return Err(RegistryError::Metal(MetalError::InternalError(
+                    "colour attachment descriptor is nil".to_string(),
+                )));
+            }
+            unsafe {
+                objc::msg_send_void_usize(attachment, objc::sel(c"setPixelFormat:"), pixel_format);
+                // Blending is pipeline state in Metal. The shared
+                // (`IndependentBlendEnable = FALSE`) form applies entry 0 to
+                // every target, exactly like D3D12. `apply_blend_attachment` is
+                // the one D3D12 -> MTLBlendFactor/Operation/mask mapping
+                // (macos::state).
+                if let Some(blend) = state.blend.as_ref() {
+                    let entry = if blend.independent_blend {
+                        blend.attachments.get(index)
+                    } else {
+                        blend.attachments.first()
+                    };
+                    if let Some(entry) = entry {
+                        crate::macos::state::apply_blend_attachment(
+                            attachment,
+                            pixel_format,
+                            entry,
+                        )?;
+                    }
                 }
             }
         }
     }
-    if state
-        .blend
-        .as_ref()
-        .is_some_and(|blend| blend.alpha_to_coverage)
+    if !depth_only
+        && state
+            .blend
+            .as_ref()
+            .is_some_and(|blend| blend.alpha_to_coverage)
     {
         unsafe {
             objc::msg_send_void_u8(descriptor, objc::sel(c"setAlphaToCoverageEnabled:"), 1);
@@ -6012,8 +6053,9 @@ mod tests {
         require_entries(&depth_only_graphics, PipelineStage::Graphics)
             .expect("a depth-only graphics pipeline is valid");
 
-        // A graphics set that declares a colour format but no pixel stage is
-        // still refused by name: it can never silently become depth-only.
+        // A graphics state with no fragment stage and no depth attachment has
+        // nothing to render into: it stays a named refusal even when it carries
+        // a (then inert) colour format.
         let graphics = PipelineState {
             color_formats: vec![TextureFormat::Rgba8Unorm],
             fragment_entry: None,
@@ -6021,6 +6063,23 @@ mod tests {
         };
         assert!(matches!(
             require_entries(&graphics, PipelineStage::Graphics),
+            Err(RegistryError::InvalidState(why)) if why.contains("depth attachment")
+        ));
+        // Stale RTV formats with the depth/stencil state of a real depth pass
+        // are inert without a pixel stage: the depth-only pipeline must
+        // register and write depth, with no colour attachment in its Metal
+        // descriptor.
+        let mut stale_colour = depth_only_graphics.clone();
+        stale_colour.color_formats = vec![TextureFormat::Rgba8Unorm, TextureFormat::Rgba8Unorm];
+        stale_colour.depth_stencil = Some(test_depth_stencil());
+        require_entries(&stale_colour, PipelineStage::Graphics)
+            .expect("stale colour formats are inert without a pixel stage");
+        // Without that state the colour shape is not provably inert and keeps
+        // the historical named refusal.
+        let mut unproved_colour = depth_only_graphics.clone();
+        unproved_colour.color_formats = vec![TextureFormat::Rgba8Unorm];
+        assert!(matches!(
+            require_entries(&unproved_colour, PipelineStage::Graphics),
             Err(RegistryError::InvalidState(why)) if why.contains("cannot write a colour")
         ));
         // A depth-only graphics pipeline needs its depth attachment.
@@ -6030,11 +6089,19 @@ mod tests {
             require_entries(&no_depth, PipelineStage::Graphics),
             Err(RegistryError::InvalidState(why)) if why.contains("depth attachment")
         ));
-        // No colour attachment means nothing to blend either.
+        // Blend is also inert without a fragment stage once the depth/stencil
+        // state proves the PSO is a real depth pass; it is dropped from the
+        // descriptor rather than refusing a legal depth-only pipeline.
         let mut blended = depth_only_graphics.clone();
+        blended.depth_stencil = Some(test_depth_stencil());
         blended.blend = Some(test_blend(true, BlendFactor::One, BlendFactor::Zero));
+        require_entries(&blended, PipelineStage::Graphics)
+            .expect("blend is inert without a colour attachment");
+        // Without that evidence blend keeps its own refusal.
+        let mut unproved_blend = depth_only_graphics.clone();
+        unproved_blend.blend = Some(test_blend(true, BlendFactor::One, BlendFactor::Zero));
         assert!(matches!(
-            require_entries(&blended, PipelineStage::Graphics),
+            require_entries(&unproved_blend, PipelineStage::Graphics),
             Err(RegistryError::InvalidState(why)) if why.contains("blend")
         ));
         let no_colour = PipelineState {

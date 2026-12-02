@@ -8792,6 +8792,14 @@ fn prepare_copy_plan(
     destination_mtl_format: usize,
     size_command: bool,
 ) -> Result<PreparedBlitOp, MetalError> {
+    // One authority decides a refusal: `classify_copy_or_refuse` counts the
+    // named class and returns before any encoder exists. This builder only sees
+    // an accepted plan; the `Refuse` arm below stays a defensive invariant, not
+    // a second decision point.
+    debug_assert!(
+        !matches!(plan.relation, blit::CopyRelation::Refuse(_)),
+        "a refused copy relation must never reach the blit builder"
+    );
     match plan.relation {
         blit::CopyRelation::Identical if size_command => Ok(PreparedBlitOp::CopyTexture {
             src: source.texture,
@@ -15827,6 +15835,17 @@ fn first_pipeline_color_formats(
             return Some(graphics.color_formats().to_vec());
         }
         if let Ok(entry) = resolve_content_pipeline(state, pipeline_id, PipelineStage::Graphics) {
+            // A vertex-only state declares no writable colour attachment even
+            // if the guest's stale RTV formats are present; it must not steer
+            // the pass descriptor's attachment shape.
+            if entry
+                .state()
+                .fragment_entry
+                .as_deref()
+                .is_none_or(str::is_empty)
+            {
+                return Some(Vec::new());
+            }
             return Some(formats(&entry.state().color_formats));
         }
         None
@@ -16694,6 +16713,15 @@ fn build_render_ops(
                         PipelineStage::Graphics,
                     )?;
                     let declared = entry.state();
+                    // A state with no fragment entry is a depth-only pipeline
+                    // by construction: D3D12 cannot write colour without a
+                    // pixel shader, so any RTV formats it carries are inert.
+                    // Treat its writable colour shape as empty for the
+                    // pipeline/pass compatibility gate.
+                    let declared_depth_only = declared
+                        .fragment_entry
+                        .as_deref()
+                        .is_none_or(str::is_empty);
                     let depth_only = if pass_color_numbers.is_empty() && pass_depth_number != 0
                         && declared.depth_format.is_some_and(|format| {
                             format.mtl_pixel_format() as u32 == pass_depth_number
@@ -16705,7 +16733,7 @@ fn build_render_ops(
                         None
                     };
                     pipeline_color_numbers.clear();
-                    if depth_only.is_none() {
+                    if depth_only.is_none() && !declared_depth_only {
                         pipeline_color_numbers.extend(
                             declared.color_formats.iter()
                                 .map(|format| format.mtl_pixel_format() as u32),
@@ -26779,6 +26807,27 @@ fragment float4 vm_host_fragment(VOut in [[stage_in]]) {
         assert_eq!(
             error.to_string(),
             "invalid argument: a texture copy from a 16-byte texel format to an 8-byte block format is not one texel per block"
+        );
+        // Cycle 63's live pair: the 8-byte `R32G32_UINT` texel (mtl 103) into a
+        // 16-byte `BC3_UNORM` block (mtl 134), 128x128 texels of a 128x128
+        // source level into the whole 512x512 destination level. No blit moves
+        // 8 bytes into a 16-byte block one-for-one, so it is the same named
+        // refusal with both ends named by storage width.
+        let error = super::classify_copy_or_refuse(
+            &wide(103, 128),
+            &wide(134, 512),
+            [128, 128, 1],
+            [0; 3],
+            [0; 3],
+            level(128),
+            level(512),
+            (0, 0),
+            (0, 0),
+        )
+        .expect_err("an 8-byte texel is not one 16-byte block");
+        assert_eq!(
+            error.to_string(),
+            "invalid argument: a texture copy from an 8-byte texel format to a 16-byte block format is not one texel per block"
         );
         // A legal one-texel-per-block pair still resolves: 16-byte texel into a
         // 16-byte block (BC3/BC7) is the recast, not a refusal.
