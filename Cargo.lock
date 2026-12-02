@@ -796,6 +796,7 @@ dependencies = [
  "miniz_oxide",
  "thiserror",
  "tracing",
+ "tracing-subscriber",
  "victory-shader",
 ]
 

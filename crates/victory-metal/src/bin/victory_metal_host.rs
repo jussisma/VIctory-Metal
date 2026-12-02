@@ -216,8 +216,66 @@ fn main() -> ExitCode {
     ExitCode::from(2)
 }
 
+/// Default filter for the host's own subscriber.
+///
+/// Errors only. This layer logs a GPU command-buffer failure, a refusal or an
+/// invariant break at `error!`; anything chattier is opt-in through
+/// `VICTORY_LOG`, exactly like [`victory_core::logging`] does for the other
+/// binaries. A boot runs ~114,000 submissions, so a per-submission `info!`
+/// default would cost more than it reports.
+#[cfg(target_os = "macos")]
+const TELEMETRY_DEFAULT_FILTER: &str = "error";
+
+/// The filter this process installs, from `VICTORY_LOG` then `RUST_LOG`.
+///
+/// An unset, empty or unparsable value falls back to
+/// [`TELEMETRY_DEFAULT_FILTER`]: a typo in the environment must not be able to
+/// silence the diagnostics that explain a failed boot.
+#[cfg(target_os = "macos")]
+fn telemetry_filter_from(
+    victory_log: Option<&str>,
+    rust_log: Option<&str>,
+) -> tracing_subscriber::EnvFilter {
+    let configured = victory_log
+        .filter(|value| !value.trim().is_empty())
+        .or(rust_log.filter(|value| !value.trim().is_empty()));
+    match configured {
+        Some(value) => tracing_subscriber::EnvFilter::try_new(value)
+            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(TELEMETRY_DEFAULT_FILTER)),
+        None => tracing_subscriber::EnvFilter::new(TELEMETRY_DEFAULT_FILTER),
+    }
+}
+
+/// Installs the process-wide tracing subscriber.
+///
+/// Cycle 70: this crate is the only one that never installed one, so every
+/// `tracing::error!` it emits — the asynchronous command-buffer failure record
+/// included — was written into nothing and a real boot could not name the
+/// command buffer that failed. `try_init` is used so a caller that already
+/// installed a subscriber (a test harness, an embedding app) keeps its own; the
+/// result is deliberately ignored.
+#[cfg(target_os = "macos")]
+fn init_telemetry() {
+    use tracing_subscriber::layer::SubscriberExt as _;
+    use tracing_subscriber::util::SubscriberInitExt as _;
+
+    let filter = telemetry_filter_from(
+        env::var("VICTORY_LOG").ok().as_deref(),
+        env::var("RUST_LOG").ok().as_deref(),
+    );
+    let _ = tracing_subscriber::registry()
+        .with(filter)
+        .with(
+            tracing_subscriber::fmt::layer()
+                .with_target(true)
+                .with_writer(io::stderr),
+        )
+        .try_init();
+}
+
 #[cfg(target_os = "macos")]
 fn main() -> ExitCode {
+    init_telemetry();
     match parse_args() {
         Ok(None) => {
             print!("{USAGE}");
@@ -3819,5 +3877,35 @@ mod state_trace_json_tests {
         }
         assert!(!enabled_from(None));
         assert_eq!(STATE_TRACE_ENV, "VICTORY_METAL_STATE_TRACE");
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod telemetry_tests {
+    use super::{TELEMETRY_DEFAULT_FILTER, telemetry_filter_from};
+
+    /// The default is `error` and nothing can silently widen or silence it.
+    #[test]
+    fn an_absent_or_broken_filter_falls_back_to_errors() {
+        assert_eq!(TELEMETRY_DEFAULT_FILTER, "error");
+        for absent in [telemetry_filter_from(None, None), telemetry_filter_from(Some("  "), None)] {
+            assert_eq!(absent.to_string(), TELEMETRY_DEFAULT_FILTER);
+        }
+        // An unparsable directive must not silence the diagnostics that explain
+        // a failed boot, so it falls back to the same default.
+        let broken = telemetry_filter_from(Some("victory_metal==%%%"), None);
+        assert_eq!(broken.to_string(), TELEMETRY_DEFAULT_FILTER);
+    }
+
+    /// `VICTORY_LOG` wins over `RUST_LOG`, and a valid directive is kept.
+    #[test]
+    fn victory_log_overrides_rust_log_and_is_preserved() {
+        let chosen = telemetry_filter_from(Some("victory_metal=debug"), Some("warn"));
+        assert_eq!(chosen.to_string(), "victory_metal=debug");
+        let fallback = telemetry_filter_from(None, Some("victory_metal=warn"));
+        assert_eq!(fallback.to_string(), "victory_metal=warn");
+        // An empty `VICTORY_LOG` is not a directive: `RUST_LOG` is used instead.
+        let empty = telemetry_filter_from(Some(""), Some("debug"));
+        assert_eq!(empty.to_string(), "debug");
     }
 }

@@ -23,6 +23,14 @@ victory-shader = { path = "../victory-shader" }
 [lints]
 workspace = true
 
+# The ARM64 host binary installs the one tracing subscriber this layer needs
+# (`crates/victory-metal/src/bin/victory_metal_host.rs::init_telemetry`). It is
+# macOS-only on purpose: `victory-metal` is also linked by the Win64 guest
+# through `victory-gpu`, and the guest must not gain a logging dependency it
+# never uses.
+[target.'cfg(target_os = "macos")'.dependencies]
+tracing-subscriber.workspace = true
+
 [dev-dependencies]
 # Cycle 42 fixture: packs the synthetic console program the way the console
 # container stores it (zlib inside `XBCH` inside `XDAT`).
