@@ -1170,6 +1170,12 @@ pub(crate) fn encode_rect_list_expand(
     let thread_count = threads as usize;
     let threads_per_group = thread_count.min(REWRITE_THREADS_PER_GROUP).max(1);
     let slots = kernel.slots();
+    // A cached indirect kernel has no registry pipeline id; name its stable
+    // entry identity so a fault still attributes the lowering.
+    crate::macos::gpu_fault::note_encoder_shader(
+        enc,
+        crate::macos::gpu_fault::shader_id(kernel.entry()),
+    );
     // SAFETY: `enc` is a live compute encoder; every buffer is live for the
     // encoder's lifetime, the guest ranges were validated when they were
     // resolved, and `config` is a plain `repr(C)` block Metal copies.
@@ -1258,6 +1264,12 @@ pub(crate) fn encode_rect_list_rewrite(
     let records = input.max_count as usize;
     let threads_per_group = records.min(REWRITE_THREADS_PER_GROUP).max(1);
     let capacity = MAX_INDIRECT_RECTS;
+    // The rewrite kernel is a cached indirect pipeline with no registry id;
+    // its stable entry identity is the attributable lowering.
+    crate::macos::gpu_fault::note_encoder_shader(
+        enc,
+        crate::macos::gpu_fault::shader_id(RECT_LIST_REWRITE_ENTRY),
+    );
     // SAFETY: `enc` is a live compute encoder, both host buffers are owned by
     // the caller for the encoder's lifetime, and the guest argument buffer was
     // range-validated against the registry when it was resolved.

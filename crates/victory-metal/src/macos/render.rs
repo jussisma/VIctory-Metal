@@ -2735,6 +2735,9 @@ impl<'a> RenderEncoder<'a> {
                 objc::msg_send_void_1(self.enc, objc::sel(c"setDepthStencilState:"), depth_state);
             }
         }
+        // Attribute the pipeline to this encoder now that it is actually bound;
+        // the label created at encoder creation cannot know it yet.
+        crate::macos::gpu_fault::note_encoder_pipeline(self.enc, pipeline_id, None);
         if let Some(pass) = self.state_trace.as_mut() {
             if depth_state.is_some() {
                 pass.note_depth(state_trace::DepthBind::Explicit);

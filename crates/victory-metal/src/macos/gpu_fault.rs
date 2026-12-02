@@ -37,7 +37,12 @@ pub const LINE_PREFIX: &str = "gpu_fault";
 /// Upper bound on one emitted fault line.
 pub const MAX_FAULT_LINE_BYTES: usize = 2048;
 /// Hard cap on the global encode trail.
-pub const MAX_TRAIL_ENTRIES: usize = 16_384;
+///
+/// A pinned boot at ~99k encoded ops overflowed the previous 16k rows, so the
+/// ring now holds 32k. At roughly 64 bytes per row that is a ~2 MiB budget,
+/// charged only while the recorder is armed. Anything past the cap is counted
+/// and summarised by the overflow aggregate row rather than silently lost.
+pub const MAX_TRAIL_ENTRIES: usize = 32_768;
 /// Hard cap on trail entries for one submission.
 pub const MAX_TRAIL_PER_SUB: usize = 512;
 /// Hard cap on encoder-info entries reported from one `NSError`.
@@ -211,6 +216,9 @@ struct TrailEntry {
     kind: SiteKind,
     index: usize,
     pipeline_id: u64,
+    /// Stable shader identity, or `0` when unknown. Pipeline ids are 1-based,
+    /// so zero is the reserved "not recorded" value in both fields.
+    shader: u64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -223,6 +231,34 @@ struct BufferBinding {
 struct EncoderTrail {
     sequence: u64,
     op: u64,
+    pipeline_id: u64,
+    shader: u64,
+}
+
+/// The most recent row the ring could not keep, folded into one bounded row.
+///
+/// The encode trail can overflow a long boot, but a fault must still be
+/// attributable: this names how many rows were omitted and the last op (kind,
+/// index, pipeline, shader) the ring attempted to keep.
+#[derive(Debug, Clone, Copy)]
+struct OverflowFact {
+    dropped: u64,
+    kind: SiteKind,
+    index: usize,
+    pipeline_id: u64,
+    shader: u64,
+}
+
+impl Default for OverflowFact {
+    fn default() -> Self {
+        Self {
+            dropped: 0,
+            kind: SiteKind::Blit,
+            index: 0,
+            pipeline_id: 0,
+            shader: 0,
+        }
+    }
 }
 
 /// Pure ring used by the recorder and the unit tests.
@@ -231,6 +267,7 @@ struct TrailRing {
     entries: VecDeque<TrailEntry>,
     per_submission: HashMap<u64, usize>,
     overflow: u64,
+    overflow_last: Option<OverflowFact>,
 }
 
 impl TrailRing {
@@ -238,10 +275,21 @@ impl TrailRing {
         Self::default()
     }
 
+    /// Folds one omitted row into the bounded overflow aggregate.
+    fn record_overflow(&mut self, entry: &TrailEntry) {
+        self.overflow = self.overflow.saturating_add(1);
+        let aggregate = self.overflow_last.get_or_insert_with(OverflowFact::default);
+        aggregate.dropped = aggregate.dropped.saturating_add(1);
+        aggregate.kind = entry.kind;
+        aggregate.index = entry.index;
+        aggregate.pipeline_id = entry.pipeline_id;
+        aggregate.shader = entry.shader;
+    }
+
     /// Appends one op, enforcing both the per-submission and global caps.
     fn push(&mut self, mut entry: TrailEntry, next_op: &mut u64) -> Option<u64> {
         if self.per_submission.get(&entry.sequence).copied().unwrap_or(0) >= MAX_TRAIL_PER_SUB {
-            self.overflow = self.overflow.saturating_add(1);
+            self.record_overflow(&entry);
             return None;
         }
         if self.entries.len() >= MAX_TRAIL_ENTRIES {
@@ -250,7 +298,7 @@ impl TrailRing {
             {
                 *old_count = old_count.saturating_sub(1);
             }
-            self.overflow = self.overflow.saturating_add(1);
+            self.record_overflow(&entry);
         }
         let count = self.per_submission.entry(entry.sequence).or_insert(0);
         *count = count.saturating_add(1);
@@ -260,12 +308,41 @@ impl TrailRing {
         Some(entry.op)
     }
 
+    /// The row stored for `op`, if it is still inside the ring.
+    fn entry(&self, op: u64) -> Option<&TrailEntry> {
+        self.entries.iter().rev().find(|entry| entry.op == op)
+    }
+
+    /// Replaces the pipeline/shader identity of the row stored for `op`.
+    ///
+    /// Returns `false` when the row has already been evicted; the caller still
+    /// keeps the live encoder record and its Metal label.
+    fn set_identity(&mut self, op: u64, pipeline_id: u64, shader: u64) -> bool {
+        for entry in self.entries.iter_mut().rev() {
+            if entry.op == op {
+                entry.pipeline_id = pipeline_id;
+                entry.shader = shader;
+                return true;
+            }
+            // Ops increase monotonically, so once a row is older than the
+            // target the target is gone.
+            if entry.op < op {
+                break;
+            }
+        }
+        false
+    }
+
     fn entries_for(&self, sequence: u64) -> Vec<TrailEntry> {
         self.entries
             .iter()
             .filter(|entry| entry.sequence == sequence)
             .cloned()
             .collect()
+    }
+
+    fn overflow_fact(&self) -> Option<OverflowFact> {
+        self.overflow_last
     }
 }
 
@@ -358,13 +435,96 @@ impl Recorder {
             .unwrap_or((0, 0))
     }
 
-    fn remember_encoder(&mut self, raw: usize, sequence: u64, op: u64) {
+    fn remember_encoder(
+        &mut self,
+        raw: usize,
+        sequence: u64,
+        op: u64,
+        pipeline_id: u64,
+        shader: u64,
+    ) {
         if self.encoders.len() >= MAX_ENCODERS {
             self.encoders.clear();
             self.bindings.clear();
         }
-        self.encoders.insert(raw, EncoderTrail { sequence, op });
+        self.encoders.insert(
+            raw,
+            EncoderTrail {
+                sequence,
+                op,
+                pipeline_id,
+                shader,
+            },
+        );
         self.bindings.entry(op).or_default();
+    }
+
+    /// Records the pipeline and/or shader an already-created encoder now has.
+    ///
+    /// Returns the new Metal label to install, or `None` when the pointer is
+    /// not a recorder-created encoder or the identity did not change. When the
+    /// encoder already carried a *different* real pipeline id, the previous row
+    /// stays in the trail and the new identity is appended, so the pre-update
+    /// evidence is never rewritten.
+    fn update_encoder_identity(
+        &mut self,
+        raw: usize,
+        pipeline: Option<u64>,
+        shader: Option<u64>,
+    ) -> Option<String> {
+        let (sequence, old_op, old_pipeline, old_shader) = {
+            let record = self.encoders.get(&raw)?;
+            (record.sequence, record.op, record.pipeline_id, record.shader)
+        };
+        let new_pipeline = pipeline.unwrap_or(old_pipeline);
+        let new_shader = shader.unwrap_or(old_shader);
+        if new_pipeline == old_pipeline && new_shader == old_shader {
+            return None;
+        }
+        let (kind, index, frame) = self
+            .ring
+            .entry(old_op)
+            .map(|entry| (entry.kind, entry.index, entry.frame))
+            .unwrap_or((SiteKind::Blit, 0, 0));
+        let new_op = if old_pipeline != 0 && new_pipeline != old_pipeline {
+            let mut next_op = self.next_op;
+            let pushed = self.ring.push(
+                TrailEntry {
+                    op: 0,
+                    sequence,
+                    frame,
+                    kind,
+                    index,
+                    pipeline_id: new_pipeline,
+                    shader: new_shader,
+                },
+                &mut next_op,
+            );
+            self.next_op = next_op;
+            match pushed {
+                Some(op) => {
+                    // Buffers bound after this pipeline change belong to the
+                    // new row, so it needs its own binding slot.
+                    self.bindings.entry(op).or_default();
+                    op
+                }
+                None => {
+                    // The ring is full: keep the most recent identity on the
+                    // existing row instead of losing both.
+                    self.ring.set_identity(old_op, new_pipeline, new_shader);
+                    old_op
+                }
+            }
+        } else {
+            self.ring.set_identity(old_op, new_pipeline, new_shader);
+            old_op
+        };
+        if let Some(record) = self.encoders.get_mut(&raw) {
+            record.op = new_op;
+            record.pipeline_id = new_pipeline;
+            record.shader = new_shader;
+        }
+        Some(encoder_label(index, kind, new_pipeline, new_shader))
     }
 
     fn note_binding(&mut self, raw: usize, binding: BufferBinding) {
@@ -398,10 +558,16 @@ impl Recorder {
                     })
                     .unwrap_or_default();
                 TrailFact {
-                    label: encoder_label(entry.index, entry.kind, entry.pipeline_id),
+                    label: encoder_label(
+                        entry.index,
+                        entry.kind,
+                        entry.pipeline_id,
+                        entry.shader,
+                    ),
                     kind: entry.kind,
                     index: entry.index,
                     pipeline_id: entry.pipeline_id,
+                    shader: entry.shader,
                     frame: entry.frame,
                     buffers,
                 }
@@ -429,8 +595,47 @@ fn lock_recorder() -> MutexGuard<'static, Recorder> {
 // Labels
 // ---------------------------------------------------------------------------
 
-fn encoder_label(index: usize, kind: SiteKind, pipeline_id: u64) -> String {
-    format!("pass={index} kind={} pipe={pipeline_id}", kind.as_str())
+/// Renders a pipeline id for a label, never fabricating a real-looking zero.
+///
+/// Registered pipeline ids are 1-based (`next_id` starts at 1), so `0` is the
+/// reserved "unknown" value and is printed as `?`.
+fn pipeline_field(pipeline_id: u64) -> String {
+    if pipeline_id == 0 {
+        "?".to_string()
+    } else {
+        pipeline_id.to_string()
+    }
+}
+
+/// `pass={index} kind={kind} pipe={id} shader={identity}`.
+///
+/// Unknown pipeline/shader identities render as `?`, never as `0`, so a fault
+/// line cannot mistake an unwired site for pipeline zero.
+fn encoder_label(index: usize, kind: SiteKind, pipeline_id: u64, shader: u64) -> String {
+    let mut label = format!(
+        "pass={index} kind={} pipe={}",
+        kind.as_str(),
+        pipeline_field(pipeline_id)
+    );
+    if shader == 0 {
+        label.push_str(" shader=?");
+    } else {
+        label.push_str(&format!(" shader={shader:016x}"));
+    }
+    label
+}
+
+/// Stable FNV-1a identity for one shader entry point.
+///
+/// The hash depends only on the entry name, so the same lowering yields the
+/// same `shader=` value across boots and processes. Allocation-free.
+pub fn shader_id(entry: &str) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in entry.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
 }
 
 /// Sets `-[NSObject setLabel:]` when armed. Shared by queues and command buffers.
@@ -736,6 +941,7 @@ struct TrailFact {
     kind: SiteKind,
     index: usize,
     pipeline_id: u64,
+    shader: u64,
     frame: u64,
     buffers: Vec<(u64, usize)>,
 }
@@ -760,6 +966,7 @@ struct FaultFacts {
     encoders: Vec<EncoderFact>,
     trail: Vec<TrailFact>,
     ring_overflow: u64,
+    overflow: Option<OverflowFact>,
 }
 
 impl Default for SiteKind {
@@ -780,9 +987,13 @@ unsafe fn collect_fault_facts(
     let error_raw = unsafe { objc::msg_send_id_0(command_buffer, objc::sel(c"error")) };
     let (domain, code, description) = unsafe { read_error(error_raw) };
     let encoders = unsafe { read_encoder_infos(error_raw) };
-    let (trail, ring_overflow) = {
+    let (trail, ring_overflow, overflow) = {
         let recorder = lock_recorder();
-        (recorder.trail_facts(sequence), recorder.ring.overflow)
+        (
+            recorder.trail_facts(sequence),
+            recorder.ring.overflow,
+            recorder.ring.overflow_fact(),
+        )
     };
     FaultFacts {
         sequence,
@@ -796,6 +1007,7 @@ unsafe fn collect_fault_facts(
         encoders,
         trail,
         ring_overflow,
+        overflow,
     }
 }
 
@@ -969,7 +1181,12 @@ fn first_line(facts: &FaultFacts) -> String {
         .rev()
         .find(|entry| faulted.as_deref() == Some(entry.label.as_str()))
     {
-        line.push_str(&format!(" pipe={}", trail.pipeline_id));
+        line.push_str(&format!(" pipe={}", pipeline_field(trail.pipeline_id)));
+        if trail.shader == 0 {
+            line.push_str(" shader=?");
+        } else {
+            line.push_str(&format!(" shader={:016x}", trail.shader));
+        }
         if !trail.buffers.is_empty() {
             line.push_str(" bufs=");
             for (position, (address, length)) in
@@ -1004,13 +1221,9 @@ fn first_line(facts: &FaultFacts) -> String {
     }
     line.push_str(" trail=");
     let trail_len = facts.trail.len();
-    for (position, entry) in facts
-        .trail
-        .iter()
-        .skip(trail_len.saturating_sub(16))
-        .enumerate()
-    {
-        if position > 0 {
+    let mut rendered_trail = false;
+    for entry in facts.trail.iter().skip(trail_len.saturating_sub(16)) {
+        if rendered_trail {
             line.push(';');
         }
         line.push_str(&format!(
@@ -1019,8 +1232,27 @@ fn first_line(facts: &FaultFacts) -> String {
             entry.index,
             entry.pipeline_id
         ));
+        if entry.shader != 0 {
+            line.push_str(&format!("s{:016x}", entry.shader));
+        }
         if entry.frame != 0 {
             line.push_str(&format!("@{}", entry.frame));
+        }
+        rendered_trail = true;
+    }
+    if let Some(overflow) = facts.overflow {
+        if rendered_trail {
+            line.push(';');
+        }
+        line.push_str(&format!(
+            "overflow=+{}:last={}#{} pipe={}",
+            overflow.dropped,
+            overflow.kind.as_str(),
+            overflow.index,
+            pipeline_field(overflow.pipeline_id)
+        ));
+        if overflow.shader != 0 {
+            line.push_str(&format!(" shader={:016x}", overflow.shader));
         }
     }
     truncate_reason(&line, MAX_FAULT_LINE_BYTES)
@@ -1057,7 +1289,7 @@ pub fn finish() {
     if SUMMARY_DONE.swap(true, Ordering::AcqRel) {
         return;
     }
-    let (errors, first_frame, first_sequence, signatures, overflow, dropped) = {
+    let (errors, first_frame, first_sequence, signatures, overflow, dropped, overflow_last_pipe) = {
         let recorder = lock_recorder();
         (
             recorder.errors,
@@ -1066,11 +1298,15 @@ pub fn finish() {
             recorder.signatures.len(),
             recorder.ring.overflow,
             recorder.signatures.dropped,
+            recorder
+                .ring
+                .overflow_fact()
+                .map_or_else(|| "?".to_string(), |fact| pipeline_field(fact.pipeline_id)),
         )
     };
     let descriptor_unavailable = u8::from(DESCRIPTOR_UNAVAILABLE.load(Ordering::Relaxed));
     let line = format!(
-        "{LINE_PREFIX}_summary errors={errors} first_frame={first_frame} first_seq={first_sequence} signatures={signatures} descriptor_unavailable={descriptor_unavailable} ring_overflow={overflow} lines_dropped={dropped}"
+        "{LINE_PREFIX}_summary errors={errors} first_frame={first_frame} first_seq={first_sequence} signatures={signatures} descriptor_unavailable={descriptor_unavailable} ring_overflow={overflow} overflow_last_pipe={overflow_last_pipe} lines_dropped={dropped}"
     );
     emit(&line);
 }
@@ -1129,7 +1365,7 @@ fn begin_encoder(
     if encoder.is_null() {
         return encoder;
     }
-    let label = encoder_label(index, kind, pipeline_id);
+    let label = encoder_label(index, kind, pipeline_id, 0);
     set_label(encoder, &label);
     let mut recorder = lock_recorder();
     let (sequence, frame) = recorder.sequence_for(command_buffer as usize);
@@ -1142,11 +1378,12 @@ fn begin_encoder(
             kind,
             index,
             pipeline_id,
+            shader: 0,
         },
         &mut next_op,
     ) {
         recorder.next_op = next_op;
-        recorder.remember_encoder(encoder as usize, sequence, op);
+        recorder.remember_encoder(encoder as usize, sequence, op, pipeline_id, 0);
     } else {
         recorder.next_op = next_op;
     }
@@ -1214,6 +1451,50 @@ pub fn note_buffer_binding(encoder: objc::Id, buffer: objc::Id) {
             length,
         },
     );
+}
+
+/// Records the compute/render pipeline actually bound on a live encoder and
+/// relabels that encoder so a later `gpu_fault` line names it.
+///
+/// Call this immediately after `setComputePipelineState:` /
+/// `setRenderPipelineState:` on an encoder created by [`begin_compute_encoder`]
+/// or [`begin_render_encoder`]. An unknown pointer (not created by a `begin_*`
+/// helper) is ignored silently, never a panic. `shader` is a stable identity
+/// such as [`shader_id`]; `None` leaves an unknown shader as `shader=?`.
+///
+/// Disarmed this is one relaxed atomic load plus one null check: no lock, no
+/// label, no Objective-C call and no allocation. Armed it takes the recorder
+/// lock and allocates one label string only when the identity actually changes.
+pub fn note_encoder_pipeline(encoder: objc::Id, pipeline_id: u64, shader: Option<u64>) {
+    if !armed() || encoder.is_null() {
+        return;
+    }
+    let label = {
+        let mut recorder = lock_recorder();
+        recorder.update_encoder_identity(encoder as usize, Some(pipeline_id), shader)
+    };
+    if let Some(label) = label {
+        set_label(encoder, &label);
+    }
+}
+
+/// Records the shader identity on a live encoder whose pipeline id is not
+/// known (for example a cached indirect kernel), without inventing a pipeline
+/// id.
+///
+/// Same arming, locking and allocation guarantees as
+/// [`note_encoder_pipeline`]. The label becomes `pipe=? shader=<hex>`.
+pub fn note_encoder_shader(encoder: objc::Id, shader: u64) {
+    if !armed() || encoder.is_null() {
+        return;
+    }
+    let label = {
+        let mut recorder = lock_recorder();
+        recorder.update_encoder_identity(encoder as usize, None, Some(shader))
+    };
+    if let Some(label) = label {
+        set_label(encoder, &label);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1359,6 +1640,103 @@ pub fn run_hardware_probe() -> Option<HardwareProbe> {
         control_status,
         output_len_before,
         output_len_after: file_len(),
+    })
+}
+
+/// Result of one successful pipeline-attribution probe.
+#[doc(hidden)]
+#[derive(Debug, Clone, Default)]
+pub struct PipelineAttributionProbe {
+    /// `MTLCommandBuffer.status` of the probe submission.
+    pub status: usize,
+    /// The live `MTLComputeCommandEncoder.label` after the pipeline was noted.
+    pub encoder_label: String,
+    /// Encode-trail labels recorded for the probe submission.
+    pub trail: Vec<String>,
+}
+
+/// Creates a real compute submission, records a known pipeline id on the
+/// already-created encoder, commits and returns the resulting trail.
+///
+/// This is the hardware proof for [`note_encoder_pipeline`]: it names an
+/// encoder that was created with `pipeline_id = 0` exactly like production
+/// sites do, then updates it to `pipeline_id` before dispatch. No fault is
+/// induced, so it is safe with Metal API validation on.
+#[doc(hidden)]
+pub fn run_pipeline_attribution_probe(
+    pipeline_id: u64,
+    shader: Option<u64>,
+) -> Option<PipelineAttributionProbe> {
+    let _pool = objc::AutoreleasePool::new();
+    let device = objc::create_system_default_device()?;
+    let queue = new_queue(device.as_raw())?;
+    label_queue(queue.as_raw(), "c71_probe");
+    let pipeline = new_compute_pipeline(device.as_raw())?;
+    let source = new_shared_buffer(device.as_raw(), 16)?;
+    let destination = new_shared_buffer(device.as_raw(), 16)?;
+    let cb = create_command_buffer(
+        queue.as_raw(),
+        "c71_probe",
+        SiteKind::Compute,
+        0,
+        5151,
+    );
+    if cb.is_null() {
+        return None;
+    }
+    let sequence = lock_recorder().sequence_for(cb as usize).0;
+    let encoder = begin_compute_encoder(cb, 0, 0);
+    if encoder.is_null() {
+        return None;
+    }
+    // The encoder was created with pipeline 0 on purpose; this is the update a
+    // real call site makes right after `setComputePipelineState:`.
+    note_encoder_pipeline(encoder, pipeline_id, shader);
+    // SAFETY: `encoder`, `pipeline` and both buffers are live Metal objects.
+    unsafe {
+        objc::msg_send_void_1(
+            encoder,
+            objc::sel(c"setComputePipelineState:"),
+            pipeline.as_raw(),
+        );
+        objc::msg_send_set_buffer(encoder, source.as_raw(), 0, 0);
+        objc::msg_send_set_buffer(encoder, destination.as_raw(), 0, 1);
+        objc::msg_send_dispatch_threads(
+            encoder,
+            objc::MTLSize {
+                width: 1,
+                height: 1,
+                depth: 1,
+            },
+            objc::MTLSize {
+                width: 1,
+                height: 1,
+                depth: 1,
+            },
+        );
+    }
+    // SAFETY: `encoder` is live and not yet ended.
+    let encoder_label = unsafe { nsstring(objc::msg_send_id_0(encoder, objc::sel(c"label"))) }
+        .unwrap_or_default();
+    // SAFETY: `encoder` is live and `cb` is live and uncommitted.
+    unsafe {
+        objc::msg_send_void_0(encoder, objc::sel(c"endEncoding"));
+        objc::msg_send_void_0(cb, objc::sel(c"commit"));
+        objc::msg_send_void_0(cb, objc::sel(c"waitUntilCompleted"));
+    }
+    let status = status_of(cb);
+    let trail = {
+        let recorder = lock_recorder();
+        recorder
+            .trail_facts(sequence)
+            .into_iter()
+            .map(|fact| fact.label)
+            .collect()
+    };
+    Some(PipelineAttributionProbe {
+        status,
+        encoder_label,
+        trail,
     })
 }
 
@@ -1582,8 +1960,193 @@ mod tests {
             format_command_buffer_label(0, SiteKind::Blit, 0, 0),
             "sub=0 kind=blit #0 frame=0"
         );
-        assert_eq!(encoder_label(2, SiteKind::Compute, 11), "pass=2 kind=compute pipe=11");
-        assert_eq!(encoder_label(0, SiteKind::Present, 0), "pass=0 kind=present pipe=0");
+        assert_eq!(
+            encoder_label(2, SiteKind::Compute, 11, 0),
+            "pass=2 kind=compute pipe=11 shader=?"
+        );
+        // Unknown identities are explicit, never a real-looking zero.
+        assert_eq!(
+            encoder_label(0, SiteKind::Present, 0, 0),
+            "pass=0 kind=present pipe=? shader=?"
+        );
+    }
+
+    #[test]
+    fn encoder_label_names_a_known_shader_identity() {
+        assert_eq!(
+            encoder_label(4, SiteKind::Compute, 42, 0xabc),
+            "pass=4 kind=compute pipe=42 shader=0000000000000abc"
+        );
+        // The same entry name always hashes to the same identity.
+        assert_eq!(shader_id("c70_fault_kernel"), shader_id("c70_fault_kernel"));
+        assert_ne!(shader_id("a"), shader_id("b"));
+        assert_ne!(shader_id("c70_fault_kernel"), 0);
+    }
+
+    #[test]
+    fn label_updated_after_creation_names_the_real_pipeline() {
+        let mut recorder = Recorder::new();
+        let mut next_op = recorder.next_op;
+        let op = recorder
+            .ring
+            .push(
+                TrailEntry {
+                    op: 0,
+                    sequence: 5,
+                    frame: 1,
+                    kind: SiteKind::Compute,
+                    index: 0,
+                    pipeline_id: 0,
+                    shader: 0,
+                },
+                &mut next_op,
+            )
+            .expect("first row fits");
+        recorder.next_op = next_op;
+        recorder.remember_encoder(0x1000, 5, op, 0, 0);
+
+        let label = recorder
+            .update_encoder_identity(0x1000, Some(42), Some(0xabc))
+            .expect("registered encoder updates");
+        assert_eq!(label, "pass=0 kind=compute pipe=42 shader=0000000000000abc");
+        let facts = recorder.trail_facts(5);
+        assert_eq!(facts.len(), 1);
+        assert_eq!(facts[0].label, label);
+        assert_eq!(facts[0].pipeline_id, 42);
+        assert_eq!(facts[0].shader, 0xabc);
+
+        // A second real pipeline keeps the pre-update identity in the trail.
+        let second = recorder
+            .update_encoder_identity(0x1000, Some(77), None)
+            .expect("pipeline change updates");
+        assert_eq!(second, "pass=0 kind=compute pipe=77 shader=0000000000000abc");
+        let facts = recorder.trail_facts(5);
+        assert_eq!(facts.len(), 2, "old identity must survive: {facts:?}");
+        assert!(facts[0].label.contains("pipe=42"), "{facts:?}");
+        assert!(facts[1].label.contains("pipe=77"), "{facts:?}");
+    }
+
+    #[test]
+    fn unknown_encoder_and_unknown_shader_are_explicit() {
+        let mut recorder = Recorder::new();
+        // A pointer that was never registered by `begin_*_encoder` is ignored.
+        assert_eq!(recorder.update_encoder_identity(0xdead, Some(9), None), None);
+        assert_eq!(
+            encoder_label(0, SiteKind::Compute, 0, 0),
+            "pass=0 kind=compute pipe=? shader=?"
+        );
+        assert_eq!(pipeline_field(0), "?");
+        assert_eq!(pipeline_field(9), "9");
+    }
+
+    #[test]
+    fn affected_encoder_names_its_pipeline_not_zero() {
+        let label = encoder_label(3, SiteKind::Compute, 42, shader_id("c70_fault_kernel"));
+        let facts = FaultFacts {
+            sequence: 4889,
+            frame: 2700,
+            kind: SiteKind::Compute,
+            index: 0,
+            queue: "transport".to_string(),
+            domain: "MTLCommandBufferErrorDomain".to_string(),
+            code: 2,
+            description: "Caused GPU Hang Error".to_string(),
+            encoders: vec![
+                EncoderFact {
+                    label: encoder_label(0, SiteKind::Compute, 7, 0),
+                    state: 1,
+                    signposts: String::new(),
+                },
+                EncoderFact {
+                    label: label.clone(),
+                    state: 2,
+                    signposts: String::new(),
+                },
+            ],
+            trail: vec![TrailFact {
+                label,
+                kind: SiteKind::Compute,
+                index: 3,
+                pipeline_id: 42,
+                shader: shader_id("c70_fault_kernel"),
+                frame: 2700,
+                buffers: Vec::new(),
+            }],
+            ring_overflow: 0,
+            overflow: None,
+        };
+        let line = first_line(&facts);
+        assert!(
+            line.contains("pipe=42 shader=") && line.contains(":Affected"),
+            "{line}"
+        );
+        assert!(
+            !line.contains("pipe=0"),
+            "affected encoder must not read as pipeline zero: {line}"
+        );
+        // The trail row carries the same identity.
+        assert!(line.contains("compute#3p42"), "{line}");
+    }
+
+    #[test]
+    fn overflow_aggregate_names_omitted_rows_and_keeps_the_first_fault() {
+        let mut recorder = Recorder::new();
+        let mut next_op = recorder.next_op;
+        for index in 0..MAX_TRAIL_PER_SUB {
+            recorder.ring.push(
+                TrailEntry {
+                    op: 0,
+                    sequence: 1,
+                    frame: 1,
+                    kind: SiteKind::Compute,
+                    index,
+                    pipeline_id: 7,
+                    shader: 0,
+                },
+                &mut next_op,
+            );
+        }
+        for index in 0..10 {
+            recorder.ring.push(
+                TrailEntry {
+                    op: 0,
+                    sequence: 1,
+                    frame: 1,
+                    kind: SiteKind::Compute,
+                    index: MAX_TRAIL_PER_SUB + index,
+                    pipeline_id: 99,
+                    shader: 0,
+                },
+                &mut next_op,
+            );
+        }
+        recorder.next_op = next_op;
+        let overflow = recorder.ring.overflow_fact().expect("overflow aggregate");
+        assert_eq!(overflow.dropped, 10);
+        assert_eq!(overflow.pipeline_id, 99);
+        let line = first_line(&FaultFacts {
+            sequence: 1,
+            frame: 1,
+            kind: SiteKind::Compute,
+            index: 0,
+            queue: "transport".to_string(),
+            domain: "MTLCommandBufferErrorDomain".to_string(),
+            code: 2,
+            description: "Caused GPU Hang Error".to_string(),
+            encoders: vec![EncoderFact {
+                label: encoder_label(0, SiteKind::Compute, 42, 0),
+                state: 4,
+                signposts: String::new(),
+            }],
+            trail: recorder.trail_facts(1),
+            ring_overflow: recorder.ring.overflow,
+            overflow: recorder.ring.overflow_fact(),
+        });
+        assert!(line.starts_with("gpu_fault first "));
+        assert!(line.contains("overflow=+10:last=compute#"), "{line}");
+        assert!(line.contains("pipe=99"), "last pipeline before overflow: {line}");
+        assert!(line.contains("faulted=pass=0 kind=compute pipe=42"), "{line}");
+        assert!(line.contains("desc=Caused GPU Hang Error"), "{line}");
     }
 
     #[test]
@@ -1599,12 +2162,15 @@ mod tests {
                     kind: SiteKind::Compute,
                     index,
                     pipeline_id: 0,
+                    shader: 0,
                 },
                 &mut next_op,
             );
         }
         assert_eq!(ring.entries.len(), MAX_TRAIL_PER_SUB);
         assert_eq!(ring.overflow, 40);
+        let aggregate = ring.overflow_fact().expect("aggregate");
+        assert_eq!(aggregate.dropped, 40);
         assert_eq!(ring.entries_for(9).len(), MAX_TRAIL_PER_SUB);
         assert_eq!(ring.entries_for(9)[0].index, 0);
     }
@@ -1623,6 +2189,7 @@ mod tests {
                         kind: SiteKind::Blit,
                         index,
                         pipeline_id: 0,
+                        shader: 0,
                     },
                     &mut next_op,
                 );
@@ -1630,6 +2197,7 @@ mod tests {
         }
         assert!(ring.entries.len() <= MAX_TRAIL_ENTRIES);
         assert!(ring.overflow > 0);
+        assert!(ring.overflow_fact().is_some());
     }
 
     #[test]
@@ -1663,8 +2231,8 @@ mod tests {
     #[test]
     fn encoder_info_states_name_faulted_explicitly() {
         let infos = vec![
-            ("pass=0 kind=compute pipe=4".to_string(), 1),
-            ("pass=1 kind=render pipe=0".to_string(), 4),
+            (encoder_label(0, SiteKind::Compute, 4, 0), 1),
+            (encoder_label(1, SiteKind::Render, 0, 0), 4),
         ];
         let facts: Vec<EncoderFact> = infos
             .into_iter()
@@ -1676,10 +2244,7 @@ mod tests {
             .collect();
         let fault = &facts[1];
         assert_eq!(error_state_name(fault.state), "Faulted");
-        assert_eq!(
-            error_state_name(0),
-            "Unknown"
-        );
+        assert_eq!(error_state_name(0), "Unknown");
         assert_eq!(error_state_name(1), "Completed");
         assert_eq!(error_state_name(2), "Affected");
         assert_eq!(error_state_name(3), "Pending");
@@ -1695,11 +2260,18 @@ mod tests {
             encoders: facts,
             trail: Vec::new(),
             ring_overflow: 0,
+            overflow: None,
         });
         assert!(line.starts_with("gpu_fault first "));
-        assert!(line.contains("faulted=pass=1 kind=render pipe=0"));
-        assert!(line.contains("encoders=pass=0 kind=compute pipe=4:Completed"));
-        assert!(line.contains("pass=1 kind=render pipe=0:Faulted"));
+        assert!(
+            line.contains("faulted=pass=1 kind=render pipe=? shader=?"),
+            "{line}"
+        );
+        assert!(line.contains("encoders=pass=0 kind=compute pipe=4"), "{line}");
+        assert!(
+            line.contains("pass=1 kind=render pipe=? shader=?:Faulted"),
+            "{line}"
+        );
     }
 
     #[test]
@@ -1713,6 +2285,7 @@ mod tests {
 
     #[test]
     fn faulted_trail_reports_pipeline_and_buffers() {
+        let label = encoder_label(2, SiteKind::Render, 77, 0);
         let facts = FaultFacts {
             sequence: 3,
             frame: 9,
@@ -1723,23 +2296,26 @@ mod tests {
             code: 1,
             description: "GPU fault".to_string(),
             encoders: vec![EncoderFact {
-                label: "pass=2 kind=render pipe=77".to_string(),
+                label: label.clone(),
                 state: 4,
                 signposts: "draw".to_string(),
             }],
             trail: vec![TrailFact {
-                label: "pass=2 kind=render pipe=77".to_string(),
+                label,
                 kind: SiteKind::Render,
                 index: 2,
                 pipeline_id: 77,
+                shader: 0,
                 frame: 9,
                 buffers: vec![(0xdead_0000, 4096)],
             }],
             ring_overflow: 2,
+            overflow: None,
         };
         let line = first_line(&facts);
-        assert!(line.contains("pipe=77"));
-        assert!(line.contains("bufs=0xdead0000@4096"));
-        assert!(line.contains("ring_overflow=2"));
+        assert!(line.contains("pipe=77"), "{line}");
+        assert!(line.contains("shader=?"), "{line}");
+        assert!(line.contains("bufs=0xdead0000@4096"), "{line}");
+        assert!(line.contains("ring_overflow=2"), "{line}");
     }
 }
