@@ -12,9 +12,11 @@
 //!   buffer.
 //! * `case=rgba32uint-to-bc3unorm` — the other legal pair (16-byte texel into a
 //!   16-byte block) also recasts byte-exactly.
-//! * `case=rg32uint-to-bc3unorm-refused` — the live pair is refused by the
-//!   named `recast-texel-size` class, counted once, and the destination bytes
-//!   are byte-identical to the pattern uploaded before the refused submission.
+//! * `case=rg32uint-to-bc3unorm-dropped` — the live pair is dropped before any
+//!   blit exists, counted once under the named `recast-texel-size` class, the
+//!   submission answers `Ok` (Cycle 69: the D3D12 block-rule mismatch no longer
+//!   fails the command list), and the destination bytes are byte-identical to
+//!   the pattern uploaded before the drop.
 //!
 //! Run serialised under the GPU lock with Metal API Validation:
 //! ```text
@@ -218,7 +220,7 @@ fn accepted_recast(
 }
 
 #[test]
-fn c63_a_texel_into_an_equal_block_recasts_exactly_and_a_double_block_refuses_before_gpu() {
+fn c63_a_texel_into_an_equal_block_recasts_exactly_and_a_double_block_drops_before_gpu() {
     let transport = open_transport();
 
     // 8-byte texel -> 8-byte block: legal one-texel-per-block recast.
@@ -281,22 +283,32 @@ fn c63_a_texel_into_an_equal_block_recasts_exactly_and_a_double_block_refuses_be
 
     reset_copy_trace_for_test();
     let ids = allocations(&[source, destination]);
-    let error = transport
-        .submit_v3(&copy_submission(3, source, destination), &ids)
-        .expect_err("an 8-byte texel cannot be one 16-byte block");
-    assert!(
-        error
-            .to_string()
-            .contains("8-byte texel format to a 16-byte block format"),
-        "the refusal must name the storage widths: {error}"
+    let (reply, stats) = transport
+        .submit_v3_with_stats(&copy_submission(3, source, destination), &ids)
+        .expect(
+            "an 8-byte texel cannot be one 16-byte block, but the pre-encode drop is not a \
+             failed submission",
+        );
+    assert_eq!(
+        reply.status,
+        ReplyStatus::Ok,
+        "the D3D12 block-rule drop answers Ok"
+    );
+    assert_eq!(
+        stats.blit_encoders, 0,
+        "a drop decided before encoding creates no blit encoder"
     );
     assert_eq!(
         last_unknown_id(),
         0,
-        "the refusal is a format/shape class, not an unknown handle"
+        "the drop is a format/shape class, not an unknown handle"
     );
     let paths = copy_path_totals();
     assert_eq!(paths.refused, 1, "the refusal must be counted exactly once");
+    assert_eq!(
+        paths.texel_recast_refused, 1,
+        "the block-rule drop has its own counter"
+    );
     assert_eq!(paths.texel_recast, 0);
     assert_eq!(paths.view_relabel, 0);
     assert!(
@@ -317,11 +329,12 @@ fn c63_a_texel_into_an_equal_block_recasts_exactly_and_a_double_block_refuses_be
     assert_eq!(
         exact_rows(&read, destination_row, destination_rows),
         untouched,
-        "a refused copy must not change one destination byte"
+        "a dropped copy must not change one destination byte"
     );
     eprintln!(
-        "c63copy verdict: case=rg32uint-to-bc3unorm-refused refused=true reason={error} \
-         paths={} destination_untouched=true",
+        "c63copy verdict: case=rg32uint-to-bc3unorm-dropped status=ok \
+         blit_encoders={} paths={} destination_untouched=true",
+        stats.blit_encoders,
         paths.summary()
     );
 }

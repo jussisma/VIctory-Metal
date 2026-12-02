@@ -120,6 +120,11 @@ pub struct CopyPathTotals {
     pub depth_plane: u64,
     /// Refused copy format pairs, every one with a named class.
     pub refused: u64,
+    /// The subset of `refused` that was a `recast-texel-size` pair: one side is
+    /// block-compressed and the other is not, but their storage widths differ,
+    /// so no byte-identical one-texel-per-block move exists. Counted here as
+    /// well so the D3D12 block rule is visible without parsing `classes`.
+    pub texel_recast_refused: u64,
     /// Refusals by named class, bounded to [`COPY_REFUSAL_MAX_CLASSES`].
     pub refusal_classes: Vec<(&'static str, u64)>,
 }
@@ -140,12 +145,13 @@ impl CopyPathTotals {
             .collect::<Vec<_>>()
             .join(",");
         format!(
-            "identical={} view_relabel={} texel_recast={} staged_bytes={} refused={} classes={{{classes}}} depth_plane={}",
+            "identical={} view_relabel={} texel_recast={} staged_bytes={} refused={} texel_recast_refused={} classes={{{classes}}} depth_plane={}",
             self.identical,
             self.view_relabel,
             self.texel_recast,
             self.staged_bytes,
             self.refused,
+            self.texel_recast_refused,
             self.depth_plane
         )
     }
@@ -184,6 +190,9 @@ impl CopyPathTotals {
             }
             CopyRelation::Refuse(reason) => {
                 self.refused = self.refused.saturating_add(1);
+                if reason == CopyRefusal::RecastTexelSize {
+                    self.texel_recast_refused = self.texel_recast_refused.saturating_add(1);
+                }
                 let name = reason.name();
                 match self
                     .refusal_classes
@@ -442,7 +451,10 @@ const MAX_TEXTURE_DIMENSION: u32 = 16_384;
 ///
 /// Every other pair is [`CopyRelation::Refuse`] with a named, counted reason:
 /// no single encoder shape moves those bytes, and a silent no-op would be a
-/// wrong frame rather than a diagnostic.
+/// wrong frame rather than a diagnostic. The submission policy decides whether
+/// a named refusal is a hard error or a counted pre-encode drop; a
+/// `recast-texel-size` pair is the drop because the D3D12 block rule says the
+/// two boxes are not the same shape, so there are no bytes to move.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CopyRelation {
     /// One pixel format on both ends: the plain `copyFromTexture`.
@@ -512,6 +524,14 @@ pub(crate) enum CopyRefusal {
     RecastExtent,
     /// A depth or stencil plane has no byte-identical colour twin to view.
     DepthFormat,
+    /// The bound mip level or array slice does not exist on the live texture.
+    ///
+    /// The guest names a subresource from its own resource view, which may
+    /// carry more mips or layers than the `MTLTexture` the host created. Metal
+    /// rejects such a blit at execution (`destination mip level is out of
+    /// range`), so this is decided against the live `mipmapLevelCount` and
+    /// `arrayLength` before any encoder exists.
+    SubresourceRange,
 }
 
 impl CopyRefusal {
@@ -522,6 +542,7 @@ impl CopyRefusal {
             Self::RecastTexelSize => "recast-texel-size",
             Self::RecastExtent => "recast-extent",
             Self::DepthFormat => "copy-depth-format",
+            Self::SubresourceRange => "copy-subresource-range",
         }
     }
 }
@@ -2370,21 +2391,30 @@ mod tests {
         note_copy_path(CopyRelation::Refuse(CopyRefusal::FormatFamily));
         note_copy_path(CopyRelation::Refuse(CopyRefusal::FormatFamily));
         note_copy_path(CopyRelation::Refuse(CopyRefusal::RecastExtent));
+        note_copy_path(CopyRelation::Refuse(CopyRefusal::RecastTexelSize));
+        note_copy_path(CopyRelation::Refuse(CopyRefusal::SubresourceRange));
         let totals = copy_path_totals();
         assert_eq!(totals.identical, 1);
         assert_eq!(totals.view_relabel, 1);
         assert_eq!(totals.texel_recast, 1);
         assert_eq!(totals.staged_bytes, 1);
         assert_eq!(totals.depth_plane, 1);
-        assert_eq!(totals.refused, 3);
+        assert_eq!(totals.refused, 5);
+        assert_eq!(totals.texel_recast_refused, 1);
         assert_eq!(
             totals.refusal_classes,
-            vec![("copy-format-family", 2), ("recast-extent", 1)]
+            vec![
+                ("copy-format-family", 2),
+                ("recast-extent", 1),
+                ("recast-texel-size", 1),
+                ("copy-subresource-range", 1),
+            ]
         );
         assert_eq!(
             totals.summary(),
-            "identical=1 view_relabel=1 texel_recast=1 staged_bytes=1 refused=3 \
-             classes={copy-format-family:2,recast-extent:1} depth_plane=1"
+            "identical=1 view_relabel=1 texel_recast=1 staged_bytes=1 refused=5 \
+             texel_recast_refused=1 classes={copy-format-family:2,recast-extent:1,\
+recast-texel-size:1,copy-subresource-range:1} depth_plane=1"
         );
         reset_copy_trace();
         assert_eq!(copy_path_totals(), CopyPathTotals::default());

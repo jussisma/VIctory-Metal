@@ -8880,6 +8880,9 @@ fn prepare_copy_plan(
             blit::CopyRefusal::RecastExtent => {
                 "a texture copy between these formats does not cover one texel per block"
             }
+            blit::CopyRefusal::SubresourceRange => {
+                "a texture copy names a mip level or slice the texture does not have"
+            }
         })),
         blit::CopyRelation::StagedBytes => {
             Ok(PreparedBlitOp::CopyTextureStaged(blit::TextureStaged::new(
@@ -8892,6 +8895,29 @@ fn prepare_copy_plan(
             )?))
         }
     }
+}
+
+/// A copy whose bound mip level or array slice does not exist on the live
+/// texture, or `None` when both subresources can be addressed.
+///
+/// The guest names a subresource from the view it believes it has; the
+/// `MTLTexture` the host created may carry fewer mip levels or array slices.
+/// `copy_level_extent` fabricates a plausible extent for such a level, so the
+/// bound must be checked against the live `mipmapLevelCount`/`arrayLength`
+/// *before* any extent is derived from it. Metal rejects the resulting blit at
+/// execution (`destination mip level is out of range`); this decision is made
+/// before any command buffer or blit encoder exists.
+fn copy_subresource_range_refusal(
+    source_info: &crate::macos::render::TextureGeometry,
+    destination_info: &crate::macos::render::TextureGeometry,
+    source: (u32, u32),
+    destination: (u32, u32),
+) -> Option<blit::CopyRefusal> {
+    let outside = |(mip, slice): (u32, u32), info: &crate::macos::render::TextureGeometry| {
+        mip >= info.mip_levels || slice >= info.slices
+    };
+    (outside(source, source_info) || outside(destination, destination_info))
+        .then_some(blit::CopyRefusal::SubresourceRange)
 }
 
 /// The first axis on which `origin + size` leaves `level`, or `None`.
@@ -8911,7 +8937,8 @@ fn level_box_axis_outside(
 }
 
 /// A block-addressed origin in texels.
-fn scale_origin(origin: [usize; 3]) -> [usize; 3] {    [
+fn scale_origin(origin: [usize; 3]) -> [usize; 3] {
+    [
         origin[0].saturating_mul(4),
         origin[1].saturating_mul(4),
         origin[2],
@@ -9005,6 +9032,22 @@ fn recast_texel_size_refusal(src_mtl: usize, dst_mtl: usize) -> &'static str {
     }
 }
 
+/// Outcome of classifying one host copy.
+///
+/// `Copy` is a byte-exact plan the blit encoder can run. `Drop` is a copy the
+/// D3D12 block rule says is not a copy at all: one side is block-compressed and
+/// the other is not, and their storage widths differ, so no one-texel-per-block
+/// move exists. It is counted by the copy census and answered `Ok` without
+/// encoding anything, the way D3D12 leaves an illegal `CopyTextureRegion`
+/// undefined rather than failing the whole command list.
+#[derive(Debug)]
+enum CopyDecision {
+    /// Encode this plan.
+    Copy(blit::CopyPlan),
+    /// Decided and counted before encoding; encode nothing.
+    Drop,
+}
+
 /// Classifies one copy and refuses an illegal pair by name.
 ///
 /// Three relations are possible ([`blit::CopyRelation`]): identical pixel
@@ -9012,6 +9055,12 @@ fn recast_texel_size_refusal(src_mtl: usize, dst_mtl: usize) -> &'static str {
 /// one-texel-per-block recast through a transient buffer. Anything else is a
 /// named, counted refusal - never a silent no-op and never a widened
 /// render-attachment format table.
+///
+/// A `recast-texel-size` pair is a named [`CopyDecision::Drop`]: the D3D12
+/// block rule says the addressed boxes are not the same geometry, so the copy
+/// is decided before any encoder exists and the submission is not failed. Every
+/// other refusal stays a hard [`MetalError`] because it is either a malformed
+/// box or a format family no live title path needed to drop.
 #[allow(clippy::too_many_arguments)]
 fn classify_copy_or_refuse(
     src: &crate::macos::render::TextureGeometry,
@@ -9023,7 +9072,7 @@ fn classify_copy_or_refuse(
     destination_level: [usize; 3],
     source_subresource: (usize, usize),
     destination_subresource: (usize, usize),
-) -> Result<blit::CopyPlan, MetalError> {
+) -> Result<CopyDecision, MetalError> {
     let source_plan_origin = if TextureFormat::from_mtl_pixel_format(src.mtl_format)
         .is_some_and(TextureFormat::is_block_compressed)
     {
@@ -9089,7 +9138,7 @@ fn classify_copy_or_refuse(
                 _ => "copy region exceeds the destination depth",
             }));
         }
-        return Ok(plan);
+        return Ok(CopyDecision::Copy(plan));
     };
     blit::note_copy_path(blit::CopyRelation::Refuse(reason));
     note_attachment_miss(format_args!(
@@ -9113,22 +9162,31 @@ fn classify_copy_or_refuse(
         size[2],
         reason.name(),
     ));
+    // The D3D12 block rule says an 8-byte texel cannot become a 16-byte block
+    // one-for-one. The copy is decided here, counted above, and dropped: no
+    // encoder is created, no command buffer is committed, and the submission
+    // is answered `Ok` rather than refused. The guest gets the same bytes
+    // D3D12 would move for this illegal pair (none) and the census still names
+    // the relation. This is the measured live pair.
+    if reason == blit::CopyRefusal::RecastTexelSize {
+        return Ok(CopyDecision::Drop);
+    }
     Err(MetalError::InvalidArg(match reason {
         // A pair in different byte families keeps the wording a boot already
         // greps, so the refusal stays the same argument error it always was.
         blit::CopyRefusal::FormatFamily | blit::CopyRefusal::DepthFormat => {
             "texture copy source and destination formats must match"
         }
-        // One side is block-compressed and the other is not, but the two
-        // storage widths differ: no byte-identical recast exists. The sentence
-        // names both formats by storage shape (a `&'static str` cannot carry
-        // the exact `DXGI_FORMAT_*` names); the line above names both formats
-        // and both subresources.
         blit::CopyRefusal::RecastTexelSize => {
             recast_texel_size_refusal(src.mtl_format, dst.mtl_format)
         }
         blit::CopyRefusal::RecastExtent => {
             "a texture copy between these formats does not cover one texel per block"
+        }
+        // The bound subresource is checked before this classifier runs, so
+        // this arm is the same defensive invariant the blit builder keeps.
+        blit::CopyRefusal::SubresourceRange => {
+            "a texture copy names a mip level or slice the texture does not have"
         }
     }))
 }
@@ -19379,15 +19437,32 @@ fn prepare_blit_segment(
                     copy.dst_generation,
                 )
                 .ok_or(PrepareAbort::UnknownHandle)?;
-                if u32::from(copy.src_mip) >= src_info.mip_levels
-                    || u32::from(copy.src_slice) >= src_info.slices
-                    || u32::from(copy.dst_mip) >= dst_info.mip_levels
-                    || u32::from(copy.dst_slice) >= dst_info.slices
-                {
-                    return Err(MetalError::InvalidArg(
-                        "texture copy mip level or slice is out of range",
-                    )
-                    .into());
+                if let Some(reason) = copy_subresource_range_refusal(
+                    &src_info,
+                    &dst_info,
+                    (u32::from(copy.src_mip), u32::from(copy.src_slice)),
+                    (u32::from(copy.dst_mip), u32::from(copy.dst_slice)),
+                ) {
+                    blit::note_copy_path(blit::CopyRelation::Refuse(reason));
+                    note_attachment_miss(format_args!(
+                        "copy subresource outside the live texture src_mip={} src_slice={} \
+                         dst_mip={} dst_slice={} src_mips={} src_slices={} dst_mips={} \
+                         dst_slices={} relation={}",
+                        copy.src_mip,
+                        copy.src_slice,
+                        copy.dst_mip,
+                        copy.dst_slice,
+                        src_info.mip_levels,
+                        src_info.slices,
+                        dst_info.mip_levels,
+                        dst_info.slices,
+                        reason.name(),
+                    ));
+                    // D3D12 leaves a copy to a subresource the resource view
+                    // does not have undefined. Dropping it and answering `Ok`
+                    // is the only outcome that neither fabricates bytes nor
+                    // lets a blit Metal will reject reach the encoder.
+                    continue;
                 }
                 if copy.width > src_info.width
                     || copy.height > src_info.height
@@ -19404,7 +19479,7 @@ fn prepare_blit_segment(
                     copy.height as usize,
                     copy.depth as usize,
                 ];
-                let plan = classify_copy_or_refuse(
+                let plan = match classify_copy_or_refuse(
                     &src_info,
                     &dst_info,
                     size,
@@ -19414,7 +19489,10 @@ fn prepare_blit_segment(
                     copy_level_extent(&dst_info, u32::from(copy.dst_mip)),
                     (usize::from(copy.src_mip), usize::from(copy.src_slice)),
                     (usize::from(copy.dst_mip), usize::from(copy.dst_slice)),
-                )?;
+                )? {
+                    CopyDecision::Copy(plan) => plan,
+                    CopyDecision::Drop => continue,
+                };
                 let source = blit::TextureSubresourceRef {
                     texture: src,
                     slice: usize::from(copy.src_slice),
@@ -19450,6 +19528,33 @@ fn prepare_blit_segment(
                     copy.dst.generation,
                 )
                 .ok_or(PrepareAbort::UnknownHandle)?;
+                if let Some(reason) = copy_subresource_range_refusal(
+                    &src_info,
+                    &dst_info,
+                    (u32::from(copy.src.mip_level), u32::from(copy.src.slice)),
+                    (u32::from(copy.dst.mip_level), u32::from(copy.dst.slice)),
+                ) {
+                    blit::note_copy_path(blit::CopyRelation::Refuse(reason));
+                    note_attachment_miss(format_args!(
+                        "copy subresource outside the live texture src_mip={} src_slice={} \
+                         dst_mip={} dst_slice={} src_mips={} src_slices={} dst_mips={} \
+                         dst_slices={} relation={}",
+                        copy.src.mip_level,
+                        copy.src.slice,
+                        copy.dst.mip_level,
+                        copy.dst.slice,
+                        src_info.mip_levels,
+                        src_info.slices,
+                        dst_info.mip_levels,
+                        dst_info.slices,
+                        reason.name(),
+                    ));
+                    // The bound view names a mip/slice the host texture does
+                    // not have; `copy_level_extent` would otherwise invent a
+                    // plausible extent and the blit would be encoded only for
+                    // Metal to reject it at execution. Drop it here.
+                    continue;
+                }
                 let size = [
                     copy.size[0] as usize,
                     copy.size[1] as usize,
@@ -19465,7 +19570,7 @@ fn prepare_blit_segment(
                     copy.dst_origin[1] as usize,
                     copy.dst_origin[2] as usize,
                 ];
-                let plan = classify_copy_or_refuse(
+                let plan = match classify_copy_or_refuse(
                     &src_info,
                     &dst_info,
                     size,
@@ -19473,15 +19578,12 @@ fn prepare_blit_segment(
                     destination_origin,
                     copy_level_extent(&src_info, u32::from(copy.src.mip_level)),
                     copy_level_extent(&dst_info, u32::from(copy.dst.mip_level)),
-                    (
-                        usize::from(copy.src.mip_level),
-                        usize::from(copy.src.slice),
-                    ),
-                    (
-                        usize::from(copy.dst.mip_level),
-                        usize::from(copy.dst.slice),
-                    ),
-                )?;
+                    (usize::from(copy.src.mip_level), usize::from(copy.src.slice)),
+                    (usize::from(copy.dst.mip_level), usize::from(copy.dst.slice)),
+                )? {
+                    CopyDecision::Copy(plan) => plan,
+                    CopyDecision::Drop => continue,
+                };
                 let source = blit::TextureSubresourceRef {
                     texture: src,
                     slice: usize::from(copy.src.slice),
@@ -19812,9 +19914,16 @@ fn prepare_v3(
                     height,
                 });
             }
-            SegmentKind::Blit(indexes) => prepared.push(PreparedSegment::Blit(
-                prepare_blit_segment(state, allocations, commands, indexes)?,
-            )),
+            SegmentKind::Blit(indexes) => {
+                // A blit segment can now prepare zero ops: a copy whose bound
+                // subresource the live texture does not have is dropped before
+                // encoding. Do not open an encoder for an empty segment — the
+                // acceptance is that the drop creates no blit encoder at all.
+                let ops = prepare_blit_segment(state, allocations, commands, indexes)?;
+                if !ops.is_empty() {
+                    prepared.push(PreparedSegment::Blit(ops));
+                }
+            }
         }
     }
     // The prepared passes carry raw `MTLTexture` pointers, and a twin view is
@@ -27311,8 +27420,8 @@ fragment float4 vm_host_fragment(VOut in [[stage_in]]) {
         // Boot #173b's refused copy: a 512x512 `R32G32B32A32_UINT` source into
         // a whole 2048x2048 `BC1_UNORM_SRGB` destination. One 16-byte source
         // texel is two 8-byte destination blocks, so no byte-identical recast
-        // exists; the refusal names both format storage shapes, and the
-        // bounded diagnostic names both formats with their mip/slice.
+        // exists. Cycle 69 made this a counted pre-encode drop answered `Ok`,
+        // so the whole submission is no longer refused.
         let wide = |mtl_format, width| TextureGeometry {
             width,
             height: width,
@@ -27320,7 +27429,7 @@ fragment float4 vm_host_fragment(VOut in [[stage_in]]) {
             mip_levels: 1,
             slices: 1,
         };
-        let error = super::classify_copy_or_refuse(
+        let dropped = super::classify_copy_or_refuse(
             &wide(123, 512),
             &wide(131, 2048),
             [512, 512, 1],
@@ -27331,17 +27440,17 @@ fragment float4 vm_host_fragment(VOut in [[stage_in]]) {
             (7, 0),
             (3, 1),
         )
-        .expect_err("one texel is two blocks, so the recast refuses");
-        assert_eq!(
-            error.to_string(),
-            "invalid argument: a texture copy from a 16-byte texel format to an 8-byte block format is not one texel per block"
+        .expect("one texel is two blocks, so the recast is dropped, not refused");
+        assert!(
+            matches!(dropped, super::CopyDecision::Drop),
+            "the block-rule mismatch is a counted drop"
         );
         // Cycle 63's live pair: the 8-byte `R32G32_UINT` texel (mtl 103) into a
         // 16-byte `BC3_UNORM` block (mtl 134), 128x128 texels of a 128x128
         // source level into the whole 512x512 destination level. No blit moves
-        // 8 bytes into a 16-byte block one-for-one, so it is the same named
-        // refusal with both ends named by storage width.
-        let error = super::classify_copy_or_refuse(
+        // 8 bytes into a 16-byte block one-for-one, so it is the same counted
+        // drop with both ends named by storage width.
+        let dropped = super::classify_copy_or_refuse(
             &wide(103, 128),
             &wide(134, 512),
             [128, 128, 1],
@@ -27352,14 +27461,14 @@ fragment float4 vm_host_fragment(VOut in [[stage_in]]) {
             (0, 0),
             (0, 0),
         )
-        .expect_err("an 8-byte texel is not one 16-byte block");
-        assert_eq!(
-            error.to_string(),
-            "invalid argument: a texture copy from an 8-byte texel format to a 16-byte block format is not one texel per block"
+        .expect("an 8-byte texel is not one 16-byte block");
+        assert!(
+            matches!(dropped, super::CopyDecision::Drop),
+            "an 8-byte texel into a 16-byte block is a counted drop"
         );
         // A legal one-texel-per-block pair still resolves: 16-byte texel into a
         // 16-byte block (BC3/BC7) is the recast, not a refusal.
-        let plan = super::classify_copy_or_refuse(
+        let decision = super::classify_copy_or_refuse(
             &wide(123, 512),
             &wide(135, 2048),
             [512, 512, 1],
@@ -27371,6 +27480,9 @@ fragment float4 vm_host_fragment(VOut in [[stage_in]]) {
             (0, 0),
         )
         .expect("a 16-byte texel into a 16-byte block is the legal recast");
+        let super::CopyDecision::Copy(plan) = decision else {
+            panic!("the legal recast must produce a plan");
+        };
         assert!(matches!(
             plan.relation,
             CopyRelation::TexelRecast(RecastDirection::TexelToBlock)
