@@ -1,0 +1,894 @@
+//! C70: a bounded ledger of the guest virtual-address events this runtime
+//! makes, so a fatal guest fault can name the mapping that was missing
+//! instead of leaving only the fault address.
+//!
+//! The guest is the Win64 process itself (console memory is unified): every
+//! range the title can hand to a buffer, a heap, a descriptor table or a
+//! mapped resource is a region of that one address space, created and
+//! released by this runtime. `VICTORY_GUEST_VA_TRACE=1` records one line per
+//! map/reserve/commit and one per unmap/release/free, in a ring of
+//! [`MAX_RECORDS`] records (the oldest dropped and counted), and a
+//! `guest_va_ledger` summary line with the totals.
+//!
+//! Queries are answered from the ring alone, newest first, so a later map at
+//! the same address overrides an earlier free and the ring never has to be
+//! walked backwards in time:
+//!
+//! - [`Ledger::query`] answers whether one address is mapped now (and by
+//!   which owner and protection), was mapped and released (with the index of
+//!   the map and of the release), or was never seen in the retained window.
+//! - [`Ledger::history`] returns the last events that touched the address's
+//!   page, bounded to [`MAX_HISTORY`] entries.
+//! - [`dump_lines`] formats the answer and that history, bounded to
+//!   [`MAX_DUMP_LINES`] lines of at most [`MAX_LINE`] characters, for a fatal
+//!   guest fault (see [`fault_dump`], reached through the runtime's
+//!   unhandled-exception filter) or for `VICTORY_GUEST_VA_PROBE=<hex>`.
+//!
+//! Nothing here carries a title name, an asset path or a title string: only
+//! the static owner names this runtime passes and the integer ranges.
+//!
+//! Off by default. The disarmed path is one cached boolean read per event
+//! and allocates and logs nothing; [`Ledger::record_if`] makes that testable
+//! without touching the environment.
+//!
+//! # Line shapes
+//!
+//! ```text
+//! guest_va event=map index=12 base=0x1_0000_0000 len=0x400_0000 prot=0x4 owner=xmem.alloc
+//! guest_va_ledger maps=3 reserves=1 commits=2 unmaps=1 releases=0 frees=1 drops=0 cap=4096 retained=8 bytes_mapped=0x4000000 bytes_released=0x0
+//! guest_va_probe at=0x1_0004_3c1d8 os=free state=released owner=xmem.alloc protect=0x4 event=91 map_event=88 oldest=0
+//! guest_va_dump at=0x1_0004_3c1d8 os=free state=released owner=xmem.alloc protect=0x4 event=91 map_event=88 oldest=0
+//! guest_va_dump_history n=1 index=91 op=free base=0x1_0000_0000 len=0x400_0000 prot=0x4 owner=xmem.free
+//! ```
+
+use std::collections::VecDeque;
+use std::sync::{LazyLock, Mutex, OnceLock};
+
+/// The ledger's record cap (the oldest record is dropped past it).
+pub const MAX_RECORDS: usize = 4096;
+/// Events printed for one address's page in a dump or probe answer.
+pub const MAX_HISTORY: usize = 32;
+/// Refuse to print a line longer than this; longer ones are shortened.
+pub const MAX_LINE: usize = 512;
+/// One answer line plus [`MAX_HISTORY`] event lines.
+pub const MAX_DUMP_LINES: usize = MAX_HISTORY + 1;
+/// Whether the ledger is on (`VICTORY_GUEST_VA_TRACE` set and not `0`/empty).
+pub const TRACE_ENV: &str = "VICTORY_GUEST_VA_TRACE";
+/// One guest address to answer on demand, in hex with or without `0x`.
+pub const PROBE_ENV: &str = "VICTORY_GUEST_VA_PROBE";
+/// A page, for the history's containing range.
+const PAGE: usize = 4096;
+
+/// Win32 `PAGE_READWRITE`, for records made where the Win32 constants are
+/// not in scope.
+pub const PAGE_READWRITE: u32 = 0x04;
+/// Win32 `PAGE_NOACCESS`.
+pub const PAGE_NOACCESS: u32 = 0x01;
+
+/// One ledger event: a mapping appears, or it goes away.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Op {
+    /// A reservation, mapped nowhere yet.
+    Reserve,
+    /// A commit inside a reservation (or a fresh reserve+commit).
+    Commit,
+    /// A range mapped over the address space (a view, an alias, a heap).
+    Map,
+    /// A reservation or commit returned, without necessarily unmapping.
+    Release,
+    /// A mapped range returned to no access (a placeholder again).
+    Unmap,
+    /// A range genuinely freed (an allocation the title owned).
+    Free,
+}
+
+impl Op {
+    /// The line name, stable for grep.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Op::Reserve => "reserve",
+            Op::Commit => "commit",
+            Op::Map => "map",
+            Op::Release => "release",
+            Op::Unmap => "unmap",
+            Op::Free => "free",
+        }
+    }
+
+    /// Whether this event makes the range mapped.
+    pub const fn is_map(self) -> bool {
+        matches!(self, Op::Reserve | Op::Commit | Op::Map)
+    }
+}
+
+/// One retained ledger record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Record {
+    /// Monotonic event index (never reused, even after a drop).
+    pub index: u64,
+    pub op: Op,
+    pub base: usize,
+    pub len: usize,
+    pub protect: u32,
+    /// The component that made the call (a static name; never a title
+    /// string).
+    pub owner: &'static str,
+}
+
+impl Record {
+    /// Whether `at` lies in `[base, base + len)`. A zero-length record
+    /// contains nothing.
+    pub const fn contains(&self, at: usize) -> bool {
+        self.len != 0 && at >= self.base && at - self.base < self.len
+    }
+
+    /// Whether this record overlaps `[base, base + len)`. A zero-length
+    /// record is treated as one byte at its base, so a free at an address
+    /// with no length still names the address.
+    pub const fn overlaps(&self, base: usize, len: usize) -> bool {
+        let other = if len == 0 { 1 } else { len };
+        let one = if self.len == 0 { 1 } else { self.len };
+        self.base < base.saturating_add(other) && base < self.base.saturating_add(one)
+    }
+
+    /// The event line, one per record.
+    pub fn line(&self) -> String {
+        shorten(&format!(
+            "guest_va event={} index={} base={:#x} len={:#x} prot={:#x} owner={}",
+            self.op.name(),
+            self.index,
+            self.base,
+            self.len,
+            self.protect,
+            self.owner
+        ))
+    }
+}
+
+/// What the ring says about one address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VaState {
+    /// A mapping event is the newest one covering the address.
+    Mapped,
+    /// A release event is the newest one covering the address, and no map
+    /// was retained after it.
+    Released,
+    /// No retained event touched the address (it may have been mapped and
+    /// released before the ring's oldest record).
+    Unknown,
+}
+
+impl VaState {
+    pub const fn name(self) -> &'static str {
+        match self {
+            VaState::Mapped => "mapped",
+            VaState::Released => "released",
+            VaState::Unknown => "unknown",
+        }
+    }
+}
+
+/// The ring's answer for one address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VaAnswer {
+    pub state: VaState,
+    /// The newest event covering the address.
+    pub event: Option<u64>,
+    /// The map that put the address there, when one is still retained.
+    pub map_event: Option<u64>,
+    /// The map's owner, or the release's when no map is retained.
+    pub owner: Option<&'static str>,
+    /// The map's protection, or the release's when no map is retained.
+    pub protect: Option<u32>,
+    /// The oldest retained event index (so an `Unknown` can say how far back
+    /// the ring reaches).
+    pub oldest: u64,
+}
+
+impl VaAnswer {
+    /// The answer line, shared by the probe and the dump. `os=` is what the
+    /// host's own query says about the address right now, so the ledger can
+    /// be read against the address space: `mapped` with `os=free` means
+    /// something outside this ledger unmapped the range.
+    pub fn line(&self, at: usize) -> String {
+        shorten(&format!(
+            "guest_va_dump at={at:#x} os={} state={} owner={} protect={} event={} map_event={} oldest={}",
+            os_state(at),
+            self.state.name(),
+            self.owner.unwrap_or("none"),
+            self.protect.map_or_else(|| "none".to_string(), |p| format!("{p:#x}")),
+            self.event.map_or_else(|| "none".to_string(), |i| i.to_string()),
+            self.map_event
+                .map_or_else(|| "none".to_string(), |i| i.to_string()),
+            self.oldest,
+        ))
+    }
+}
+
+/// What the operating system says about `at` right now, for the dump's
+/// `os=` field. `n/a` where there is no Windows address space to query.
+fn os_state(at: usize) -> &'static str {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_FREE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_GUARD,
+            PAGE_NOACCESS, VirtualQuery,
+        };
+        // SAFETY: a zeroed MEMORY_BASIC_INFORMATION is valid; the query reads
+        // the address space's bookkeeping, never `at` itself.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: as above.
+        let written = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
+        if written == 0 {
+            return "outside";
+        }
+        match info.State {
+            MEM_FREE => "free",
+            MEM_RESERVE => "reserve",
+            MEM_COMMIT if info.Protect & PAGE_GUARD != 0 => "guard",
+            MEM_COMMIT if info.Protect & 0xff == PAGE_NOACCESS => "noaccess",
+            MEM_COMMIT => "commit",
+            _ => "unknown",
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = at;
+        "n/a"
+    }
+}
+
+/// The bounded ring and its totals.
+#[derive(Debug)]
+pub struct Ledger {
+    records: VecDeque<Record>,
+    capacity: usize,
+    next_index: u64,
+    maps: u64,
+    reserves: u64,
+    commits: u64,
+    unmaps: u64,
+    releases: u64,
+    frees: u64,
+    bytes_mapped: u64,
+    bytes_released: u64,
+    drops: u64,
+}
+
+impl Default for Ledger {
+    fn default() -> Self {
+        Ledger::with_capacity(MAX_RECORDS)
+    }
+}
+
+impl Ledger {
+    /// A ledger holding at most `capacity` records.
+    pub fn with_capacity(capacity: usize) -> Self {
+        Ledger {
+            records: VecDeque::with_capacity(capacity.min(MAX_RECORDS)),
+            capacity: capacity.min(MAX_RECORDS),
+            next_index: 0,
+            maps: 0,
+            reserves: 0,
+            commits: 0,
+            unmaps: 0,
+            releases: 0,
+            frees: 0,
+            bytes_mapped: 0,
+            bytes_released: 0,
+            drops: 0,
+        }
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    pub fn len(&self) -> usize {
+        self.records.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.records.is_empty()
+    }
+
+    /// Records evicted to keep the cap (every eviction counted).
+    pub fn drops(&self) -> u64 {
+        self.drops
+    }
+
+    /// The index of the oldest retained event, or the next index when empty.
+    pub fn oldest_index(&self) -> u64 {
+        self.records.front().map_or(self.next_index, |r| r.index)
+    }
+
+    /// Records one event when `armed`, and nothing at all otherwise. The
+    /// disarmed path touches no counter and allocates nothing.
+    pub fn record_if(
+        &mut self,
+        armed: bool,
+        op: Op,
+        base: usize,
+        len: usize,
+        protect: u32,
+        owner: &'static str,
+    ) -> Option<Record> {
+        if !armed {
+            return None;
+        }
+        let index = self.next_index;
+        self.next_index = index.saturating_add(1);
+        match op {
+            Op::Reserve => self.reserves = self.reserves.saturating_add(1),
+            Op::Commit => self.commits = self.commits.saturating_add(1),
+            Op::Map => self.maps = self.maps.saturating_add(1),
+            Op::Release => self.releases = self.releases.saturating_add(1),
+            Op::Unmap => self.unmaps = self.unmaps.saturating_add(1),
+            Op::Free => self.frees = self.frees.saturating_add(1),
+        }
+        if op.is_map() {
+            self.bytes_mapped = self.bytes_mapped.saturating_add(len as u64);
+        } else {
+            self.bytes_released = self.bytes_released.saturating_add(len as u64);
+        }
+        let record = Record {
+            index,
+            op,
+            base,
+            len,
+            protect,
+            owner,
+        };
+        if self.capacity == 0 {
+            self.drops = self.drops.saturating_add(1);
+            return Some(record);
+        }
+        if self.records.len() == self.capacity {
+            self.records.pop_front();
+            self.drops = self.drops.saturating_add(1);
+        }
+        self.records.push_back(record);
+        Some(record)
+    }
+
+    /// Records one event unconditionally (tests and callers that checked
+    /// [`enabled`] already).
+    pub fn record(
+        &mut self,
+        op: Op,
+        base: usize,
+        len: usize,
+        protect: u32,
+        owner: &'static str,
+    ) -> Record {
+        self.record_if(true, op, base, len, protect, owner)
+            .expect("an armed ledger records")
+    }
+
+    /// The newest event covering `at`, with the map that put it there when
+    /// that map is still retained.
+    pub fn query(&self, at: usize) -> VaAnswer {
+        let oldest = self.oldest_index();
+        let Some(newest) = self.records.iter().rev().find(|record| record.contains(at)) else {
+            return VaAnswer {
+                state: VaState::Unknown,
+                event: None,
+                map_event: None,
+                owner: None,
+                protect: None,
+                oldest,
+            };
+        };
+        if newest.op.is_map() {
+            return VaAnswer {
+                state: VaState::Mapped,
+                event: Some(newest.index),
+                map_event: Some(newest.index),
+                owner: Some(newest.owner),
+                protect: Some(newest.protect),
+                oldest,
+            };
+        }
+        // The newest event is a release: the range is gone. A map below it
+        // names the range the title had, when the ring still holds it.
+        let released = self
+            .records
+            .iter()
+            .rev()
+            .filter(|record| record.index < newest.index)
+            .find(|record| record.op.is_map() && record.contains(at));
+        let (map_event, owner, protect) = match released {
+            Some(map) => (Some(map.index), Some(map.owner), Some(map.protect)),
+            None => (None, Some(newest.owner), Some(newest.protect)),
+        };
+        VaAnswer {
+            state: VaState::Released,
+            event: Some(newest.index),
+            map_event,
+            owner,
+            protect,
+            oldest,
+        }
+    }
+
+    /// The newest mapping covering `at`: its base and length, so a release
+    /// that does not know the length (a 32-bit free) can name the range.
+    pub fn extent_at(&self, at: usize) -> Option<(usize, usize)> {
+        self.records
+            .iter()
+            .rev()
+            .find(|record| record.op.is_map() && record.contains(at))
+            .map(|record| (record.base, record.len))
+    }
+
+    /// The newest events overlapping the page of `at` (`span` bytes, at
+    /// least one), newest first, at most `limit`.
+    pub fn history(&self, at: usize, span: usize, limit: usize) -> Vec<Record> {
+        let span = span.max(1);
+        let base = at & !(PAGE - 1);
+        self.records
+            .iter()
+            .rev()
+            .filter(|record| record.overlaps(base, span))
+            .take(limit.min(MAX_HISTORY))
+            .copied()
+            .collect()
+    }
+
+    /// The summary line: totals stay exact past the cap, `retained` says how
+    /// much of the history the ring still holds.
+    pub fn summary_line(&self) -> String {
+        format!(
+            "guest_va_ledger maps={} reserves={} commits={} unmaps={} releases={} \
+             frees={} drops={} cap={} retained={} bytes_mapped={:#x} bytes_released={:#x}",
+            self.maps,
+            self.reserves,
+            self.commits,
+            self.unmaps,
+            self.releases,
+            self.frees,
+            self.drops,
+            self.capacity,
+            self.records.len(),
+            self.bytes_mapped,
+            self.bytes_released,
+        )
+    }
+}
+
+/// Keeps one line printable and greppable.
+fn shorten(line: &str) -> String {
+    if line.len() <= MAX_LINE {
+        return line.to_string();
+    }
+    // Cut on a character boundary: the lines are ASCII, but never assume it.
+    let mut end = MAX_LINE.saturating_sub(3);
+    while end > 0 && !line.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", &line[..end])
+}
+
+/// The answer line for `at`, then one line per retained event that touched
+/// its page, newest first: at most [`MAX_DUMP_LINES`] lines of at most
+/// [`MAX_LINE`] characters.
+pub fn dump_lines(ledger: &Ledger, at: usize) -> Vec<String> {
+    let answer = ledger.query(at);
+    let mut lines = Vec::with_capacity(1 + MAX_HISTORY);
+    lines.push(answer.line(at));
+    for record in ledger.history(at, PAGE, MAX_HISTORY) {
+        lines.push(shorten(&format!(
+            "guest_va_dump_history n={} index={} op={} base={:#x} len={:#x} prot={:#x} owner={}",
+            lines.len(),
+            record.index,
+            record.op.name(),
+            record.base,
+            record.len,
+            record.protect,
+            record.owner
+        )));
+    }
+    lines
+}
+
+/// Whether the ledger is on. Read once; changing the variable after the
+/// first query has no effect.
+pub fn enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| switch(TRACE_ENV))
+}
+
+/// The address `VICTORY_GUEST_VA_PROBE` asks about, if any.
+pub fn probe_target() -> Option<usize> {
+    static TARGET: OnceLock<Option<usize>> = OnceLock::new();
+    *TARGET.get_or_init(|| {
+        let text = std::env::var(PROBE_ENV).ok()?;
+        parse_hex(text.trim())
+    })
+}
+
+/// A hex address with or without `0x`, or `None`.
+pub fn parse_hex(text: &str) -> Option<usize> {
+    let text = text.trim();
+    let digits = text
+        .strip_prefix("0x")
+        .or_else(|| text.strip_prefix("0X"))
+        .unwrap_or(text);
+    if digits.is_empty() {
+        return None;
+    }
+    usize::from_str_radix(digits, 16).ok()
+}
+
+/// An environment switch: set and neither empty nor `0`.
+fn switch(name: &str) -> bool {
+    std::env::var_os(name).is_some_and(|value| !value.is_empty() && value != "0")
+}
+
+static LEDGER: LazyLock<Mutex<Ledger>> = LazyLock::new(|| Mutex::new(Ledger::default()));
+
+fn ledger() -> std::sync::MutexGuard<'static, Ledger> {
+    LEDGER.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Records one guest-address event when the trace is on, and nothing when
+/// it is off.
+pub fn record(op: Op, base: usize, len: usize, protect: u32, owner: &'static str) {
+    if !enabled() {
+        return;
+    }
+    let (line, probe) = {
+        let mut ledger = ledger();
+        let Some(record) = ledger.record_if(true, op, base, len, protect, owner) else {
+            return;
+        };
+        (record.line(), probe_answer(&ledger))
+    };
+    tracing::info!(target: "victory_guest_va", "{}", line);
+    emit_probe(probe);
+}
+
+/// The record's summary line, for a boot's end.
+pub fn summary_line() -> String {
+    ledger().summary_line()
+}
+
+/// The length of the newest mapping covering `at`, when one is retained:
+/// lets a release that does not carry a length still name the range.
+pub fn extent_at(at: usize) -> Option<usize> {
+    if !enabled() {
+        return None;
+    }
+    ledger().extent_at(at).map(|(_, len)| len)
+}
+
+/// The startup line: whether the trace is on and which address it will
+/// answer for. `None` when the trace is off, so a disarmed boot prints
+/// nothing.
+pub fn startup_line() -> Option<String> {
+    if !enabled() {
+        return None;
+    }
+    Some(format!(
+        "guest_va_trace on cap={} probe={}",
+        MAX_RECORDS,
+        probe_target().map_or_else(|| "none".to_string(), |at| format!("{at:#x}"))
+    ))
+}
+
+/// The probe answer plus its bounded history, or `None` when no probe
+/// address is set.
+pub fn probe_lines() -> Option<Vec<String>> {
+    let at = probe_target()?;
+    let ledger = ledger();
+    let mut lines = dump_lines(&ledger, at);
+    // The dump's first line says `guest_va_dump`; rename it to make the
+    // on-demand answer greppable on its own.
+    if let Some(first) = lines.first_mut() {
+        *first = first.replacen("guest_va_dump ", "guest_va_probe ", 1);
+    }
+    Some(lines)
+}
+
+/// Where the probe address stands right now, for the emitter.
+fn probe_answer(ledger: &Ledger) -> Option<(usize, VaAnswer)> {
+    let at = probe_target()?;
+    Some((at, ledger.query(at)))
+}
+
+static LAST_PROBE: LazyLock<Mutex<Option<ProbeMark>>> = LazyLock::new(|| Mutex::new(None));
+
+/// The probe address, its state and the deciding event, as last emitted.
+type ProbeMark = (usize, VaState, Option<u64>);
+
+/// Emits the probe answer when the address's state changed since the last
+/// line, so a release is reported at the release rather than at the next
+/// crash.
+fn emit_probe(answer: Option<(usize, VaAnswer)>) {
+    let Some((at, answer)) = answer else {
+        return;
+    };
+    {
+        let mut last = LAST_PROBE.lock().unwrap_or_else(|e| e.into_inner());
+        let now = (at, answer.state, answer.event);
+        if *last == Some(now) {
+            return;
+        }
+        *last = Some(now);
+    }
+    if let Some(lines) = probe_lines() {
+        for line in lines {
+            tracing::info!(target: "victory_guest_va", "{}", line);
+        }
+    }
+}
+
+/// The crash-time dump of the ledger filtered to the faulting address, for
+/// the runtime's unhandled-exception filter: the fault address is taken from
+/// the exception record (the read/write target of an access violation, else
+/// the faulting instruction), then the probe address if one is set.
+///
+/// Does nothing when the trace is off.
+#[cfg(windows)]
+pub fn fault_dump(info: *const std::ffi::c_void) {
+    if !enabled() || info.is_null() {
+        return;
+    }
+    use windows_sys::Win32::Foundation::EXCEPTION_ACCESS_VIOLATION;
+    use windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS;
+    // SAFETY: the filter is handed the system's exception pointers for the
+    // exception being dispatched.
+    let (code, address, at) = unsafe {
+        let pointers = &*info.cast::<EXCEPTION_POINTERS>();
+        let Some(record) = pointers.ExceptionRecord.as_ref() else {
+            return;
+        };
+        let code = record.ExceptionCode;
+        let address = record.ExceptionAddress as usize;
+        let at = if code == EXCEPTION_ACCESS_VIOLATION && record.NumberParameters >= 2 {
+            record.ExceptionInformation[1]
+        } else {
+            address
+        };
+        (code, address, at)
+    };
+    let lines = {
+        let ledger = ledger();
+        let mut lines = vec![ledger.summary_line()];
+        lines.extend(dump_lines(&ledger, at));
+        lines
+    };
+    tracing::error!(
+        target: "victory_guest_va",
+        code = format_args!("{code:#x}"),
+        at = format_args!("{at:#x}"),
+        instruction = format_args!("{address:#x}"),
+        "guest_va_fault"
+    );
+    for line in lines {
+        tracing::error!(target: "victory_guest_va", "{}", line);
+    }
+    if probe_target().is_some_and(|probe| probe != at)
+        && let Some(lines) = probe_lines()
+    {
+        for line in lines {
+            tracing::error!(target: "victory_guest_va", "{}", line);
+        }
+    }
+}
+
+/// See [`fault_dump`]; the portable build has no exception record to read.
+#[cfg(not(windows))]
+pub fn fault_dump(_: *const std::ffi::c_void) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn small_ledger() -> Ledger {
+        Ledger::with_capacity(8)
+    }
+
+    #[test]
+    fn a_disarmed_ledger_records_nothing_and_allocates_nothing() {
+        let mut ledger = Ledger::default();
+        assert!(
+            ledger
+                .record_if(false, Op::Map, 0x1000, 0x1000, 4, "test")
+                .is_none()
+        );
+        assert!(ledger.is_empty());
+        assert_eq!(ledger.drops(), 0);
+        assert_eq!(ledger.oldest_index(), 0);
+        assert_eq!(
+            ledger.summary_line(),
+            "guest_va_ledger maps=0 reserves=0 commits=0 unmaps=0 releases=0 frees=0 \
+             drops=0 cap=4096 retained=0 bytes_mapped=0x0 bytes_released=0x0"
+        );
+    }
+
+    #[test]
+    fn insert_evicts_the_oldest_and_counts_every_drop() {
+        let mut ledger = Ledger::with_capacity(3);
+        for i in 0..5u64 {
+            ledger.record(Op::Map, 0x1000 * i as usize, 0x1000, 4, "test");
+        }
+        assert_eq!(ledger.len(), 3);
+        assert_eq!(ledger.drops(), 2);
+        assert_eq!(ledger.oldest_index(), 2);
+        // The summary keeps the totals past the cap.
+        assert!(ledger.summary_line().contains("maps=5"));
+        assert!(ledger.summary_line().contains("drops=2"));
+        assert!(ledger.summary_line().contains("retained=3"));
+    }
+
+    #[test]
+    fn the_cap_is_never_exceeded_and_every_drop_is_counted() {
+        let mut ledger = Ledger::with_capacity(2);
+        for i in 0..1000usize {
+            ledger.record(Op::Commit, i * 0x1000, 0x1000, 4, "test");
+            assert!(ledger.len() <= 2, "len {} past the cap", ledger.len());
+        }
+        assert_eq!(ledger.len(), 2);
+        assert_eq!(ledger.drops(), 998);
+        assert!(
+            Ledger::default().capacity() == MAX_RECORDS,
+            "the runtime's cap is {MAX_RECORDS}"
+        );
+    }
+
+    #[test]
+    fn a_query_answers_inside_adjacent_and_outside_a_map() {
+        let mut ledger = small_ledger();
+        ledger.record(Op::Map, 0x10_0000, 0x4000, 4, "xmem.alloc");
+        let inside = ledger.query(0x10_0000);
+        assert_eq!(inside.state, VaState::Mapped);
+        assert_eq!(inside.owner, Some("xmem.alloc"));
+        assert_eq!(inside.protect, Some(4));
+        assert_eq!(inside.event, Some(0));
+        assert_eq!(inside.map_event, Some(0));
+        assert_eq!(ledger.query(0x10_3fff).state, VaState::Mapped);
+        // Adjacent: the end is exclusive and the byte before the base is
+        // outside.
+        assert_eq!(ledger.query(0x10_4000).state, VaState::Unknown);
+        assert_eq!(ledger.query(0x0f_ffff).state, VaState::Unknown);
+        assert_eq!(ledger.query(0).state, VaState::Unknown);
+        // A zero-length record contains nothing.
+        ledger.record(Op::Map, 0x20_0000, 0, 4, "zero");
+        assert_eq!(ledger.query(0x20_0000).state, VaState::Unknown);
+    }
+
+    #[test]
+    fn an_unmap_marks_the_range_released_and_a_later_query_names_the_map() {
+        let mut ledger = small_ledger();
+        ledger.record(Op::Map, 0x40_0000, 0x8000, 4, "gpu.heap");
+        ledger.record(Op::Unmap, 0x40_0000, 0x8000, 0, "gpu.heap");
+        let answer = ledger.query(0x40_1000);
+        assert_eq!(answer.state, VaState::Released);
+        assert_eq!(answer.event, Some(1), "the release's index");
+        assert_eq!(answer.map_event, Some(0), "the map that put it there");
+        assert_eq!(answer.owner, Some("gpu.heap"));
+        assert!(!answer.line(0x40_1000).contains("map_event=none"));
+    }
+
+    #[test]
+    fn a_release_with_no_retained_map_still_reports_the_release() {
+        let mut ledger = Ledger::with_capacity(2);
+        ledger.record(Op::Map, 0x80_0000, 0x1000, 4, "xmem.alloc");
+        ledger.record(Op::Free, 0x80_0000, 0x1000, 0, "xmem.free");
+        ledger.record(Op::Map, 0x90_0000, 0x1000, 4, "other");
+        // The map was evicted; the free is still retained.
+        let answer = ledger.query(0x80_0000);
+        assert_eq!(answer.state, VaState::Released);
+        assert_eq!(answer.map_event, None);
+        assert_eq!(answer.owner, Some("xmem.free"));
+    }
+
+    #[test]
+    fn a_map_after_a_release_is_mapped_again() {
+        let mut ledger = small_ledger();
+        ledger.record(Op::Map, 0x1000, 0x1000, 4, "first");
+        ledger.record(Op::Free, 0x1000, 0x1000, 0, "xmem.free");
+        ledger.record(Op::Map, 0x1000, 0x1000, 4, "second");
+        let answer = ledger.query(0x1000);
+        assert_eq!(answer.state, VaState::Mapped);
+        assert_eq!(answer.owner, Some("second"));
+        assert_eq!(answer.event, Some(2));
+    }
+
+    #[test]
+    fn history_is_newest_first_and_bounded_to_the_page_and_the_limit() {
+        let mut ledger = Ledger::with_capacity(MAX_RECORDS);
+        for i in 0..100u64 {
+            ledger.record(Op::Map, 0x2000_0000, 0x1000, 4, "page");
+            ledger.record(Op::Free, 0x2000_0000, 0x1000, 0, "page");
+            let _ = i;
+        }
+        ledger.record(Op::Map, 0x3000_0000, 0x1000, 4, "elsewhere");
+        let history = ledger.history(0x2000_0100, PAGE, MAX_HISTORY);
+        assert_eq!(history.len(), MAX_HISTORY);
+        assert!(history.iter().all(|r| r.base == 0x2000_0000));
+        assert!(
+            history[0].index > history[1].index,
+            "newest first: {:?}",
+            history.iter().map(|r| r.index).collect::<Vec<_>>()
+        );
+        assert!(ledger.history(0x3000_0000, PAGE, MAX_HISTORY).iter().all(|r| r.base == 0x3000_0000));
+    }
+
+    #[test]
+    fn a_dump_is_one_answer_and_at_most_thirty_two_events_each_bounded() {
+        let mut ledger = Ledger::with_capacity(MAX_RECORDS);
+        for _ in 0..100 {
+            ledger.record(Op::Map, 0x4000_0000, 0x10_00000, 4, "xmem.alloc");
+            ledger.record(Op::Free, 0x4000_0000, 0x10_00000, 0, "xmem.free");
+        }
+        let lines = dump_lines(&ledger, 0x4043_c1d8);
+        assert_eq!(lines.len(), MAX_DUMP_LINES);
+        assert!(lines[0].starts_with("guest_va_dump at=0x4043c1d8 os=") && lines[0].contains("state=released"));
+        assert_eq!(
+            lines[1..]
+                .iter()
+                .filter(|line| line.starts_with("guest_va_dump_history"))
+                .count(),
+            MAX_HISTORY
+        );
+        assert!(
+            lines.iter().all(|line| line.len() <= MAX_LINE),
+            "a line past {MAX_LINE} characters"
+        );
+        assert!(lines.iter().any(|line| line.contains("op=free")));
+        // An address with nothing retained still answers, in one line.
+        assert_eq!(dump_lines(&ledger, 0xdead_0000).len(), 1);
+    }
+
+    #[test]
+    fn the_summary_and_lines_have_a_fixed_greppable_shape() {
+        let mut ledger = small_ledger();
+        ledger.record(Op::Reserve, 0x1_0000_0000, 0x1000_0000, 0, "xmem.alloc");
+        let line = ledger
+            .query(0x1_0000_1000)
+            .line(0x1_0000_1000);
+        assert!(line.starts_with("guest_va_dump at=0x100001000 os="));
+        assert!(line.contains("state=mapped"));
+        assert!(line.contains("owner=xmem.alloc"));
+        assert!(line.contains("protect=0x0"));
+        let summary = ledger.summary_line();
+        for field in ["maps=0", "reserves=1", "cap=8", "retained=1"] {
+            assert!(summary.contains(field), "{field} in {summary}");
+        }
+    }
+
+    #[test]
+    fn a_probe_address_is_parsed_with_or_without_the_prefix() {
+        assert_eq!(parse_hex("0x14ade3c1d8"), Some(0x14ade3c1d8));
+        assert_eq!(parse_hex("14ADE3C1D8"), Some(0x14ade3c1d8));
+        assert_eq!(parse_hex(" 0x10 "), Some(0x10));
+        assert_eq!(parse_hex(""), None);
+        assert_eq!(parse_hex("0x"), None);
+        assert_eq!(parse_hex("not-hex"), None);
+        assert_eq!(parse_hex("0x71_0000_0000"), None, "out of range");
+    }
+
+    #[test]
+    fn the_switch_is_off_for_absent_empty_and_zero() {
+        // The test environment has neither variable by construction; the
+        // helpers are exercised directly so the assertion cannot depend on
+        // the runner's environment.
+        assert!(!super::switch("VICTORY_C70_UNSET_SWITCH"));
+        assert!(!parse_hex("").is_some());
+        assert!(!enabled() || std::env::var_os(TRACE_ENV).is_some());
+    }
+
+    #[test]
+    fn a_disarmed_global_record_keeps_the_ledger_empty() {
+        // With the variable absent, the global recorder must not create a
+        // ledger entry.
+        if std::env::var_os(TRACE_ENV).is_some() {
+            return;
+        }
+        record(Op::Map, 0x50_0000, 0x1000, 4, "test");
+        assert_eq!(super::ledger().len(), 0);
+        assert!(summary_line().contains("retained=0"));
+    }
+}

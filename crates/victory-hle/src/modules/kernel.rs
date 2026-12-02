@@ -274,6 +274,10 @@ pub extern "system" fn SetUnhandledExceptionFilter(filter: usize) -> usize {
 }
 
 extern "system" fn report_unhandled(info: *const c_void) -> i32 {
+    // C70: the guest VA ledger's answer for the faulting address, first, so
+    // it is in the log even when the crash report that follows faults too
+    // (Wine's dbghelp read the reported address while writing the dump).
+    victory_gpu::guest_va::fault_dump(info);
     host::report_unhandled(info);
     match TITLE_FILTER.load(std::sync::atomic::Ordering::Acquire) {
         0 => 0, // EXCEPTION_CONTINUE_SEARCH

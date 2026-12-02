@@ -18,6 +18,10 @@ pub mod copy;
 pub mod fence_page_guest;
 /// The target-independent record cores of the three hot list operations.
 pub mod list_fast;
+/// C70: counts the overlap of native pipeline registration (translation in
+/// flight) with the first bind of a pipeline, the leading hypothesis for the
+/// world-load guest fault.
+pub mod overlap;
 pub mod present;
 pub mod producer;
 pub mod pso;

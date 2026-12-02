@@ -38,6 +38,10 @@ pub mod descriptor;
 pub mod device;
 // Plain std, so its tests run everywhere (no-op outside a diagnostics guest).
 pub mod guest_timing;
+/// C70: a bounded ledger of guest virtual-address map/release events, for
+/// naming the mapping a fatal guest fault missed. Plain std, tested
+/// everywhere; only the crash-time dump reads an exception record.
+pub mod guest_va;
 #[cfg(windows)]
 mod draw;
 pub mod dxgi;

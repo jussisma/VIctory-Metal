@@ -491,6 +491,15 @@ pub fn alias_region(base: usize, len: usize, preserve_contents: bool) -> bool {
     crate::host::name(&buffer, || {
         format!("aliased title buffer {base:#x}+{len:#x}")
     });
+    // C70: the title's range now shows the GPU buffer's physical pages; it
+    // is as mapped as the buffer that backs it.
+    crate::guest_va::record(
+        crate::guest_va::Op::Map,
+        base,
+        len,
+        crate::guest_va::PAGE_READWRITE,
+        "gpu.alias",
+    );
     // SAFETY: `buffer` is alive.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
     let shadow = crate::shadow::Shadow::new_aliased(buffer, gpu_mem, gpu, base as u64, len as u64);
