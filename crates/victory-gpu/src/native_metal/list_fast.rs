@@ -316,7 +316,7 @@ pub fn record_execute_indirect(
             producer.execute_indirect_dispatch_mesh(pipeline, arguments)
         }
         kind => {
-            census::signature_miss(kind);
+            census::signature_miss_shape(kind, layout.stride, plan.max);
             Err(ProducerError::unsupported_opcode(
                 "ExecuteIndirect: argument type has no native command",
                 victory_metal::wire_v3::OP_EXECUTE_INDIRECT_DRAW,
@@ -577,4 +577,3 @@ pub fn record_bind_descriptor_table(
     list.set_last_table_bind(stage_index, memo);
     Ok(DescriptorPins::Held(pins))
 }
-

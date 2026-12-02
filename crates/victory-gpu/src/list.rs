@@ -803,6 +803,19 @@ pub(crate) mod census {
     /// express. `kind` is the D3D12 indirect argument type, or one of the
     /// `SIG_MISS_*` pseudo-kinds.
     pub(crate) fn signature_miss(kind: u32) {
+        signature_miss_shape(kind, 0, 0);
+    }
+
+    /// As [`signature_miss`], also recording the signature's record stride and
+    /// the largest argument count the title asked for.
+    ///
+    /// The first miss of one kind logs once, with numbers only: the stride is
+    /// what separates a hideable record shape (a 12-byte dispatch record) from
+    /// one this host cannot run at all (a 100-byte ray-dispatch record), and
+    /// without it the log names the type but not what it would take to encode
+    /// it. `stride` and `max` are zero for the pseudo-kinds, which have no
+    /// record.
+    pub(crate) fn signature_miss_shape(kind: u32, stride: u32, max: u32) {
         let mut map = SIGNATURE_MISSES
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -814,6 +827,8 @@ pub(crate) mod census {
         if *count == 1 {
             tracing::warn!(
                 kind,
+                stride,
+                max,
                 "ExecuteIndirect: a signature layout no wire command can express"
             );
         }
