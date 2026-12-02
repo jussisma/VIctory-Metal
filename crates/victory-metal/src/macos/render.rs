@@ -2231,6 +2231,9 @@ pub struct RenderEncoder<'a> {
     /// Wire pipeline selected for the pass's last draw-family work.
     trace_pipeline_id: u64,
     frame_audit: Option<crate::macos::trace::AuditPoint>,
+    /// Whether the C69 framegraph probe is recording this pass's frame. Set at
+    /// construction so the encoder reads no schedule on a plain boot.
+    framegraph: bool,
     /// Synthesized rect-list vertex/index buffers kept alive until the render
     /// encoder ends. Metal's command buffer retains resources named by encoded
     /// draws, so they can be released after `endEncoding`.
@@ -2290,6 +2293,7 @@ impl<'a> RenderEncoder<'a> {
             trace_attachment: "offscreen",
             trace_pipeline_id: 0,
             frame_audit: None,
+            framegraph: crate::macos::framegraph::frame_open(),
             rect_list_scratch: Vec::new(),
             // A `GraphicsPipeline` never installs an `MTLVertexDescriptor`, so
             // no slot of it is dynamic: the plain selector stays correct for
@@ -2336,6 +2340,7 @@ impl<'a> RenderEncoder<'a> {
             trace_attachment,
             trace_pipeline_id: 0,
             frame_audit: None,
+            framegraph: crate::macos::framegraph::frame_open(),
             rect_list_scratch: Vec::new(),
             // Set by `set_pipeline_state` from the bound pipeline's own
             // descriptor; until then no slot is known to be dynamic.
@@ -2373,24 +2378,54 @@ impl<'a> RenderEncoder<'a> {
     }
 
     fn finish_state_trace(&mut self) {
-        if let Some(pass) = self.state_trace.take() {
-            let pipeline_id = self.trace_pipeline_id;
-            let wanted = pass.draws() > 0
-                && (self.frame_audit.is_some() || state_trace::should_sample_pipeline(pipeline_id));
-            let sample = if wanted {
-                self.encode_state_sample(pass.sample_targets(), pipeline_id)
-            } else {
-                None
-            };
-            // A `DontCare` colour attachment that a later pass samples has no
-            // defined contents. Counting the pair is a named defect: the
-            // sample plan skips the read, and the counter says why the colour
-            // verdict for this pass is unmeasured rather than zero.
-            if wanted && pass.color_store() == Some(MTL_STORE_ACTION_DONT_CARE) {
-                state_trace::note_color_store_dont_care_sampled();
+        let Some(pass) = self.state_trace.take() else {
+            return;
+        };
+        let pipeline_id = self.trace_pipeline_id;
+        let ordinary = pass.ordinary();
+        // The C69 framegraph probe tags every drawn pass of a probed frame; the
+        // same sample then serves both outputs when the ordinary trace is armed
+        // too. The tag is built after the encoder ended, so every attachment
+        // ordinal names a bound subresource.
+        let tag = if pass.draws() > 0 {
+            let (pipelines, pipeline_count) = pass.pipelines();
+            crate::macos::framegraph::note_pass(
+                pass.info(),
+                pass.draws(),
+                pipelines,
+                pipeline_count,
+            )
+        } else {
+            None
+        };
+        let wanted_ordinary = ordinary
+            && pass.draws() > 0
+            && (self.frame_audit.is_some() || state_trace::should_sample_pipeline(pipeline_id));
+        let targets = pass.sample_targets();
+        let sample = if (wanted_ordinary || tag.is_some()) && targets.is_some() {
+            let started = tag.map(|_| std::time::Instant::now());
+            let sample = self.encode_state_sample(targets, pipeline_id, wanted_ordinary, tag);
+            if let Some(started) = started {
+                crate::macos::framegraph::note_encode_ns(started.elapsed());
             }
-            state_trace::finish(pass, sample, pipeline_id);
+            sample
+        } else {
+            if let (Some(tag), None) = (tag, targets) {
+                crate::macos::framegraph::note_skip(
+                    tag,
+                    crate::macos::framegraph::SKIP_NO_COLOUR_TARGET,
+                );
+            }
+            None
+        };
+        // A `DontCare` colour attachment that a later pass samples has no
+        // defined contents. Counting the pair is a named defect: the
+        // sample plan skips the read, and the counter says why the colour
+        // verdict for this pass is unmeasured rather than zero.
+        if wanted_ordinary && pass.color_store() == Some(MTL_STORE_ACTION_DONT_CARE) {
+            state_trace::note_color_store_dont_care_sampled();
         }
+        state_trace::finish(pass, sample, pipeline_id);
     }
 
     /// Encodes a bounded whole-frame grid of colour attachment 0 into a shared
@@ -2413,7 +2448,22 @@ impl<'a> RenderEncoder<'a> {
         &mut self,
         targets: Option<state_trace::PassSample>,
         pipeline_id: u64,
+        ordinary: bool,
+        framegraph: Option<crate::macos::framegraph::FrameGraphTag>,
     ) -> Option<state_trace::PendingSample> {
+        let note_skip = |framegraph: Option<crate::macos::framegraph::FrameGraphTag>,
+                         reason: &'static str| {
+            if let Some(tag) = framegraph {
+                crate::macos::framegraph::note_skip(tag, reason);
+            }
+        };
+        let note_failure = |framegraph: Option<crate::macos::framegraph::FrameGraphTag>,
+                            reason: &'static str| {
+            if let Some(tag) = framegraph {
+                crate::macos::framegraph::note_sample_failure();
+                crate::macos::framegraph::note_skip(tag, reason);
+            }
+        };
         let targets = targets?;
         let target = targets.target;
         let plan = state_trace::sample_plan(
@@ -2433,6 +2483,7 @@ impl<'a> RenderEncoder<'a> {
                 // skip instead of a silent no-op.
                 None => {
                     state_trace::note_sample_skip(state_trace::SAMPLE_SKIP_MSAA_NO_RESOLVE);
+                    note_skip(framegraph, state_trace::SAMPLE_SKIP_MSAA_NO_RESOLVE);
                     return None;
                 }
             },
@@ -2441,12 +2492,14 @@ impl<'a> RenderEncoder<'a> {
                     Some(scratch) => (scratch, scratch.texture as usize),
                     None => {
                         state_trace::note_sample_skip(state_trace::SAMPLE_SKIP_RESOLVE_FAILED);
+                        note_failure(framegraph, crate::macos::framegraph::SKIP_SAMPLE_FAILED);
                         return None;
                     }
                 }
             }
             state_trace::SamplePlan::Skip(reason) => {
                 state_trace::note_sample_skip(reason);
+                note_skip(framegraph, reason);
                 return None;
             }
         };
@@ -2454,6 +2507,7 @@ impl<'a> RenderEncoder<'a> {
             state_trace::sample_grid(source.bytes_per_texel, source.width, source.height)
         else {
             state_trace::note_sample_skip(state_trace::SAMPLE_SKIP_FORMAT);
+            note_skip(framegraph, state_trace::SAMPLE_SKIP_FORMAT);
             return None;
         };
         let len = grid.len;
@@ -2464,6 +2518,7 @@ impl<'a> RenderEncoder<'a> {
         if buffer.is_null() {
             release_scratch(scratch);
             state_trace::note_sample_failure("sample buffer allocation failed");
+            note_failure(framegraph, crate::macos::framegraph::SKIP_SAMPLE_BUFFER);
             return None;
         }
         // SAFETY: `cb` is the live command buffer whose render encoder just
@@ -2474,6 +2529,7 @@ impl<'a> RenderEncoder<'a> {
             unsafe { objc::msg_send_void_0(buffer, objc::sel(c"release")) };
             release_scratch(scratch);
             state_trace::note_sample_failure("blit encoder unavailable");
+            note_failure(framegraph, crate::macos::framegraph::SKIP_BLIT_ENCODER);
             return None;
         }
         let block = grid.block;
@@ -2483,13 +2539,17 @@ impl<'a> RenderEncoder<'a> {
             depth: 1,
         };
         // The opt-in 4K frame audit samples the UI band, including the
-        // rightmost column. Ordinary pass probes keep their full-target grid.
-        let (start_x, start_y, width, height) =
-            if self.frame_audit.is_some() && (source.width, source.height) == (3840, 2160) {
-                (3550, 2044, 290, 61)
-            } else {
-                (0, 0, source.width, source.height)
-            };
+        // rightmost column. Ordinary pass probes keep their full-target grid,
+        // and the C69 framegraph probe always keeps it: its whole point is the
+        // 3D scene the UI band cannot see.
+        let (start_x, start_y, width, height) = if framegraph.is_none()
+            && self.frame_audit.is_some()
+            && (source.width, source.height) == (3840, 2160)
+        {
+            (3550, 2044, 290, 61)
+        } else {
+            (0, 0, source.width, source.height)
+        };
         for grid_row in 0..grid.grid {
             let y = start_y
                 + state_trace::sample_block_origin(grid_row, grid.grid, height, grid.block);
@@ -2532,6 +2592,7 @@ impl<'a> RenderEncoder<'a> {
             unsafe { objc::msg_send_void_0(buffer, objc::sel(c"release")) };
             release_scratch(scratch);
             state_trace::note_sample_failure("command buffer retain failed");
+            note_failure(framegraph, crate::macos::framegraph::SKIP_COMMAND_BUFFER);
             return None;
         }
         if scratch != 0 {
@@ -2551,6 +2612,8 @@ impl<'a> RenderEncoder<'a> {
                     [start_x, start_y, width, height],
                 )
             }),
+            ordinary,
+            framegraph,
         })
     }
 
@@ -2650,6 +2713,7 @@ impl<'a> RenderEncoder<'a> {
         self.trace_pipeline_id = pipeline_id;
         if let Some(pass) = self.state_trace.as_mut() {
             pass.note_landing_pipeline(state_trace::pipeline_landing_for(state));
+            pass.note_pipeline(pipeline_id);
         }
         // The pipeline's own descriptor is authoritative for which slots carry
         // a draw-time stride; every later vertex bind consults this set.
@@ -4165,7 +4229,7 @@ impl<'a> RenderEncoder<'a> {
                 self.note_depth_test(depth_state, false);
             }
         }
-        if state_trace::enabled() {
+        if state_trace::enabled() || self.framegraph {
             // The descriptor is the only place a v3 pass's load/store and
             // attachment formats are visible to the encoder.
             self.state_trace = read_pass_info(descriptor)
@@ -4339,6 +4403,7 @@ fn read_pass_info(descriptor: objc::Id) -> Option<state_trace::PassInfo> {
     let mut color_store = 0usize;
     let mut sample = None;
     let mut resolve = None;
+    let mut color_targets = [None; state_trace::MAX_LANDED_ATTACHMENTS];
     let mut landing = [state_trace::LandingTarget::default(); state_trace::MAX_LANDED_ATTACHMENTS];
     for index in 0..MAX_COLOR_ATTACHMENTS {
         // SAFETY: `attachments` is the colour attachment array and `index` is
@@ -4373,6 +4438,13 @@ fn read_pass_info(descriptor: objc::Id) -> Option<state_trace::PassInfo> {
                     bound: true,
                 };
             }
+            let level = objc::msg_send_usize_0(attachment, objc::sel(c"level"));
+            let slice = objc::msg_send_usize_0(attachment, objc::sel(c"slice"));
+            if let Some(slot) = color_targets.get_mut(index) {
+                *slot = Some(state_trace::SampleTarget::of(
+                    texture, width, height, level, slice,
+                ));
+            }
             if index == 0 {
                 let parsed = PixelFormat::from_mtl_pixel_format(format);
                 color_format = parsed;
@@ -4385,11 +4457,7 @@ fn read_pass_info(descriptor: objc::Id) -> Option<state_trace::PassInfo> {
                     // rendered into, not level 0 slice 0, and carries the
                     // texture's sample count so a multisampled attachment is
                     // never read as single-sample storage.
-                    let level = objc::msg_send_usize_0(attachment, objc::sel(c"level"));
-                    let slice = objc::msg_send_usize_0(attachment, objc::sel(c"slice"));
-                    sample = Some(state_trace::SampleTarget::of(
-                        texture, width, height, level, slice,
-                    ));
+                    sample = color_targets[0];
                     let resolved = objc::msg_send_id_0(attachment, objc::sel(c"resolveTexture"));
                     if !resolved.is_null() {
                         let rwidth = objc::msg_send_usize_0(resolved, objc::sel(c"width")) as u32;
@@ -4408,6 +4476,7 @@ fn read_pass_info(descriptor: objc::Id) -> Option<state_trace::PassInfo> {
     let mut depth_attachment = false;
     let mut depth_load = 0usize;
     let mut depth_format = 0usize;
+    let mut depth_target = None;
     // SAFETY: `descriptor` is a live render pass descriptor.
     let depth = unsafe { objc::msg_send_id_0(descriptor, objc::sel(c"depthAttachment")) };
     if !depth.is_null() {
@@ -4419,6 +4488,13 @@ fn read_pass_info(descriptor: objc::Id) -> Option<state_trace::PassInfo> {
             unsafe {
                 depth_load = objc::msg_send_usize_0(depth, objc::sel(c"loadAction"));
                 depth_format = objc::msg_send_usize_0(texture, objc::sel(c"pixelFormat"));
+                let width = objc::msg_send_usize_0(texture, objc::sel(c"width")) as u32;
+                let height = objc::msg_send_usize_0(texture, objc::sel(c"height")) as u32;
+                let level = objc::msg_send_usize_0(depth, objc::sel(c"level"));
+                let slice = objc::msg_send_usize_0(depth, objc::sel(c"slice"));
+                depth_target = Some(state_trace::SampleTarget::of(
+                    texture, width, height, level, slice,
+                ));
             }
         }
     }
@@ -4432,6 +4508,8 @@ fn read_pass_info(descriptor: objc::Id) -> Option<state_trace::PassInfo> {
         depth_format,
         sample,
         resolve,
+        color_targets,
+        depth_target,
         landing,
     })
 }
@@ -6503,6 +6581,13 @@ pub mod state_trace {
         /// The descriptor's `resolveTexture` for colour attachment 0, when the
         /// pass already resolved its multisample storage into one.
         pub resolve: Option<SampleTarget>,
+        /// Every bound colour attachment's own subresource, bounded to
+        /// [`MAX_LANDED_ATTACHMENTS`]. The C69 framegraph probe names them by
+        /// ordinal, format, extent, level and slice; only index 0 is sampled.
+        pub color_targets: [Option<SampleTarget>; MAX_LANDED_ATTACHMENTS],
+        /// The bound depth texture's subresource, when the pass has one. The
+        /// C69 framegraph probe names it; it is never sampled.
+        pub depth_target: Option<SampleTarget>,
         /// The first [`MAX_LANDED_ATTACHMENTS`] colour attachments as bound.
         pub landing: [LandingTarget; MAX_LANDED_ATTACHMENTS],
     }
@@ -6890,6 +6975,14 @@ pub mod state_trace {
         landing: Option<PipelineLanding>,
         /// Per-pass colour-landing counters.
         landing_facts: LandingFacts,
+        /// Distinct wire pipeline ids encoded in this pass, first-encoded order.
+        pipelines: [u64; 4],
+        /// Pipelines retained in [`Self::pipelines`].
+        pipeline_count: u8,
+        /// Whether the ordinary `VICTORY_METAL_STATE_TRACE` accounting may
+        /// consume this pass. `false` when only the C69 framegraph probe armed
+        /// the encoder, so no ordinary counter or line is perturbed.
+        ordinary: bool,
     }
 
     /// A retained pass attachment sample that has not completed yet.
@@ -6915,6 +7008,11 @@ pub mod state_trace {
         /// Wire pipeline handle the sampled pass encoded with.
         pub(crate) pipeline_id: u64,
         pub(crate) audit: Option<(crate::macos::trace::AuditPoint, usize, [u32; 4])>,
+        /// Whether the ordinary trace accounting may consume this sample.
+        /// `false` when only the C69 framegraph probe queued it.
+        pub(crate) ordinary: bool,
+        /// The C69 framegraph tag, when this sample belongs to a probed frame.
+        pub(crate) framegraph: Option<crate::macos::framegraph::FrameGraphTag>,
     }
 
     impl PendingSample {
@@ -7956,7 +8054,7 @@ pub mod state_trace {
     }
 
     /// Names the depth attachment's `MTLPixelFormat` value.
-    const fn depth_format_name(value: usize) -> &'static str {
+    pub(crate) const fn depth_format_name(value: usize) -> &'static str {
         match value {
             252 => "depth32float",
             260 => "depth32float_stencil8",
@@ -7966,7 +8064,8 @@ pub mod state_trace {
         }
     }
 
-    /// Starts recording one pass, or `None` when the trace is off.
+    /// Starts recording one pass, or `None` when neither the ordinary trace nor
+    /// the C69 framegraph probe is armed.
     #[cfg(test)]
     pub(crate) fn begin(info: PassInfo) -> Option<PassState> {
         begin_with_attachment(info, "offscreen")
@@ -7977,7 +8076,9 @@ pub mod state_trace {
         info: PassInfo,
         attachment: &'static str,
     ) -> Option<PassState> {
-        enabled().then_some(PassState {
+        let ordinary = enabled();
+        let framegraph = crate::macos::framegraph::frame_open();
+        (ordinary || framegraph).then_some(PassState {
             info,
             draws: 0,
             topology: [0; 5],
@@ -7990,7 +8091,15 @@ pub mod state_trace {
             attachment,
             landing: None,
             landing_facts: LandingFacts::default(),
+            pipelines: [0; 4],
+            pipeline_count: 0,
+            ordinary,
         })
+    }
+
+    /// Reads the live descriptor's bounded pass shape for the framegraph probe.
+    pub(crate) fn read_pass_info(descriptor: objc::Id) -> Option<PassInfo> {
+        super::read_pass_info(descriptor)
     }
 
     impl PassState {
@@ -8025,10 +8134,29 @@ pub mod state_trace {
             self.cull = Some(cull);
             self.winding = Some(winding);
             self.note_landing_draw(indexed);
-            with_global(|global| {
-                global.cull[cull_index(cull)] += 1;
-                global.winding[winding_index(winding)] += 1;
-            });
+            // The C69 framegraph probe records pass state without arming the
+            // ordinary trace; its pass line carries no cull/winding field, so
+            // the ordinary counters stay untouched in that mode.
+            if self.ordinary {
+                with_global(|global| {
+                    global.cull[cull_index(cull)] += 1;
+                    global.winding[winding_index(winding)] += 1;
+                });
+            }
+        }
+
+        /// Records the wire pipeline id encoded in this pass, first-encoded
+        /// order, at most four distinct ids.
+        pub(crate) fn note_pipeline(&mut self, pipeline_id: u64) {
+            if pipeline_id == 0 {
+                return;
+            }
+            let count = usize::from(self.pipeline_count);
+            if count >= self.pipelines.len() || self.pipelines[..count].contains(&pipeline_id) {
+                return;
+            }
+            self.pipelines[count] = pipeline_id;
+            self.pipeline_count += 1;
         }
 
         /// Folds one encoded draw into this pass's colour-landing counters.
@@ -8094,6 +8222,21 @@ pub mod state_trace {
             self.draws
         }
 
+        /// The bounded descriptor shape this pass encoded with.
+        pub(crate) fn info(&self) -> &PassInfo {
+            &self.info
+        }
+
+        /// Distinct wire pipeline ids encoded in this pass, first-encoded order.
+        pub(crate) fn pipelines(&self) -> ([u64; 4], u8) {
+            (self.pipelines, self.pipeline_count)
+        }
+
+        /// Whether the ordinary trace accounting may consume this pass.
+        pub(crate) fn ordinary(&self) -> bool {
+            self.ordinary
+        }
+
         /// The colour subresource this pass can sample, its resolve texture and
         /// the store action that decides whether either holds defined colour.
         pub(crate) fn sample_targets(&self) -> Option<PassSample> {
@@ -8156,24 +8299,44 @@ pub mod state_trace {
     /// Registers a retained sample for later, non-blocking readback.
     pub(crate) fn record_sample(sample: PendingSample) {
         with_global(|global| {
-            if global.sample_requests >= MAX_SAMPLED_PASSES {
-                // This sample went beyond the composition budget and is one of
-                // the bounded per-pipeline extras.
-                global.pipeline_sample_requests = global.pipeline_sample_requests.saturating_add(1);
+            if sample.ordinary {
+                if global.sample_requests >= MAX_SAMPLED_PASSES {
+                    // This sample went beyond the composition budget and is one
+                    // of the bounded per-pipeline extras.
+                    global.pipeline_sample_requests =
+                        global.pipeline_sample_requests.saturating_add(1);
+                }
+                global.sample_requests += 1;
+                if sample.pipeline_id != 0
+                    && !global.sampled_pipelines.contains(&sample.pipeline_id)
+                    && global.sampled_pipelines.len() < MAX_PIPELINE_RT_SAMPLED
+                {
+                    global.sampled_pipelines.push(sample.pipeline_id);
+                }
             }
-            global.sample_requests += 1;
-            if sample.pipeline_id != 0
-                && !global.sampled_pipelines.contains(&sample.pipeline_id)
-                && global.sampled_pipelines.len() < MAX_PIPELINE_RT_SAMPLED
-            {
-                global.sampled_pipelines.push(sample.pipeline_id);
-            }
-            let limit = MAX_PENDING_SAMPLES + if sample.audit.is_some() { 40 } else { 0 };
-            if global.pending.len() >= limit {
+            // The C69 framegraph probe samples every drawn pass of a probed
+            // frame, so it gets its own bounded in-flight budget instead of
+            // consuming the ordinary one. Ordinary samples keep exactly their
+            // historical limit.
+            let framegraph = sample.framegraph.is_some();
+            let limit = MAX_PENDING_SAMPLES
+                + if framegraph {
+                    crate::macos::framegraph::MAX_PENDING_SAMPLES
+                } else {
+                    0
+                }
+                + if sample.audit.is_some() { 40 } else { 0 };
+            while global.pending.len() >= limit {
                 if let Some(oldest) = global.pending.first() {
                     oldest.release();
+                    if let Some(tag) = oldest.framegraph {
+                        crate::macos::framegraph::note_sample_dropped(tag);
+                    }
                 }
                 global.pending.remove(0);
+            }
+            if let Some(tag) = sample.framegraph {
+                crate::macos::framegraph::note_sample_recorded(tag.frame);
             }
             global.pending.push(sample);
         });
@@ -8265,6 +8428,8 @@ pub mod state_trace {
                 global.pending.push(sample);
                 continue;
             }
+            let mut completed = false;
+            let mut verdict = None;
             if status == 4 {
                 // SAFETY: the command buffer completed, so the shared buffer
                 // contents are stable for the CPU read below.
@@ -8273,71 +8438,97 @@ pub mod state_trace {
                     // SAFETY: the buffer holds exactly `grid.len` bytes.
                     let bytes =
                         unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), sample.grid.len) };
-                    let (nonzero, distinct) = count_bytes(bytes);
-                    let block_bytes = sample.grid.block_bytes();
-                    // Cycle 32: the buffer is a row-major grid of blocks, so
-                    // block 0 is the top-left window and the window at the
-                    // middle of the grid is the centre window. Both counters
-                    // stay meaningful on the wider plan.
-                    let corner = nonzero_in_block(bytes, 0, block_bytes);
-                    let centre =
-                        nonzero_in_block(bytes, sample.grid.centre_block(), block_bytes);
-                    global.pass_sampled_passes += 1;
-                    global.pass_nonzero_after_draw = nonzero;
-                    global.pass_sample_bytes = sample.grid.len as u64;
-                    global.pass_sample_distinct_values = distinct;
-                    global.pass_corner_nonzero = corner;
-                    global.pass_centre_nonzero = centre;
+                    let read_started = std::time::Instant::now();
                     // Cycle 32: the colour verdict, measured with the swapchain
                     // probe's own classifier. A format the classifier cannot
                     // read keeps the byte verdict and names the pixel verdict
                     // unavailable instead of publishing zeros.
-                    let verdict = analyze_sample(bytes, sample.grid, sample.order);
-                    if let Some((point, rt, region)) = sample.audit
-                        && let Some(verdict) = verdict
-                    {
-                        let crc = crate::macos::present::crc64_ecma_update(0, bytes);
-                        eprintln!(
-                            "frame_audit_rt {point} pipeline={} rt={rt} region={region:?} pixels={} luma={} min_rgba={:?} max_rgba={:?} crc={crc:016x}",
-                            sample.pipeline_id,
-                            verdict.pixels,
-                            verdict.unique_luma_buckets,
-                            verdict.min_rgba,
-                            verdict.max_rgba,
-                        );
+                    verdict = analyze_sample(bytes, sample.grid, sample.order);
+                    if sample.framegraph.is_some() {
+                        crate::macos::framegraph::note_read_ns(read_started.elapsed());
                     }
-                    global.pass_pixel_verdict = verdict;
-                    global.pass_pixel_skip = if verdict.is_none() {
-                        Some(SAMPLE_PIXEL_SKIP_FORMAT)
-                    } else {
-                        None
-                    };
-                    // Per-pipeline RT evidence: name the pipeline whose pass was
-                    // sampled and what its post-draw pixels actually are. The
-                    // ledger is bounded (32 pipelines) and updates a cumulative
-                    // maximum, so it names a geometry pipeline once per boot.
-                    if sample.pipeline_id != 0 {
-                        let distinct_pixels = verdict
-                            .map_or_else(|| count_pixels(bytes), |verdict| verdict.pixels);
-                        crate::macos::trace::note_pipeline_rt_sample_color(
-                            sample.pipeline_id,
-                            nonzero,
-                            distinct_pixels,
-                            verdict.map(|verdict| crate::macos::trace::RtColorVerdict {
-                                pixels: verdict.pixels,
-                                nonzero_pixels: verdict.nonzero_pixels,
-                                unique_luma_buckets: verdict.unique_luma_buckets,
-                                min_rgba: verdict.min_rgba,
-                                max_rgba: verdict.max_rgba,
-                                mean_rgba: verdict.mean_rgba,
-                            }),
-                        );
+                    completed = true;
+                    if sample.ordinary {
+                        let (nonzero, distinct) = count_bytes(bytes);
+                        let block_bytes = sample.grid.block_bytes();
+                        // Cycle 32: the buffer is a row-major grid of blocks, so
+                        // block 0 is the top-left window and the window at the
+                        // middle of the grid is the centre window. Both counters
+                        // stay meaningful on the wider plan.
+                        let corner = nonzero_in_block(bytes, 0, block_bytes);
+                        let centre =
+                            nonzero_in_block(bytes, sample.grid.centre_block(), block_bytes);
+                        global.pass_sampled_passes += 1;
+                        global.pass_nonzero_after_draw = nonzero;
+                        global.pass_sample_bytes = sample.grid.len as u64;
+                        global.pass_sample_distinct_values = distinct;
+                        global.pass_corner_nonzero = corner;
+                        global.pass_centre_nonzero = centre;
+                        if let Some((point, rt, region)) = sample.audit
+                            && let Some(verdict) = verdict
+                        {
+                            let crc = crate::macos::present::crc64_ecma_update(0, bytes);
+                            eprintln!(
+                                "frame_audit_rt {point} pipeline={} rt={rt} region={region:?} pixels={} luma={} min_rgba={:?} max_rgba={:?} crc={crc:016x}",
+                                sample.pipeline_id,
+                                verdict.pixels,
+                                verdict.unique_luma_buckets,
+                                verdict.min_rgba,
+                                verdict.max_rgba,
+                            );
+                        }
+                        global.pass_pixel_verdict = verdict;
+                        global.pass_pixel_skip = if verdict.is_none() {
+                            Some(SAMPLE_PIXEL_SKIP_FORMAT)
+                        } else {
+                            None
+                        };
+                        // Per-pipeline RT evidence: name the pipeline whose pass
+                        // was sampled and what its post-draw pixels actually
+                        // are. The ledger is bounded (32 pipelines) and updates
+                        // a cumulative maximum, so it names a geometry pipeline
+                        // once per boot.
+                        if sample.pipeline_id != 0 {
+                            let distinct_pixels = verdict
+                                .map_or_else(|| count_pixels(bytes), |verdict| verdict.pixels);
+                            crate::macos::trace::note_pipeline_rt_sample_color(
+                                sample.pipeline_id,
+                                nonzero,
+                                distinct_pixels,
+                                verdict.map(|verdict| crate::macos::trace::RtColorVerdict {
+                                    pixels: verdict.pixels,
+                                    nonzero_pixels: verdict.nonzero_pixels,
+                                    unique_luma_buckets: verdict.unique_luma_buckets,
+                                    min_rgba: verdict.min_rgba,
+                                    max_rgba: verdict.max_rgba,
+                                    mean_rgba: verdict.mean_rgba,
+                                }),
+                            );
+                        }
                     }
-                } else {
-                    global.pass_sample_failures += 1;
+                }
+            }
+            if completed {
+                if let Some(tag) = sample.framegraph {
+                    let result = verdict.map_or(
+                        crate::macos::framegraph::PassResult::Skip(SAMPLE_PIXEL_SKIP_FORMAT),
+                        crate::macos::framegraph::PassResult::Measured,
+                    );
+                    crate::macos::framegraph::note_result(tag, result);
                 }
             } else {
-                global.pass_sample_failures += 1;
+                if sample.ordinary {
+                    global.pass_sample_failures += 1;
+                }
+                if let Some(tag) = sample.framegraph {
+                    crate::macos::framegraph::note_sample_failure();
+                    crate::macos::framegraph::note_result(
+                        tag,
+                        crate::macos::framegraph::PassResult::Skip(
+                            crate::macos::framegraph::SKIP_SAMPLE_FAILED,
+                        ),
+                    );
+                }
             }
             sample.release();
         }
@@ -8412,10 +8603,23 @@ pub mod state_trace {
         }
     }
 
-    /// Publishes one finished pass into the aggregate counters.
+    /// Publishes one finished pass into the aggregate counters and queues its
+    /// attachment sample.
+    ///
+    /// The pass is folded into the ordinary `VICTORY_METAL_STATE_TRACE`
+    /// counters only when that trace armed the encoder ([`PassState::ordinary`]).
+    /// A pass recorded only for the C69 framegraph probe still queues its
+    /// sample, but publishes no ordinary counter or line.
     pub(crate) fn finish(pass: PassState, sample: Option<PendingSample>, pipeline_id: u64) {
-        // A `PassState` only exists when the trace was armed at `begin`, so the
-        // sample it carries is never dropped here.
+        if pass.ordinary {
+            finish_ordinary(&pass, pipeline_id);
+        }
+        if let Some(sample) = sample {
+            record_sample(sample);
+        }
+    }
+
+    fn finish_ordinary(pass: &PassState, pipeline_id: u64) {
         let dominant = {
             let mut best = 0usize;
             let mut mixed = false;
@@ -8515,9 +8719,15 @@ pub mod state_trace {
         if let Some(line) = log_line {
             eprintln!("{}", line.line());
         }
-        if let Some(sample) = sample {
-            record_sample(sample);
-        }
+    }
+
+    /// Drains completed samples without blocking.
+    ///
+    /// The C69 framegraph probe calls this when a frame starts (and at process
+    /// end), so a probed frame's samples are classified and released even
+    /// before the final telemetry report.
+    pub(crate) fn poll() {
+        with_global(poll_samples);
     }
 
     /// The current aggregate report, polling completed samples first.
@@ -8706,6 +8916,8 @@ pub mod state_trace {
                 depth_format: 0,
                 sample: None,
                 resolve: None,
+                color_targets: [None; MAX_LANDED_ATTACHMENTS],
+                depth_target: None,
                 landing: [LandingTarget::default(); MAX_LANDED_ATTACHMENTS],
             }
         }

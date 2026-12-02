@@ -20783,6 +20783,20 @@ impl DirectMetalTransport {
                 }
             }
         }
+        // C69: name the presented texture for the framegraph probe. The pass
+        // records of this submission are encoded later, so the probe compares
+        // the presented ordinal against their colour attachments when the
+        // frame closes. Off unless `VICTORY_PROBE_FRAMEGRAPH_FRAME` armed a
+        // frame in this thread's context.
+        if crate::macos::framegraph::enabled() {
+            for command in &submission.commands {
+                if let CommandV3::Present(present) = command
+                    && let Some(surface) = state.surfaces.get(&present.surface_id)
+                {
+                    crate::macos::framegraph::note_present(surface.as_raw() as usize);
+                }
+            }
+        }
 
         UNKNOWN_HANDLE_ID.store(0, std::sync::atomic::Ordering::Relaxed);
         // Cycle 55: drop any scene-probe target a previous submission left
@@ -21180,6 +21194,35 @@ impl DirectMetalTransport {
                             probe.attach(descriptor);
                         }
                         if indirect_pass {
+                            // C69: the indirect executor does not build a
+                            // `RenderEncoder`, so the framegraph probe names
+                            // this drawn pass as a counted skip instead of
+                            // letting a probed frame silently lack its line.
+                            if crate::macos::framegraph::enabled() {
+                                let mut pipelines = [0u64; 4];
+                                let mut pipeline_count = 0u8;
+                                for op in &ops {
+                                    let PreparedRenderOp::Pipeline { pipeline_id, .. } = op else {
+                                        continue;
+                                    };
+                                    let id = *pipeline_id;
+                                    if id == 0 {
+                                        continue;
+                                    }
+                                    let used = usize::from(pipeline_count);
+                                    if used >= pipelines.len() || pipelines[..used].contains(&id) {
+                                        continue;
+                                    }
+                                    pipelines[used] = id;
+                                    pipeline_count += 1;
+                                }
+                                crate::macos::framegraph::note_unobserved_pass(
+                                    descriptor,
+                                    draws,
+                                    pipelines,
+                                    pipeline_count,
+                                );
+                            }
                             // ADR-210: rewrite every indirect rect-list record
                             // on the GPU before this pass's render encoder
                             // exists. Encoder boundaries serialize on the GPU,

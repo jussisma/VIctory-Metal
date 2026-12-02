@@ -214,7 +214,21 @@ struct FrameAudit {
     submission: Option<u32>,
     work: u32,
     textures: Vec<usize>,
+    /// Whether the ordinary `VICTORY_METAL_FRAME_AUDIT` audit is armed for this
+    /// frame. The C69 framegraph probe reuses the frame context (and its
+    /// ordinals) with this off, so it never arms the ordinary audit's lines,
+    /// UI-band sample or snapshot work.
+    audit: bool,
 }
+
+/// Texture ordinals one frame's audit registry remembers.
+///
+/// A title frame can bind more render targets than the first C69 probe could
+/// name (C69 raised this from 64), so a cross-pass comparison stays possible;
+/// past the bound the ordinal is `0`, which a reader treats as unnamed rather
+/// than as a handle. The registry is per frame and bounded, so a hostile stream
+/// cannot grow it.
+const MAX_FRAME_AUDIT_TEXTURES: usize = 512;
 
 thread_local! {
     static FRAME_AUDIT: std::cell::RefCell<FrameAudit> = Default::default();
@@ -222,22 +236,39 @@ thread_local! {
 
 /// Runs one host submission with its frame audit enabled.
 pub fn with_frame_audit<T>(frame: u64, submission: u32, run: impl FnOnce() -> T) -> T {
+    with_frame_context(frame, submission, true, run)
+}
+
+/// Runs one host submission with only the C69 framegraph probe in context.
+///
+/// This establishes the per-frame attachment ordinals
+/// ([`audit_texture`]) and the frame identity the probe names, without arming
+/// the ordinary audit's lines, UI-band sample or pass snapshot work.
+pub fn with_framegraph_frame<T>(frame: u64, submission: u32, run: impl FnOnce() -> T) -> T {
+    with_frame_context(frame, submission, false, run)
+}
+
+fn with_frame_context<T>(frame: u64, submission: u32, audit: bool, run: impl FnOnce() -> T) -> T {
     struct Reset;
     impl Drop for Reset {
         fn drop(&mut self) {
             FRAME_AUDIT.with_borrow_mut(|audit| audit.submission = None);
         }
     }
-    FRAME_AUDIT.with_borrow_mut(|audit| {
-        if audit.frame != frame {
-            *audit = FrameAudit {
+    FRAME_AUDIT.with_borrow_mut(|state| {
+        if state.frame != frame || state.audit != audit {
+            *state = FrameAudit {
                 frame,
                 ..FrameAudit::default()
             };
         }
-        audit.submission = Some(submission);
-        audit.work = 0;
+        state.submission = Some(submission);
+        state.audit = audit;
+        state.work = 0;
     });
+    // The C69 probe opens (or continues) this frame *before* any pass encodes,
+    // so a `Present` recorded at the head of the command list attaches to it.
+    crate::macos::framegraph::note_frame_begin(frame, submission);
     let _reset = Reset;
     run()
 }
@@ -261,6 +292,9 @@ impl std::fmt::Display for AuditPoint {
 
 pub(crate) fn audit_point() -> Option<AuditPoint> {
     FRAME_AUDIT.with_borrow(|audit| {
+        if !audit.audit {
+            return None;
+        }
         Some(AuditPoint {
             frame: audit.frame,
             submission: audit.submission?,
@@ -269,8 +303,18 @@ pub(crate) fn audit_point() -> Option<AuditPoint> {
     })
 }
 
+/// The frame identity in context, whichever mode established it.
+///
+/// `None` outside a [`with_frame_audit`]/[`with_framegraph_frame`] closure.
+pub(crate) fn probe_frame() -> Option<(u64, u32)> {
+    FRAME_AUDIT.with_borrow(|audit| Some((audit.frame, audit.submission?)))
+}
+
 pub(crate) fn audit_next_work() -> Option<AuditPoint> {
     FRAME_AUDIT.with_borrow_mut(|audit| {
+        if !audit.audit {
+            return None;
+        }
         let submission = audit.submission?;
         audit.work += 1;
         Some(AuditPoint {
@@ -286,7 +330,7 @@ pub(crate) fn audit_texture(texture: usize) -> usize {
         if let Some(index) = audit.textures.iter().position(|&known| known == texture) {
             return index + 1;
         }
-        if audit.textures.len() == 64 {
+        if audit.textures.len() == MAX_FRAME_AUDIT_TEXTURES {
             return 0;
         }
         audit.textures.push(texture);

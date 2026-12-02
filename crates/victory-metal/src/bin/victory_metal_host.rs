@@ -819,13 +819,15 @@ impl DaemonExecutor {
                 plan,
             )
         };
-        let result = if let Some(frame) = self
-            .audit_frames
-            .iter()
-            .copied()
-            .find(|frame| self.stats.lock().is_ok_and(|stats| stats.window_presented == *frame))
-        {
+        // The frame number is the historical one the bounded audit uses: the
+        // number of frames the native window has already presented. The C69
+        // framegraph probe reuses it so `VICTORY_PROBE_FRAMEGRAPH_FRAME` names
+        // the same frames `VICTORY_METAL_FRAME_AUDIT` does.
+        let frame = self.stats.lock().map_or(0, |stats| stats.window_presented);
+        let result = if self.audit_frames.contains(&frame) {
             victory_metal::macos::trace::with_frame_audit(frame, submission.sequence, submit)
+        } else if victory_metal::macos::framegraph::enabled() {
+            victory_metal::macos::trace::with_framegraph_frame(frame, submission.sequence, submit)
         } else {
             submit()
         };
@@ -2403,6 +2405,19 @@ fn run(args: Args) -> Result<(), String> {
     // happened many frames before teardown. Off (no report) prints nothing.
     if let Some(report) = victory_metal::macos::present::frame_probe_report() {
         eprintln!("{}", report.log_line());
+    }
+
+    // C69: drain and close any probed framegraph frames first, so their pass
+    // and present lines precede the summary. Off (variable unset) prints
+    // nothing and reads no sample. The GPU is idle at teardown, so the orderly
+    // wait only lets the last probe's deferred reads finish; it never blocks a
+    // render submission.
+    if victory_metal::macos::framegraph::enabled() {
+        let _ = transport.wait_for_gpu();
+        victory_metal::macos::framegraph::flush();
+        if let Some(summary) = victory_metal::macos::framegraph::summary_line() {
+            eprintln!("{summary}");
+        }
     }
 
     // Cycle 31B: one bounded colour verdict line. It exists so nobody reads a
