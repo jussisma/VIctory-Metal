@@ -11819,6 +11819,19 @@ pub(crate) mod pipeline_pass_census {
 
     /// Bounded rows this ledger retains.
     pub(crate) const MAX_PIPELINES: usize = 16;
+    /// Bounded refusal rows retained beside the main ledger.
+    ///
+    /// The main ledger keeps the first [`MAX_PIPELINES`] pipelines a boot
+    /// selects, so a pipeline that is selected late and refused every time
+    /// (the C65 depth-only pass pair) never gets a row. These rows are kept
+    /// separately, by pipeline id, so the refusal is still named in telemetry.
+    pub(crate) const MAX_REFUSALS: usize = 16;
+    /// Bounded admissions served through a colourless variant.
+    ///
+    /// Kept beside the main ledger for the same reason as [`MAX_REFUSALS`]: the
+    /// two live pipelines that need the variant are selected long after the
+    /// first sixteen pipelines have taken every main row.
+    pub(crate) const MAX_DEPTH_ONLY_PASSES: usize = 16;
     /// Colour formats published per pipeline; matches the Metal maximum.
     pub(crate) const MAX_COLOR_FORMATS: usize = 8;
     /// Stable refusal words. A refusal is a named reason, never guest text.
@@ -11923,11 +11936,105 @@ pub(crate) mod pipeline_pass_census {
         omitted: u64,
     }
 
+    /// One pipeline whose every selection was refused, kept even when the main
+    /// ledger is full.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct RefusalRow {
+        pipeline_id: u64,
+        pipeline_raster_sample_count: u32,
+        pipeline_color_formats: Vec<u32>,
+        pipeline_depth_format: u32,
+        pass_raster_sample_count: u32,
+        pass_color_formats: Vec<u32>,
+        pass_depth_format: u32,
+        compatibility: &'static str,
+        refusals: u64,
+    }
+
+    /// Bounded refusal rows plus the count that did not fit.
+    #[derive(Default)]
+    struct RefusalLedger {
+        rows: Vec<RefusalRow>,
+        omitted: u64,
+    }
+
+    /// Bounded `(pipeline_id, admissions)` rows plus the count that did not fit.
+    #[derive(Default)]
+    struct DepthOnlyLedger {
+        rows: Vec<(u64, u64)>,
+        omitted: u64,
+    }
+
     static LEDGER: OnceLock<Mutex<Ledger>> = OnceLock::new();
+    static REFUSALS: OnceLock<Mutex<RefusalLedger>> = OnceLock::new();
+    static DEPTH_ONLY_PASSES: OnceLock<Mutex<DepthOnlyLedger>> = OnceLock::new();
     static FIRST_OBSERVATIONS: AtomicU64 = AtomicU64::new(0);
 
     fn ledger() -> &'static Mutex<Ledger> {
         LEDGER.get_or_init(|| Mutex::new(Ledger::default()))
+    }
+
+    fn refusals() -> &'static Mutex<RefusalLedger> {
+        REFUSALS.get_or_init(|| Mutex::new(RefusalLedger::default()))
+    }
+
+    fn depth_only_passes() -> &'static Mutex<DepthOnlyLedger> {
+        DEPTH_ONLY_PASSES.get_or_init(|| Mutex::new(DepthOnlyLedger::default()))
+    }
+
+    /// Records one refused selection by pipeline id, inside the refusal bound.
+    fn note_refusal(
+        pipeline_id: u64,
+        pipeline_sample_count: u32,
+        pipeline_colors: &[u32],
+        pipeline_depth: u32,
+        pass_sample_count: u32,
+        pass_colors: &[u32],
+        pass_depth: u32,
+        class: Class,
+    ) {
+        if pipeline_id == 0 {
+            return;
+        }
+        let mut ledger = refusals().lock().unwrap_or_else(|poison| poison.into_inner());
+        if let Some(row) = ledger
+            .rows
+            .iter_mut()
+            .find(|row| row.pipeline_id == pipeline_id)
+        {
+            if row.compatibility != class.word()
+                || row.pipeline_color_formats.as_slice() != pipeline_colors
+                || row.pass_color_formats.as_slice() != pass_colors
+                || row.pipeline_depth_format != pipeline_depth
+                || row.pass_depth_format != pass_depth
+            {
+                row.compatibility = class.word();
+                row.pipeline_color_formats = bounded_formats(pipeline_colors);
+                row.pass_color_formats = bounded_formats(pass_colors);
+                row.pipeline_depth_format = pipeline_depth;
+                row.pass_depth_format = pass_depth;
+                row.pipeline_raster_sample_count = pipeline_sample_count;
+                row.pass_raster_sample_count = pass_sample_count;
+            }
+            row.refusals = row.refusals.saturating_add(1);
+            return;
+        }
+        if ledger.rows.len() >= MAX_REFUSALS {
+            ledger.omitted = ledger.omitted.saturating_add(1);
+            return;
+        }
+        ledger.rows.push(RefusalRow {
+            pipeline_id,
+            pipeline_raster_sample_count: pipeline_sample_count,
+            pipeline_color_formats: bounded_formats(pipeline_colors),
+            pipeline_depth_format: pipeline_depth,
+            pass_raster_sample_count: pass_sample_count,
+            pass_color_formats: bounded_formats(pass_colors),
+            pass_depth_format: pass_depth,
+            compatibility: class.word(),
+            refusals: 1,
+        });
+        ledger.rows.sort_by_key(|row| row.pipeline_id);
     }
 
     /// Classifies one pipeline/pass pair from its numeric facts.
@@ -12027,6 +12134,19 @@ pub(crate) mod pipeline_pass_census {
         // must include the numbers that decided it, not only the row a first
         // observation happened to leave. Bounded: at most `NOTES` lines.
         if class.refusal().is_some() {
+            // The main ledger keeps only the first `MAX_PIPELINES` pipelines;
+            // a late pipeline that is refused every time would be invisible in
+            // telemetry. This bounded side list names it by pipeline id.
+            note_refusal(
+                pipeline_id,
+                pipeline_sample_count,
+                pipeline_colors,
+                pipeline_depth,
+                pass_sample_count,
+                pass_colors,
+                pass_depth,
+                class,
+            );
             static REFUSAL_NOTES: AtomicU64 = AtomicU64::new(0);
             let count = REFUSAL_NOTES.fetch_add(1, Ordering::Relaxed) + 1;
             if count as usize <= NOTES {
@@ -12123,6 +12243,56 @@ pub(crate) mod pipeline_pass_census {
         class
     }
 
+    /// Counts one selection admitted through a colour-declaring pipeline's
+    /// colourless variant into a pass that binds no colour attachment.
+    ///
+    /// This is an acceptance, not a refusal: the draw runs, depth and stencil
+    /// behave exactly as the pipeline declares, and only the colour write is
+    /// discarded. The count is kept per pipeline id in a bounded ledger of its
+    /// own (the main ledger is full long before the live pair is selected), so
+    /// a boot can say which pipeline was served this way and how often.
+    pub(crate) fn note_depth_only_pass(pipeline_id: u64) {
+        if pipeline_id == 0 {
+            return;
+        }
+        let mut ledger = depth_only_passes()
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if let Some(row) = ledger
+            .rows
+            .iter_mut()
+            .find(|(row_id, _)| *row_id == pipeline_id)
+        {
+            row.1 = row.1.saturating_add(1);
+            return;
+        }
+        if ledger.rows.len() >= MAX_DEPTH_ONLY_PASSES {
+            ledger.omitted = ledger.omitted.saturating_add(1);
+            return;
+        }
+        ledger.rows.push((pipeline_id, 1));
+        ledger.rows.sort_by_key(|(row_id, _)| *row_id);
+    }
+
+    /// The colourless-admission ledger as one bounded JSON array of rows.
+    fn depth_only_passes_json() -> (String, u64) {
+        let mut ledger = depth_only_passes()
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        ledger.rows.sort_by_key(|(row_id, _)| *row_id);
+        let body = ledger
+            .rows
+            .iter()
+            .map(|(pipeline_id, admissions)| {
+                format!(
+                    "{{\"pipeline_id\": {pipeline_id}, \"admissions\": {admissions}}}"
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        (body, ledger.omitted)
+    }
+
     /// Counts one draw encoded under `pipeline_id`.
     pub(crate) fn note_draw(pipeline_id: u64) {
         if pipeline_id == 0 {
@@ -12204,6 +12374,21 @@ pub(crate) mod pipeline_pass_census {
         (ledger.rows.clone(), ledger.omitted)
     }
 
+    /// Refused pipelines outside the main ledger, sorted by pipeline id.
+    #[cfg(test)]
+    pub(crate) fn refusal_snapshot() -> (Vec<(u64, &'static str, u64)>, u64) {
+        let mut ledger = refusals().lock().unwrap_or_else(|poison| poison.into_inner());
+        ledger.rows.sort_by_key(|row| row.pipeline_id);
+        (
+            ledger
+                .rows
+                .iter()
+                .map(|row| (row.pipeline_id, row.compatibility, row.refusals))
+                .collect(),
+            ledger.omitted,
+        )
+    }
+
     /// The ledger as one bounded JSON array of rows.
     pub(crate) fn json_value() -> String {
         let (rows, omitted) = snapshot();
@@ -12252,17 +12437,73 @@ pub(crate) mod pipeline_pass_census {
             })
             .collect::<Vec<_>>()
             .join(", ");
+        let (refusing, refusing_omitted) = refusals_json();
+        let (depth_only, depth_only_omitted) = depth_only_passes_json();
         format!(
             "{{\"pipelines\": [{body}], \"bounded\": true, \"omitted\": {omitted}, \
-             \"dynamic_slots_bound_without_stride\": {}}}",
+             \"dynamic_slots_bound_without_stride\": {}, \"refusing_pipelines\": \
+             [{refusing}], \"refusing_omitted\": {refusing_omitted}, \
+             \"depth_only_pass_discarded\": [{depth_only}], \
+             \"depth_only_pass_omitted\": {depth_only_omitted}}}",
             crate::macos::vertex_layout::dynamic_slots_bound_without_stride()
         )
+    }
+
+    /// The refusal side ledger as one bounded JSON array of rows.
+    ///
+    /// Same numbers and one fixed word per row as the main ledger, but keyed by
+    /// a pipeline that was refused rather than by the first pipelines a boot
+    /// happened to select. A boot that omits its refusing rows from the main
+    /// ledger still names the pair here.
+    fn refusals_json() -> (String, u64) {
+        let mut ledger = refusals().lock().unwrap_or_else(|poison| poison.into_inner());
+        ledger.rows.sort_by_key(|row| row.pipeline_id);
+        let body = ledger
+            .rows
+            .iter()
+            .map(|row| {
+                let pipeline_colors = row
+                    .pipeline_color_formats
+                    .iter()
+                    .map(u32::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let pass_colors = row
+                    .pass_color_formats
+                    .iter()
+                    .map(u32::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!(
+                    "{{\"pipeline_id\": {}, \"pipeline_raster_sample_count\": {}, \
+                     \"pipeline_color_formats\": [{pipeline_colors}], \
+                     \"pipeline_depth_format\": {}, \"pass_raster_sample_count\": {}, \
+                     \"pass_color_formats\": [{pass_colors}], \"pass_depth_format\": {}, \
+                     \"compatibility\": \"{}\", \"refusals\": {}}}",
+                    row.pipeline_id,
+                    row.pipeline_raster_sample_count,
+                    row.pipeline_depth_format,
+                    row.pass_raster_sample_count,
+                    row.pass_depth_format,
+                    row.compatibility,
+                    row.refusals,
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        (body, ledger.omitted)
     }
 
     /// Drops every row (test-only).
     pub(crate) fn reset() {
         let mut ledger = ledger().lock().unwrap_or_else(|poison| poison.into_inner());
         *ledger = Ledger::default();
+        let mut refusals = refusals().lock().unwrap_or_else(|poison| poison.into_inner());
+        *refusals = RefusalLedger::default();
+        let mut depth_only = depth_only_passes()
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        *depth_only = DepthOnlyLedger::default();
         FIRST_OBSERVATIONS.store(0, Ordering::Relaxed);
     }
 }
@@ -16747,7 +16988,12 @@ fn build_render_ops(
                         None
                     };
                     pipeline_color_numbers.clear();
-                    if !declared_depth_only || colour_pass.is_some() {
+                    // A colour pipeline whose colourless variant serves this
+                    // colourless pass offers no colour attachment to the gate:
+                    // that is the shape Metal will encode. When the variant could
+                    // not be built the declared formats stay, so the pair keeps
+                    // its exact refusal instead of encoding a colour state.
+                    if depth_only.is_none() && (!declared_depth_only || colour_pass.is_some()) {
                         pipeline_color_numbers.extend(
                             declared.color_formats.iter()
                                 .map(|format| format.mtl_pixel_format() as u32),
@@ -16764,6 +17010,14 @@ fn build_render_ops(
                         &pass_color_numbers,
                         pass_depth_number,
                     )?;
+                    // The pair was admitted. When the colour-declaring
+                    // pipeline is served through its colourless variant, the
+                    // draw's colour output is discarded while depth and stencil
+                    // still run under the pipeline's own state: a named
+                    // acceptance, never a silent one.
+                    if depth_only.is_some() {
+                        pipeline_pass_census::note_depth_only_pass(pipeline.pipeline_id);
+                    }
                     check_blend_state(current_blend.as_ref(), PipelineBlend::ContentHashed)?;
                     // The content key's carried rasterizer is authoritative for
                     // this pipeline; it is queued after the pipeline bind.
@@ -16962,7 +17216,12 @@ fn build_render_ops(
                         None
                     };
                     pipeline_color_numbers.clear();
-                    if !declared_depth_only || colour_pass.is_some() {
+                    // A colour pipeline whose colourless variant serves this
+                    // colourless pass offers no colour attachment to the gate:
+                    // that is the shape Metal will encode. When the variant could
+                    // not be built the declared formats stay, so the pair keeps
+                    // its exact refusal instead of encoding a colour state.
+                    if depth_only.is_none() && (!declared_depth_only || colour_pass.is_some()) {
                         pipeline_color_numbers.extend(
                             declared.color_formats.iter()
                                 .map(|format| format.mtl_pixel_format() as u32),
@@ -16979,6 +17238,14 @@ fn build_render_ops(
                         &pass_color_numbers,
                         pass_depth_number,
                     )?;
+                    // The pair was admitted. When the colour-declaring
+                    // pipeline is served through its colourless variant, the
+                    // draw's colour output is discarded while depth and stencil
+                    // still run under the pipeline's own state: a named
+                    // acceptance, never a silent one.
+                    if depth_only.is_some() {
+                        pipeline_pass_census::note_depth_only_pass(pipeline.pipeline_id);
+                    }
                     check_blend_state(current_blend.as_ref(), PipelineBlend::ContentHashed)?;
                     // The content key's carried rasterizer is authoritative for
                     // this pipeline; it is queued after the pipeline bind.
@@ -17150,6 +17417,14 @@ fn build_render_ops(
                         &pass_color_numbers,
                         pass_depth_number,
                     )?;
+                    // The pair was admitted. When the colour-declaring
+                    // pipeline is served through its colourless variant, the
+                    // draw's colour output is discarded while depth and stencil
+                    // still run under the pipeline's own state: a named
+                    // acceptance, never a silent one.
+                    if depth_only.is_some() {
+                        pipeline_pass_census::note_depth_only_pass(pipeline.pipeline_id);
+                    }
                     check_blend_state(current_blend.as_ref(), PipelineBlend::ContentHashed)?;
                     selected_blend = Some(None);
                     state_raw = depth_only.unwrap_or_else(|| entry.raw());
@@ -29362,7 +29637,8 @@ mod pipeline_pass_compatibility_tests {
         COLOR_FORMAT_MISMATCH, COMPATIBLE, Class, DEPTH_ATTACHMENT_MISSING,
         DEPTH_FORMAT_MISMATCH, REFUSAL_COLOR_FORMAT, REFUSAL_DEPTH_ATTACHMENT_MISSING,
         REFUSAL_DEPTH_FORMAT, REFUSAL_SAMPLE_COUNT, SAMPLE_COUNT_MISMATCH, UNKNOWN, classify,
-        json_value, note, note_draw, note_rasterizer, note_rect_list, reset, snapshot,
+        json_value, note, note_depth_only_pass, note_draw, note_rasterizer, note_rect_list,
+        refusal_snapshot, reset, snapshot,
     };
 
     /// `MTLPixelFormatRGBA8Unorm` / `MTLPixelFormatBGRA8Unorm`, the two colour
@@ -29629,5 +29905,80 @@ mod pipeline_pass_compatibility_tests {
                 .all(|pair| pair[0].pipeline_id < pair[1].pipeline_id)
         );
         reset();
+    }
+
+    /// The C65 blind spot: the refusing pipeline is selected after the sixteen
+    /// main rows are taken. The main ledger still omits it, but the refusal
+    /// side ledger names the pair in telemetry instead of only on stderr.
+    #[test]
+    fn a_refused_pipeline_past_the_row_cap_is_named_in_telemetry() {
+        reset();
+        for pipeline_id in 1..=super::pipeline_pass_census::MAX_PIPELINES as u64 {
+            note(pipeline_id, 1, &[RGBA8], 0, 1, &[RGBA8], 0);
+        }
+        // A colour PSO (rgba8unorm) selected into a depth-only pass.
+        let class = note(13312, 1, &[RGBA8], 260, 1, &[], 260);
+        assert_eq!(class, Class::ColorFormatMismatch);
+        assert_eq!(note(13312, 1, &[RGBA8], 260, 1, &[], 260), class);
+
+        let (rows, omitted) = snapshot();
+        assert!(
+            !rows.iter().any(|row| row.pipeline_id == 13312),
+            "the main ledger is full, which is why the side ledger exists"
+        );
+        assert_eq!(
+            omitted, 2,
+            "both selections of the refusing pipeline were past the row cap"
+        );
+        assert_eq!(
+            refusal_snapshot().0,
+            vec![(13312, COLOR_FORMAT_MISMATCH, 2)],
+            "the refusing pipeline is named with its count"
+        );
+        let json = json_value();
+        assert!(
+            json.contains(
+                "\"refusing_pipelines\": [{\"pipeline_id\": 13312, \
+                 \"pipeline_raster_sample_count\": 1, \"pipeline_color_formats\": [70], \
+                 \"pipeline_depth_format\": 260, \"pass_raster_sample_count\": 1, \
+                 \"pass_color_formats\": [], \"pass_depth_format\": 260, \
+                 \"compatibility\": \"color-format-mismatch\", \"refusals\": 2}]"
+            ),
+            "{json}"
+        );
+        assert!(json.contains("\"refusing_omitted\": 0"), "{json}");
+        reset();
+        assert!(refusal_snapshot().0.is_empty(), "reset drops the side rows");
+    }
+
+    /// The admission is counted by pipeline id in the bounded side ledger, so a
+    /// pipeline selected after the main row cap still names itself.
+    #[test]
+    fn a_colourless_admission_is_counted_by_pipeline_id() {
+        reset();
+        for pipeline_id in 1..=super::pipeline_pass_census::MAX_PIPELINES as u64 {
+            note(pipeline_id, 1, &[RGBA8], 0, 1, &[RGBA8], 0);
+        }
+        // The pair after the fix: the pipeline serves the colourless pass
+        // through its colourless variant, so it presents no colour attachment.
+        assert_eq!(note(13312, 1, &[], 260, 1, &[], 260), Class::Compatible);
+        note_depth_only_pass(13312);
+        note_depth_only_pass(13312);
+        note_depth_only_pass(14004);
+
+        let json = json_value();
+        assert!(
+            json.contains(
+                "\"depth_only_pass_discarded\": [{\"pipeline_id\": 13312, \
+                 \"admissions\": 2}, {\"pipeline_id\": 14004, \"admissions\": 1}]"
+            ),
+            "{json}"
+        );
+        assert!(json.contains("\"depth_only_pass_omitted\": 0"), "{json}");
+        reset();
+        assert!(
+            json_value().contains("\"depth_only_pass_discarded\": []"),
+            "reset drops the admission rows"
+        );
     }
 }

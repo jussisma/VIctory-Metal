@@ -1356,9 +1356,32 @@ impl DirectMetalTransport {
         height: u32,
         format: PixelFormat,
     ) -> Result<RenderTarget, MetalError> {
+        self.create_render_target_2d_samples(width, height, format, 1)
+    }
+
+    /// Creates a private, level-0 2D render-target texture with `samples`
+    /// samples.
+    ///
+    /// `samples == 1` is exactly [`Self::create_render_target_2d`]. A
+    /// multi-sample target declares that sample count to every pass that binds
+    /// it, which is how a hardware proof offers a pass whose sample count the
+    /// pipeline cannot serve. Only sample counts Metal supports for a 2D render
+    /// target are accepted; an unsupported count reports its own error.
+    pub fn create_render_target_2d_samples(
+        &self,
+        width: u32,
+        height: u32,
+        format: PixelFormat,
+        samples: u32,
+    ) -> Result<RenderTarget, MetalError> {
         if width == 0 || height == 0 {
             return Err(MetalError::InvalidArg(
                 "render target width and height must be nonzero",
+            ));
+        }
+        if !matches!(samples, 1 | 2 | 4 | 8) {
+            return Err(MetalError::InvalidArg(
+                "render target sample count must be 1, 2, 4 or 8",
             ));
         }
         if width > MAX_RENDER_TARGET_DIMENSION || height > MAX_RENDER_TARGET_DIMENSION {
@@ -1386,6 +1409,16 @@ impl DirectMetalTransport {
                 MTL_STORAGE_MODE_PRIVATE,
             );
             msg_send_void_usize(descriptor, objc::sel(c"setUsage:"), usage);
+            if samples != 1 {
+                // Metal requires an explicitly multisample texture type; a
+                // `texture2DDescriptor` is single-sample by construction.
+                msg_send_void_usize(descriptor, objc::sel(c"setTextureType:"), 4);
+                msg_send_void_usize(
+                    descriptor,
+                    objc::sel(c"setSampleCount:"),
+                    samples as usize,
+                );
+            }
         }
 
         // SAFETY: `device` is a valid `MTLDevice`, `descriptor` is a live
