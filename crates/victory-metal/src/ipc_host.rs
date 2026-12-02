@@ -1474,6 +1474,18 @@ pub struct SessionStats {
     pub texture_registration_refusals: u64,
     /// Last bounded texture-registration refusal reason, or `None`.
     pub texture_registration_reason: Option<String>,
+    /// Usage widens that only updated the entry because the live `MTLTexture`
+    /// already carried every requested bit (C70).
+    pub usage_widened: u64,
+    /// Usage widens that re-created the `MTLTexture` and copied its contents.
+    pub usage_recreated: u64,
+    /// Texel bytes copied by those re-creations, over every level and slice.
+    pub usage_recreate_bytes: u64,
+    /// Usage widens refused before encoding because contents could not be
+    /// preserved, or creation/copy failed.
+    pub usage_recreate_refused: u64,
+    /// Refusals by stable class (`volume_3d`, `multisample`, ...).
+    pub usage_recreate_refusal_classes: BTreeMap<&'static str, u64>,
     /// Pool status: `ready`, `cache-only` or `skipped`.
     pub pool_status: &'static str,
     /// Shared pool counters (all zero when the pool was never created).
@@ -2609,6 +2621,7 @@ impl<E: BatchExecutor> IpcHost<E> {
     /// Safe to call after [`Self::serve_once`] returned an error: the counters
     /// are updated as each frame is answered, not only on a clean summary.
     pub fn session_stats(&self) -> SessionStats {
+        let usage = crate::macos::registry::texture_usage_telemetry();
         SessionStats {
             submissions: self.submissions,
             refused_submissions: self.refused_submissions,
@@ -2645,6 +2658,11 @@ impl<E: BatchExecutor> IpcHost<E> {
             host_translation_reason: self.host_translation_reason.clone(),
             texture_registration_refusals: self.texture_registration_refusals,
             texture_registration_reason: self.last_texture_refusal_reason.clone(),
+            usage_widened: usage.widened,
+            usage_recreated: usage.recreated,
+            usage_recreate_bytes: usage.recreate_bytes,
+            usage_recreate_refused: usage.recreate_refused,
+            usage_recreate_refusal_classes: usage.recreate_refusal_classes,
             // A host that never used its own pool reports the process-wide
             // state: a later session in the same daemon sees the live pool.
             pool_status: match self.compiler_pool.as_ref() {

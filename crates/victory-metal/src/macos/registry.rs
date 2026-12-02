@@ -100,7 +100,7 @@ pub fn binary_archive_census() -> String {
 }
 
 use std::sync::{Arc, Mutex, OnceLock};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::mem;
 
 use crate::abi::VmBufferId;
@@ -1086,8 +1086,12 @@ impl TextureUsage {
         !self.shader_read && !self.shader_write && !self.render_target && !self.depth_stencil
     }
 
-    /// The union of two usage sets, for a handle registered again with a wider
-    /// use (ADR-054: an SRV-first texture later bound as an RTV/DSV).
+    /// The union of two usage sets: the use a handle requested across every
+    /// registration.
+    ///
+    /// This is the *requested* set. Whether a live `MTLTexture` already carries
+    /// a bit is tracked separately by the allocation usage, because the two are
+    /// no longer the same after the creation-time capability filter.
     pub const fn union(self, other: Self) -> Self {
         Self {
             shader_read: self.shader_read || other.shader_read,
@@ -1095,6 +1099,18 @@ impl TextureUsage {
             render_target: self.render_target || other.render_target,
             depth_stencil: self.depth_stencil || other.depth_stencil,
         }
+    }
+
+    /// Whether every allocation bit of `other` is already set here.
+    ///
+    /// `render_target` and `depth_stencil` are two host-side meanings of the one
+    /// Metal `MTLTextureUsageRenderTarget` bit, so either set flag satisfies
+    /// both.
+    const fn contains_usage(self, other: Self) -> bool {
+        (!other.shader_read || self.shader_read)
+            && (!other.shader_write || self.shader_write)
+            && (!(other.render_target || other.depth_stencil)
+                || (self.render_target || self.depth_stencil))
     }
 
     const fn mtl_bits(self) -> usize {
@@ -1110,6 +1126,110 @@ impl TextureUsage {
         }
         bits
     }
+}
+
+/// Whether a texture shape can carry `MTLTextureUsageRenderTarget`.
+///
+/// C70 measured a live boot whose first render pass aborted because a texture
+/// registered as a UAV (`0x13` = pixel-format view, shader read, shader write)
+/// was later bound as colour attachment `[0]`. The driver validates the live
+/// `MTLTexture.usage`, not the host's descriptor bookkeeping, so every texture
+/// Metal can attach must be *allocated* with the render-target bit even when
+/// the first registration only names a sampled or storage use.
+///
+/// The answer comes from the canonical format table and `FormatSupport`, never
+/// a second hand-written format list: colour formats use
+/// [`TextureFormat::is_color_render_target`], depth and combined depth/stencil
+/// formats use [`TextureFormat::is_depth_stencil`]. `FormatSupport` already
+/// decides the device's concrete depth/stencil pixel format
+/// ([`TextureFormat::mtl_pixel_format_on`]), so the shape tested here is the
+/// one Metal will allocate. Three-dimensional textures and block-compressed
+/// formats are the deliberate conservative boundary: a 3D texture is not an
+/// attachment on this path and a BC texture is a read-only sample.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AttachmentCapability {
+    /// Metal can bind a texture of this shape as a colour/depth/stencil target.
+    Supported,
+    /// Block-compressed textures are sampled-only.
+    BlockCompressed,
+    /// 3D textures are outside the attachment boundary here.
+    Volume3d,
+    /// A depth format outside the 2D / 2D-array shapes Metal attaches.
+    DepthShape,
+    /// A colour format the table does not model as renderable.
+    FormatKind,
+    /// A stencil-only view format cannot back a texture at all.
+    StencilOnly,
+    /// A 1D array shape this path does not allocate as an attachment.
+    ArrayShape,
+    /// A multisampled shape outside 2D / 2D-array.
+    SampleShape,
+}
+
+impl AttachmentCapability {
+    /// Stable telemetry class, never formatted on the hot path.
+    const fn class(self) -> &'static str {
+        match self {
+            Self::Supported => "supported",
+            Self::BlockCompressed => "block_compressed",
+            Self::Volume3d => "volume_3d",
+            Self::DepthShape => "depth_shape",
+            Self::FormatKind => "format_kind",
+            Self::StencilOnly => "stencil_only",
+            Self::ArrayShape => "array_shape",
+            Self::SampleShape => "sample_shape",
+        }
+    }
+
+    const fn is_supported(self) -> bool {
+        matches!(self, Self::Supported)
+    }
+}
+
+/// The attachment capability of `desc`'s format, dimension and sample count.
+fn attachment_capability(desc: &TextureDesc) -> AttachmentCapability {
+    use TextureDimension::{D2, D2Array, D3};
+    if desc.format.is_block_compressed() {
+        return AttachmentCapability::BlockCompressed;
+    }
+    if matches!(desc.dimension, D3) {
+        return AttachmentCapability::Volume3d;
+    }
+    match desc.format.kind() {
+        FormatKind::Colour => {
+            if !desc.format.is_color_render_target() {
+                return AttachmentCapability::FormatKind;
+            }
+        }
+        FormatKind::Depth | FormatKind::DepthStencil => {
+            if !matches!(desc.dimension, D2 | D2Array) {
+                return AttachmentCapability::DepthShape;
+            }
+        }
+        FormatKind::Stencil => return AttachmentCapability::StencilOnly,
+    }
+    if matches!(desc.dimension, TextureDimension::D1) && desc.array_layers > 1 {
+        return AttachmentCapability::ArrayShape;
+    }
+    if desc.sample_count > 1 && !matches!(desc.dimension, D2 | D2Array) {
+        return AttachmentCapability::SampleShape;
+    }
+    AttachmentCapability::Supported
+}
+
+/// The usage the live `MTLTexture` is allocated with.
+///
+/// This is the requested set plus `MTLTextureUsageRenderTarget` whenever the
+/// shape can actually be attached. It is intentionally a superset of what the
+/// guest asked for: a D3D12 texture registered UAV-first is a legal colour
+/// target later in the same frame, and Metal's usage is immutable, so the bit
+/// has to be there from creation.
+fn effective_allocation_usage(desc: &TextureDesc) -> TextureUsage {
+    let mut usage = desc.usage;
+    if attachment_capability(desc).is_supported() {
+        usage.render_target = true;
+    }
+    usage
 }
 
 /// Complete host texture description.
@@ -1339,9 +1459,10 @@ impl TextureDesc {
     /// Whether `other` names the same host texture: dimension, format, sample
     /// count, extents, mip chain and array layers.
     ///
-    /// Usage and label may differ. ADR-054 uses this to tell a wider use of one
-    /// handle (a sampled texture later bound as an RTV/DSV, which keeps the
-    /// live `MTLTexture`) from a real descriptor conflict.
+    /// Usage and label may differ. One handle registered again with a wider use
+    /// is the same allocation, so the registry either widens the entry (when
+    /// the live object already has the bits) or re-creates it transactionally;
+    /// a different geometry is a real descriptor conflict.
     pub fn same_geometry(&self, other: &Self) -> bool {
         self.dimension == other.dimension
             && self.format == other.format
@@ -1665,14 +1786,47 @@ impl ExternalWriteCounter {
 /// Registered texture plus its validated description.
 pub struct TextureEntry {
     texture: ObjcObject,
+    /// What the guest asked for across registrations. This is the descriptor a
+    /// caller sees; it never includes a capability bit the guest did not name.
     desc: TextureDesc,
+    /// What the live `MTLTexture` was allocated with (requested usage plus a
+    /// supported attachment bit, or the widened set after a re-creation).
+    effective_usage: TextureUsage,
     external_writes: ExternalWriteCounter,
 }
 
 impl TextureEntry {
-    /// Descriptor this texture was registered with.
+    /// Descriptor this texture was registered with (the requested usage).
     pub fn desc(&self) -> &TextureDesc {
         &self.desc
+    }
+
+    /// Usage the live `MTLTexture` was allocated with.
+    ///
+    /// This may be wider than [`Self::desc`]'s usage: a shape Metal can attach
+    /// always carries `MTLTextureUsageRenderTarget`, so a UAV-first texture can
+    /// be bound as a colour or depth attachment without a driver assertion.
+    pub fn effective_usage(&self) -> TextureUsage {
+        self.effective_usage
+    }
+
+    /// Raw `MTLTextureUsage` bits read back from the live object.
+    ///
+    /// Diagnostics and hardware gates call this to prove the object, not the
+    /// registry entry, carries the bit a pass needs.
+    #[doc(hidden)]
+    pub fn live_mtl_usage(&self) -> usize {
+        // SAFETY: `self.texture` is a live `MTLTexture`; `usage` is immutable.
+        unsafe { objc::msg_send_usize_0(self.texture.as_raw(), objc::sel(c"usage")) }
+    }
+
+    /// Process-local object identity of the live `MTLTexture`.
+    ///
+    /// Exposed so a hardware gate can prove a transaction replaced the object;
+    /// never used on the frame path.
+    #[doc(hidden)]
+    pub fn object_identity(&self) -> usize {
+        self.texture.as_raw() as usize
     }
 
     /// Retained raw `MTLTexture`.
@@ -1973,12 +2127,136 @@ pub struct TextureRegionBytes {
     pub bytes: Vec<u8>,
 }
 
+/// Bounded counters that make every usage widen visible.
+///
+/// The guest's use code is not the allocation usage any more: a supported
+/// attachment bit is allocated at creation, and a later wider request either
+/// fits the live object (entry-only widen) or re-creates it with a copied
+/// generation. These counters separate the two so a silent re-creation cannot
+/// hide in a boot log, and a named refusal is always attributable to a class.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TextureUsageTelemetry {
+    /// Registrations that widened only the stored (requested) usage because the
+    /// live object already carried every requested bit.
+    pub widened: u64,
+    /// Transactions that created a second `MTLTexture` and copied the old
+    /// generation into it.
+    pub recreated: u64,
+    /// Texel bytes copied by those transactions, summed over every level,
+    /// slice and aspect.
+    pub recreate_bytes: u64,
+    /// Widens refused before any command buffer because the contents could not
+    /// be preserved (3D, multisampled, block-compressed) or creation failed.
+    pub recreate_refused: u64,
+    /// Refusals by stable class (`volume_3d`, `multisample`, ...).
+    pub recreate_refusal_classes: BTreeMap<&'static str, u64>,
+}
+
+impl TextureUsageTelemetry {
+    /// The counters as `telemetry.json`-shaped members (no trailing comma).
+    pub fn json_fields(&self) -> String {
+        let classes = self
+            .recreate_refusal_classes
+            .iter()
+            .map(|(class, count)| format!("\"{class}\": {count}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "\"usage_widened\": {}, \"usage_recreated\": {}, \
+             \"usage_recreate_bytes\": {}, \"usage_recreate_refused\": {}, \
+             \"usage_recreate_refusal_classes\": {{{classes}}}",
+            self.widened, self.recreated, self.recreate_bytes, self.recreate_refused
+        )
+    }
+}
+
+static TEXTURE_USAGE_TELEMETRY: Mutex<TextureUsageTelemetry> =
+    Mutex::new(TextureUsageTelemetry {
+        widened: 0,
+        recreated: 0,
+        recreate_bytes: 0,
+        recreate_refused: 0,
+        recreate_refusal_classes: BTreeMap::new(),
+    });
+
+fn update_usage_telemetry(f: impl FnOnce(&mut TextureUsageTelemetry)) {
+    let mut guard = TEXTURE_USAGE_TELEMETRY
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    f(&mut guard);
+}
+
+fn note_usage_widened() {
+    update_usage_telemetry(|telemetry| {
+        telemetry.widened = telemetry.widened.saturating_add(1);
+    });
+}
+
+fn note_usage_recreated(bytes: u64) {
+    update_usage_telemetry(|telemetry| {
+        telemetry.recreated = telemetry.recreated.saturating_add(1);
+        telemetry.recreate_bytes = telemetry.recreate_bytes.saturating_add(bytes);
+    });
+}
+
+fn note_usage_recreate_refused(class: &'static str) {
+    update_usage_telemetry(|telemetry| {
+        telemetry.recreate_refused = telemetry.recreate_refused.saturating_add(1);
+        let count = telemetry.recreate_refusal_classes.entry(class).or_insert(0);
+        *count = count.saturating_add(1);
+    });
+}
+
+/// Counts and names one refused widen. Refusals are rare but must never be
+/// silent: the class, the handle and the running total reach `host.log`.
+fn note_refused_widen(id: u64, class: &'static str) {
+    note_usage_recreate_refused(class);
+    eprintln!(
+        "victory-metal-host: texture_usage_recreate_refused id={id:#x} class={class} \
+         refused_total={}",
+        texture_usage_telemetry().recreate_refused,
+    );
+}
+
+/// The process-wide usage-widen counters.
+pub fn texture_usage_telemetry() -> TextureUsageTelemetry {
+    let guard = TEXTURE_USAGE_TELEMETRY
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    guard.clone()
+}
+
+/// Clears the usage-widen counters (tests and a fresh session).
+#[doc(hidden)]
+pub fn reset_texture_usage_telemetry() {
+    update_usage_telemetry(|telemetry| *telemetry = TextureUsageTelemetry::default());
+}
+
+/// One re-created texture generation retained until its contents-copy command
+/// buffer completes.
+struct PendingTextureGeneration {
+    /// Holds the old +1 reference until the copy command buffer completes.
+    #[allow(dead_code)]
+    texture: ObjcObject,
+    command_buffer: ObjcObject,
+}
+
+/// Upper bound on retained old generations.
+///
+/// A usage widen is rare (a texture is normally created with every bit it will
+/// need). If this ever fills, the oldest generation is drained with a bounded
+/// wait rather than leaking: the frame path itself never calls
+/// `waitUntilCompleted`.
+const MAX_PENDING_TEXTURE_GENERATIONS: usize = 8;
+
 /// Host texture registry: one `MTLTexture` per caller-supplied id.
 pub struct TextureRegistry {
     device: ObjcObject,
     queue: ObjcObject,
     support: FormatSupport,
     textures: HashMap<u64, TextureEntry>,
+    /// Old generations kept alive until their copy command buffer completes.
+    pending_generations: Vec<PendingTextureGeneration>,
 }
 
 impl TextureRegistry {
@@ -1989,6 +2267,7 @@ impl TextureRegistry {
             queue: retain(transport.queue_raw())?,
             support: transport.format_support(),
             textures: HashMap::new(),
+            pending_generations: Vec::new(),
         })
     }
 
@@ -1998,26 +2277,109 @@ impl TextureRegistry {
     /// object's type, pixel format, extents, mip count, sample count and array
     /// length are read back and compared with the request.
     ///
-    /// Re-registering a live handle with the same geometry but a different
-    /// usage widens the stored usage (union) and succeeds without recreating
-    /// the `MTLTexture`: a texture first registered as an SRV can later be
-    /// bound as a render or depth attachment (ADR-054). A different geometry or
-    /// format stays a named [`RegistryError::DuplicateTexture`] conflict.
+    /// # Requested versus allocated usage
+    ///
+    /// [`TextureEntry::desc`] keeps what the guest asked for. The live
+    /// `MTLTexture` is allocated with [`TextureEntry::effective_usage`], which
+    /// adds `MTLTextureUsageRenderTarget` whenever the shape can be attached.
+    /// C70 measured why this is not optional: a live boot created an RGBA8
+    /// texture from a UAV-first registration (`0x13` = pixel-format view,
+    /// shader read, shader write) and the title's *first* render pass aborted in
+    /// `_MTLDebugValidateRenderPassDescriptorAndTrackAttachments:370` because
+    /// colorAttachment[0] did not have `MTLTextureUsageRenderTarget` (`0x04`).
+    /// Metal's `MTLTexture.usage` is immutable, so the bit must be present at
+    /// creation; the host's descriptor bookkeeping cannot supply it later.
+    ///
+    /// # A later wider registration
+    ///
+    /// Re-registering the same handle and geometry unions the *requested* use.
+    /// If the live object already carries every bit, only the entry changes.
+    /// Otherwise the texture is re-created transactionally at the same geometry
+    /// with the widened usage, every level/slice/aspect is copied on the
+    /// registry queue, the old object is retained until that copy's command
+    /// buffer completes, and only then does the entry point at the new object.
+    /// A widen whose contents cannot be preserved (3D, multisampled,
+    /// block-compressed) is a named refusal *before* any encoder exists, and the
+    /// entry is left untouched. A different geometry or format stays a named
+    /// [`RegistryError::DuplicateTexture`] conflict.
     pub fn register(&mut self, id: u64, desc: TextureDesc) -> Result<(), RegistryError> {
+        self.retire_completed_generations();
         if id == 0 {
             return Err(RegistryError::InvalidDesc("texture id 0 is reserved"));
         }
         desc.validate()?;
-        if let Some(existing) = self.textures.get_mut(&id) {
-            if existing.desc.same_geometry(&desc) {
-                existing.desc.usage = existing.desc.usage.union(desc.usage);
-                return Ok(());
+        let mut entry_only = None;
+        let mut widen = None;
+        if let Some(existing) = self.textures.get(&id) {
+            if !existing.desc.same_geometry(&desc) {
+                return Err(RegistryError::DuplicateTexture(id));
             }
-            return Err(RegistryError::DuplicateTexture(id));
+            let requested = existing.desc.usage.union(desc.usage);
+            let mut widened = desc.clone();
+            widened.usage = requested;
+            let wanted = effective_allocation_usage(&widened);
+            if existing.effective_usage.contains_usage(wanted) {
+                entry_only = Some(requested);
+            } else {
+                widen = Some((widened, wanted));
+            }
+        }
+        if let Some(requested) = entry_only {
+            if let Some(entry) = self.textures.get_mut(&id)
+                && entry.desc.usage != requested
+            {
+                entry.desc.usage = requested;
+                note_usage_widened();
+            }
+            return Ok(());
+        }
+        if let Some((widened, wanted)) = widen {
+            return self.recreate_texture(id, widened, wanted);
+        }
+        if self.textures.contains_key(&id) {
+            return Ok(());
         }
 
+        let effective = effective_allocation_usage(&desc);
+        let texture = self.create_texture_object(&desc, effective)?;
+        note_texture_object_for(id, texture.as_raw() as usize, TextureObjectOrigin::Creation);
+        let raw = texture.as_raw();
+        self.textures.insert(
+            id,
+            TextureEntry {
+                texture,
+                desc,
+                effective_usage: effective,
+                external_writes: ExternalWriteCounter::default(),
+            },
+        );
+        // A freshly allocated object starts undefined even when its address was
+        // previously recorded as written by an older, freed texture.
+        crate::macos::render::state_trace::forget_attachment(raw);
+        Ok(())
+    }
+
+    /// Releases the texture registered under `id`.
+    pub fn destroy(&mut self, id: u64) -> Result<(), RegistryError> {
+        self.retire_completed_generations();
+        let entry = self
+            .textures
+            .remove(&id)
+            .ok_or(RegistryError::UnknownTexture(id))?;
+        crate::macos::render::state_trace::forget_attachment(entry.raw());
+        Ok(())
+    }
+
+    /// Creates one `MTLTexture` and proves its live attributes and usage.
+    fn create_texture_object(
+        &self,
+        desc: &TextureDesc,
+        usage: TextureUsage,
+    ) -> Result<ObjcObject, RegistryError> {
         let _pool = AutoreleasePool::new();
-        let descriptor = new_texture_descriptor(&desc, self.support)?;
+        let mut allocation = desc.clone();
+        allocation.usage = usage;
+        let descriptor = new_texture_descriptor(&allocation, self.support)?;
         let raw = unsafe {
             objc::msg_send_id_1(
                 self.device.as_raw(),
@@ -2030,32 +2392,183 @@ impl TextureRegistry {
                 "MTLDevice.newTextureWithDescriptor returned null".to_string(),
             ))
         })?;
-
-        verify_texture_attributes(&texture, &desc, self.support)?;
-        note_texture_object_for(id, texture.as_raw() as usize, TextureObjectOrigin::Creation);
-        let raw = texture.as_raw();
-        self.textures.insert(
-            id,
-            TextureEntry {
-                texture,
-                desc,
-                external_writes: ExternalWriteCounter::default(),
-            },
-        );
-        // A freshly allocated object starts undefined even when its address was
-        // previously recorded as written by an older, freed texture.
-        crate::macos::render::state_trace::forget_attachment(raw);
-        Ok(())
+        verify_texture_attributes(&texture, &allocation, self.support)?;
+        verify_texture_usage(&texture, usage)?;
+        Ok(texture)
     }
 
-    /// Releases the texture registered under `id`.
-    pub fn destroy(&mut self, id: u64) -> Result<(), RegistryError> {
-        let entry = self
+    /// Transactional re-creation for a wider use the live object cannot take.
+    ///
+    /// Every refusal happens before a new `MTLTexture` or command buffer
+    /// exists, so the existing entry stays usable. On success the new object is
+    /// installed and the old one is retained by
+    /// [`Self::pending_generations`] until the copy completes.
+    fn recreate_texture(
+        &mut self,
+        id: u64,
+        requested: TextureDesc,
+        wanted: TextureUsage,
+    ) -> Result<(), RegistryError> {
+        let capability = attachment_capability(&requested);
+        if !capability.is_supported()
+            && (requested.usage.render_target || requested.usage.depth_stencil)
+        {
+            note_refused_widen(id, capability.class());
+            return Err(RegistryError::Unsupported(
+                "this texture shape cannot be allocated as an attachment",
+            ));
+        }
+        if matches!(requested.dimension, TextureDimension::D3) {
+            note_refused_widen(id, "volume_3d");
+            return Err(RegistryError::Unsupported(
+                "a 3D texture cannot preserve its contents across a usage widen here",
+            ));
+        }
+        if requested.sample_count > 1 {
+            note_refused_widen(id, "multisample");
+            return Err(RegistryError::Unsupported(
+                "a multisampled texture cannot preserve its contents across a usage widen",
+            ));
+        }
+        if requested.format.is_block_compressed() {
+            note_refused_widen(id, "block_compressed");
+            return Err(RegistryError::Unsupported(
+                "a block-compressed texture cannot preserve its contents across a usage widen",
+            ));
+        }
+
+        let old_entry = self
             .textures
             .remove(&id)
             .ok_or(RegistryError::UnknownTexture(id))?;
-        crate::macos::render::state_trace::forget_attachment(entry.raw());
+        let old_raw = old_entry.texture.as_raw();
+        let new_texture = match self.create_texture_object(&requested, wanted) {
+            Ok(texture) => texture,
+            Err(error) => {
+                note_refused_widen(id, "creation_failed");
+                self.textures.insert(id, old_entry);
+                return Err(error);
+            }
+        };
+        let new_raw = new_texture.as_raw();
+        let (bytes, command_buffer) =
+            match self.copy_texture_generation(old_raw, new_raw, &requested) {
+                Ok(copy) => copy,
+                Err(error) => {
+                    note_refused_widen(id, "copy_failed");
+                    self.textures.insert(id, old_entry);
+                    return Err(error);
+                }
+            };
+
+        note_texture_object_for(id, new_raw as usize, TextureObjectOrigin::Creation);
+        // The old object's recorded state does not describe the new allocation,
+        // and the new allocation starts undefined even at a reused address.
+        crate::macos::render::state_trace::forget_attachment(old_raw);
+        crate::macos::render::state_trace::forget_attachment(new_raw);
+        self.pending_generations.push(PendingTextureGeneration {
+            texture: old_entry.texture,
+            command_buffer,
+        });
+        self.textures.insert(
+            id,
+            TextureEntry {
+                texture: new_texture,
+                desc: requested,
+                effective_usage: wanted,
+                external_writes: old_entry.external_writes,
+            },
+        );
+        note_usage_recreated(bytes);
+        eprintln!(
+            "victory-metal-host: texture_usage_recreated id={id:#x} bytes={bytes} \
+             recreate_bytes_total={} recreated_total={}",
+            texture_usage_telemetry().recreate_bytes,
+            texture_usage_telemetry().recreated,
+        );
         Ok(())
+    }
+
+    /// Copies every mip level and array slice of one generation into another.
+    ///
+    /// The command buffer is committed on the registry queue, which is the
+    /// transport's own queue: producers that committed earlier run before the
+    /// copy, and consumers committed later run after it. The returned command
+    /// buffer is retained so the old generation can stay alive until it
+    /// completes without a CPU-blocking `waitUntilCompleted` on the frame path.
+    fn copy_texture_generation(
+        &self,
+        source: objc::Id,
+        destination: objc::Id,
+        desc: &TextureDesc,
+    ) -> Result<(u64, ObjcObject), RegistryError> {
+        let _pool = AutoreleasePool::new();
+        let command_buffer = self.new_command_buffer()?;
+        // SAFETY: `command_buffer` is a live, uncommitted command buffer.
+        let encoder = unsafe { objc::msg_send_id_0(command_buffer, objc::sel(c"blitCommandEncoder")) };
+        if encoder.is_null() {
+            return Err(RegistryError::Metal(MetalError::InternalError(
+                "blitCommandEncoder returned null".to_string(),
+            )));
+        }
+        let mut bytes = 0u64;
+        for level in 0..desc.mip_levels {
+            let width = (desc.width >> level).max(1);
+            let height = (desc.height >> level).max(1);
+            let texels = u64::from(width) * u64::from(height);
+            let level_bytes = texture_texel_bytes(desc.format).map_or(0, |texel| texels * texel);
+            for slice in 0..desc.array_layers {
+                // SAFETY: source and destination share the descriptor's
+                // geometry; the box is the whole level of one slice.
+                unsafe {
+                    copy_texture_to_texture(
+                        encoder,
+                        source,
+                        slice as usize,
+                        level as usize,
+                        destination,
+                        slice as usize,
+                        level as usize,
+                        MTLOrigin { x: 0, y: 0, z: 0 },
+                        MTLSize {
+                            width: width as usize,
+                            height: height as usize,
+                            depth: 1,
+                        },
+                    );
+                }
+                bytes = bytes.saturating_add(level_bytes);
+            }
+        }
+        // SAFETY: the encoder is live and every copy has been recorded.
+        unsafe {
+            objc::msg_send_void_0(encoder, objc::sel(c"endEncoding"));
+            objc::msg_send_void_0(command_buffer, objc::sel(c"commit"));
+        }
+        let retained = unsafe { objc::msg_send_id_0(command_buffer, objc::sel(c"retain")) };
+        let command_buffer = ObjcObject::from_retained(retained).ok_or_else(|| {
+            RegistryError::Metal(MetalError::InternalError(
+                "texture recreation command buffer retain returned null".to_string(),
+            ))
+        })?;
+        Ok((bytes, command_buffer))
+    }
+
+    /// Drops old generations whose copy command buffer has finished.
+    fn retire_completed_generations(&mut self) {
+        self.pending_generations.retain(|pending| {
+            let status = unsafe {
+                objc::msg_send_usize_0(pending.command_buffer.as_raw(), objc::sel(c"status"))
+            };
+            status != MTL_COMMAND_BUFFER_STATUS_COMPLETED && status != MTL_COMMAND_BUFFER_STATUS_ERROR
+        });
+        while self.pending_generations.len() >= MAX_PENDING_TEXTURE_GENERATIONS {
+            let oldest = self.pending_generations.remove(0);
+            let _ = wait_for_completion(
+                oldest.command_buffer.as_raw(),
+                "texture recreation retention",
+            );
+        }
     }
 
     /// Borrows the entry registered under `id`.
@@ -6009,6 +6522,48 @@ fn verify_texture_attributes(
     check(c"arrayLength", desc.array_layers as usize)
 }
 
+/// Proves the live object was allocated with every usage bit the host asked
+/// for.
+///
+/// `MTLTextureUsage` is immutable, so a bit the driver silently dropped would
+/// only surface later as a render-pass validation abort. C70 made that failure
+/// concrete; this check turns it into a named registration error at creation.
+fn verify_texture_usage(
+    texture: &ObjcObject,
+    expected: TextureUsage,
+) -> Result<(), RegistryError> {
+    let required = expected.mtl_bits();
+    let actual = unsafe { objc::msg_send_usize_0(texture.as_raw(), objc::sel(c"usage")) };
+    if actual & required != required {
+        return Err(RegistryError::Metal(MetalError::InternalError(format!(
+            "Metal texture usage is {actual:#x}, which does not contain the requested \
+             allocation bits {required:#x}"
+        ))));
+    }
+    Ok(())
+}
+
+/// Bytes per texel for the formats a re-creation can copy.
+///
+/// Colour formats and block-compressed formats answer through the canonical
+/// table. Depth formats carry no `bytes_per_pixel` row because the renderer
+/// never pretends a depth texel is a colour channel, so their storage size is
+/// named here for the copy metric only; the blit itself moves the subresource
+/// and never interprets it. An unmodelled format contributes zero bytes to
+/// `usage_recreate_bytes` rather than failing a correct copy.
+const fn texture_texel_bytes(format: TextureFormat) -> Option<u64> {
+    if let Some(bytes) = format.bytes_per_pixel() {
+        return Some(bytes as u64);
+    }
+    Some(match format {
+        TextureFormat::Depth16Unorm => 2,
+        TextureFormat::Depth32Float => 4,
+        TextureFormat::Depth24Stencil8 => 4,
+        TextureFormat::Depth32FloatStencil8 => 8,
+        _ => return None,
+    })
+}
+
 unsafe fn new_texture_view(texture: objc::Id, plan: ViewPlan) -> objc::Id {
     type Fn = unsafe extern "C" fn(objc::Id, objc::Sel, usize, usize, NSRange, NSRange) -> objc::Id;
     // SAFETY: Caller supplies a live MTLTexture and a plan derived from its
@@ -6138,6 +6693,56 @@ unsafe fn copy_texture_to_buffer(
             buffer_offset,
             bytes_per_row,
             0,
+        );
+    }
+}
+
+/// Copies one whole slice/level of a texture into another.
+///
+/// Metal's texture-to-texture blit moves the complete subresource, including
+/// both planes of a combined depth/stencil format, so a re-created generation
+/// preserves every aspect without the host interpreting texels.
+unsafe fn copy_texture_to_texture(
+    encoder: objc::Id,
+    source: objc::Id,
+    source_slice: usize,
+    source_level: usize,
+    destination: objc::Id,
+    destination_slice: usize,
+    destination_level: usize,
+    origin: MTLOrigin,
+    size: MTLSize,
+) {
+    type Fn = unsafe extern "C" fn(
+        objc::Id,
+        objc::Sel,
+        objc::Id,
+        usize,
+        usize,
+        MTLOrigin,
+        MTLSize,
+        objc::Id,
+        usize,
+        usize,
+        MTLOrigin,
+    );
+    // SAFETY: Caller supplies a live blit encoder and two live textures with
+    // the same geometry; `origin` and `size` are the whole level of one slice.
+    let f: Fn = unsafe { mem::transmute(objc::msg_send_entry()) };
+    // SAFETY: Argument layout matches the selector declaration.
+    unsafe {
+        f(
+            encoder,
+            objc::sel(c"copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:"),
+            source,
+            source_slice,
+            source_level,
+            origin,
+            size,
+            destination,
+            destination_slice,
+            destination_level,
+            origin,
         );
     }
 }
@@ -7948,79 +8553,175 @@ mod tests {
         );
     }
 
-    /// ADR-054: a handle first registered as a sampled texture is the same
-    /// Metal object when a later session registers it as a colour or depth
-    /// attachment. The stored usage widens (union) and the live `MTLTexture`
-    /// is never recreated; a different width or format is still a named
-    /// conflict.
+    /// The creation-time capability filter decides the allocation usage from
+    /// the canonical format table. Colour formats the table models as renderable
+    /// and depth/combined formats are attachable; block-compressed and 3D
+    /// textures are the named conservative boundary. The requested set is never
+    /// widened by the filter.
     #[test]
-    fn a_later_attachment_usage_widens_without_recreating_the_texture() {
+    fn attachment_capability_filter_uses_the_format_table() {
+        let colour = |format| {
+            let mut desc = desc();
+            desc.format = format;
+            desc
+        };
+        for format in [
+            TextureFormat::Rgba8Unorm,
+            TextureFormat::Rgba16Float,
+            TextureFormat::R32Uint,
+            TextureFormat::R8Uint,
+            TextureFormat::R16Uint,
+        ] {
+            let desc = colour(format);
+            assert_eq!(
+                attachment_capability(&desc),
+                AttachmentCapability::Supported,
+                "{} is a colour target the table models",
+                format.name()
+            );
+            assert!(
+                effective_allocation_usage(&desc).render_target,
+                "{} must be allocated with render-target usage",
+                format.name()
+            );
+            assert!(
+                !desc.usage.render_target,
+                "the requested usage is not widened by the filter"
+            );
+        }
+
+        for format in [
+            TextureFormat::Depth32Float,
+            TextureFormat::Depth32FloatStencil8,
+        ] {
+            let desc = colour(format);
+            assert_eq!(
+                attachment_capability(&desc),
+                AttachmentCapability::Supported,
+                "{} is a depth/stencil target",
+                format.name()
+            );
+            let effective = effective_allocation_usage(&desc);
+            assert!(effective.render_target);
+            assert!(!effective.depth_stencil, "the filter adds the RT bit only");
+        }
+
+        let mut block = colour(TextureFormat::Bc1Rgba);
+        block.width = 64;
+        block.height = 64;
+        assert_eq!(
+            attachment_capability(&block),
+            AttachmentCapability::BlockCompressed
+        );
+        assert!(!effective_allocation_usage(&block).render_target);
+
+        let mut volume = colour(TextureFormat::Rgba8Unorm);
+        volume.dimension = TextureDimension::D3;
+        volume.depth = 4;
+        assert_eq!(
+            attachment_capability(&volume),
+            AttachmentCapability::Volume3d
+        );
+        assert!(!effective_allocation_usage(&volume).render_target);
+
+        let mut one_d_array = colour(TextureFormat::Rgba8Unorm);
+        one_d_array.dimension = TextureDimension::D1;
+        one_d_array.height = 1;
+        one_d_array.array_layers = 2;
+        assert_eq!(
+            attachment_capability(&one_d_array),
+            AttachmentCapability::ArrayShape
+        );
+        assert!(!effective_allocation_usage(&one_d_array).render_target);
+    }
+
+    /// A UAV-first colour texture is allocated with the attachment bit and the
+    /// entry keeps the guest's requested use separate. The live object, not the
+    /// descriptor, is the evidence.
+    #[test]
+    fn requested_and_effective_usage_are_separate_and_the_object_is_attachable() {
         let transport = DirectMetalTransport::new().expect("Metal device should open");
         let mut registry = TextureRegistry::new(&transport).expect("registry");
+        let mut uav_first = desc();
+        uav_first.width = 16;
+        uav_first.height = 16;
+        uav_first.usage = TextureUsage {
+            shader_read: true,
+            shader_write: true,
+            render_target: false,
+            depth_stencil: false,
+        };
+        registry
+            .register(36, uav_first.clone())
+            .expect("UAV-first registration");
+        let entry = registry.get(36).expect("registered");
+        assert_eq!(
+            entry.desc().usage, uav_first.usage,
+            "the entry keeps exactly what the guest asked for"
+        );
+        assert!(
+            entry.effective_usage().render_target,
+            "the allocation adds the attachment bit"
+        );
+        assert_ne!(
+            entry.live_mtl_usage() & MTL_TEXTURE_USAGE_RENDER_TARGET,
+            0,
+            "the live MTLTexture carries MTLTextureUsageRenderTarget"
+        );
 
-        // An SRV-first texture: registered as sampled, as a table bind does.
+        // A second identical registration keeps the split and does not widen.
+        registry
+            .register(36, uav_first.clone())
+            .expect("idempotent registration");
+        let entry = registry.get(36).expect("still registered");
+        assert_eq!(entry.desc().usage, uav_first.usage);
+        assert!(entry.effective_usage().render_target);
+    }
+
+    /// A widen the live object already satisfies is an entry-only change: the
+    /// same `MTLTexture` stays, and the widen/ recreate counters say so.
+    #[test]
+    fn a_widen_the_live_object_already_satisfies_does_not_recreate() {
+        let transport = DirectMetalTransport::new().expect("Metal device should open");
+        let mut registry = TextureRegistry::new(&transport).expect("registry");
+        reset_texture_usage_telemetry();
+
         let sampled = desc();
         registry
             .register(21, sampled.clone())
             .expect("sampled registration");
         let before = registry.raw(21).expect("a live sampled texture");
+        assert_ne!(before, std::ptr::null_mut());
 
-        // The same handle, same geometry, now a colour attachment.
         let mut colour = sampled.clone();
         colour.usage = TextureUsage::color_attachment();
         registry
             .register(21, colour)
-            .expect("a wider usage must reuse the texture, not refuse it");
+            .expect("the colour use is already allocated");
         assert_eq!(
             before,
             registry.raw(21).expect("still the same live texture"),
-            "the MTLTexture is not recreated"
+            "the live object already had the render-target bit"
         );
         let entry = registry.get(21).expect("still registered");
-        assert!(
-            entry.desc().usage.render_target,
-            "the colour use is recorded"
-        );
-        assert!(
-            entry.desc().usage.shader_read,
-            "the earlier sampled use stays"
-        );
-        registry
-            .create_view(21, TextureViewKind::Rtv, TextureSubresource::single(0, 0))
-            .expect("the widened usage allows an RTV");
+        assert!(entry.desc().usage.render_target, "the use is recorded");
+        assert!(entry.desc().usage.shader_read, "the sampled use stays");
+        let telemetry = texture_usage_telemetry();
+        assert_eq!(telemetry.recreated, 0, "no object was re-created");
+        assert_eq!(telemetry.recreate_bytes, 0);
+        assert_eq!(telemetry.widened, 1, "the entry-only widen is counted");
 
-        // A different width and a different format remain real conflicts.
-        let mut wider = sampled.clone();
-        wider.width = 128;
-        assert!(
-            matches!(
-                registry.register(21, wider),
-                Err(RegistryError::DuplicateTexture(21))
-            ),
-            "a different width stays a named conflict"
-        );
-        let mut other_format = sampled.clone();
-        other_format.format = TextureFormat::Rgba8Srgb;
-        assert!(
-            matches!(
-                registry.register(21, other_format),
-                Err(RegistryError::DuplicateTexture(21))
-            ),
-            "a different format stays a named conflict"
-        );
-
-        // The depth twin: sampled -> depth attachment, same live texture.
+        // The depth twin: sampled first, then a DSV. The creation filter already
+        // added the render-target bit, so no object changes.
         let mut depth = desc();
         depth.format = TextureFormat::Depth32Float;
-        registry
-            .register(22, depth.clone())
-            .expect("sampled depth registration");
+        registry.register(22, depth.clone()).expect("sampled depth");
         let depth_before = registry.raw(22).expect("a live depth texture");
         let mut depth_usage = depth;
         depth_usage.usage = TextureUsage::depth_attachment();
         registry
             .register(22, depth_usage)
-            .expect("the depth usage widens");
+            .expect("the depth use is already allocated");
         assert_eq!(
             depth_before,
             registry.raw(22).expect("still the same live depth texture")
@@ -8035,7 +8736,209 @@ mod tests {
         );
         registry
             .create_view(22, TextureViewKind::Dsv, TextureSubresource::single(0, 0))
-            .expect("the widened usage allows a DSV");
+            .expect("the requested depth usage allows a DSV");
+
+        // A different geometry or format is still a real conflict.
+        let mut wider = sampled.clone();
+        wider.width = 128;
+        assert!(matches!(
+            registry.register(21, wider),
+            Err(RegistryError::DuplicateTexture(21))
+        ));
+        let mut other_format = sampled;
+        other_format.format = TextureFormat::Rgba8Srgb;
+        assert!(matches!(
+            registry.register(21, other_format),
+            Err(RegistryError::DuplicateTexture(21))
+        ));
+    }
+
+    /// A supported late widen re-creates the object and copies every mip and
+    /// array slice, so contents written before the widen survive exactly.
+    #[test]
+    fn a_late_widen_recreates_and_preserves_every_level_and_slice() {
+        let transport = DirectMetalTransport::new().expect("Metal device should open");
+        let mut registry = TextureRegistry::new(&transport).expect("registry");
+        reset_texture_usage_telemetry();
+
+        let mut desc = desc();
+        desc.width = 8;
+        desc.height = 8;
+        desc.mip_levels = 2;
+        desc.dimension = TextureDimension::D2Array;
+        desc.array_layers = 2;
+        desc.usage = TextureUsage::sampled();
+        registry.register(31, desc.clone()).expect("sampled array");
+        let before = registry.raw(31).expect("live texture");
+
+        // A unique first texel per (level, slice); the rest of the row is the
+        // same value so a partial copy cannot pass by accident.
+        let marker = |level: u32, slice: u32| -> [u8; 4] {
+            [10 + level as u8 * 10 + slice as u8, 0x40 + slice as u8, 0x80, 0xff]
+        };
+        for level in 0..desc.mip_levels {
+            let width = (desc.width >> level).max(1);
+            let height = (desc.height >> level).max(1);
+            for slice in 0..desc.array_layers {
+                let payload = marker(level, slice);
+                let mut rows = vec![0u8; 256 * height as usize];
+                for row in 0..height as usize {
+                    for texel in 0..width as usize {
+                        let at = row * 256 + texel * 4;
+                        rows[at..at + 4].copy_from_slice(&payload);
+                    }
+                }
+                registry
+                    .upload_texture_region(
+                        31,
+                        TextureSubresource::single(level, slice),
+                        &rows,
+                        256,
+                        [0, 0, 0],
+                        [width, height, 1],
+                    )
+                    .expect("upload a known subresource");
+            }
+        }
+
+        let mut widened = desc.clone();
+        widened.usage = TextureUsage {
+            shader_read: true,
+            shader_write: true,
+            render_target: false,
+            depth_stencil: false,
+        };
+        registry
+            .register(31, widened.clone())
+            .expect("the shader-write widen is supported");
+        assert_ne!(
+            before,
+            registry.raw(31).expect("a new live texture"),
+            "the live object could not carry shader-write, so it was re-created"
+        );
+        let entry = registry.get(31).expect("still registered");
+        assert!(entry.desc().usage.shader_write, "the requested use widened");
+        assert!(
+            entry.effective_usage().shader_write,
+            "the new allocation carries shader-write"
+        );
+        assert!(
+            entry.effective_usage().render_target,
+            "the new allocation keeps the attachment bit"
+        );
+        let telemetry = texture_usage_telemetry();
+        assert_eq!(telemetry.recreated, 1, "the re-creation is counted");
+        assert!(
+            telemetry.recreate_bytes > 0,
+            "the copied bytes are counted, not silent"
+        );
+
+        for level in 0..desc.mip_levels {
+            let width = (desc.width >> level).max(1);
+            let height = (desc.height >> level).max(1);
+            for slice in 0..desc.array_layers {
+                let read = registry
+                    .read_texture_region(
+                        31,
+                        TextureSubresource::single(level, slice),
+                        [0, 0, 0],
+                        [width, height, 1],
+                    )
+                    .expect("read the re-created subresource");
+                let payload = marker(level, slice);
+                for row in 0..height as usize {
+                    let at = row * read.bytes_per_row;
+                    assert_eq!(
+                        &read.bytes[at..at + 4],
+                        &payload,
+                        "level {level} slice {slice} row {row} survived the copy"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A widen whose contents cannot be preserved is refused by name before any
+    /// command buffer exists, and the entry is left exactly as it was.
+    #[test]
+    fn an_unpreservable_widen_is_refused_by_name_and_leaves_the_entry_unchanged() {
+        let transport = DirectMetalTransport::new().expect("Metal device should open");
+        let mut registry = TextureRegistry::new(&transport).expect("registry");
+        reset_texture_usage_telemetry();
+
+        let mut volume = desc();
+        volume.width = 4;
+        volume.height = 4;
+        volume.depth = 4;
+        volume.dimension = TextureDimension::D3;
+        volume.usage = TextureUsage::sampled();
+        registry.register(32, volume.clone()).expect("sampled volume");
+        let before = registry.raw(32).expect("live volume");
+        let mut wider_volume = volume.clone();
+        wider_volume.usage = TextureUsage {
+            shader_read: true,
+            shader_write: true,
+            render_target: false,
+            depth_stencil: false,
+        };
+        let error = registry
+            .register(32, wider_volume)
+            .expect_err("a 3D texture cannot preserve contents here");
+        assert!(
+            error.to_string().contains("3D texture"),
+            "the refusal is named: {error}"
+        );
+        assert_eq!(
+            before,
+            registry.raw(32).expect("the original volume stays live")
+        );
+        let entry = registry.get(32).expect("still registered");
+        assert_eq!(entry.desc().usage, volume.usage, "entry left unchanged");
+        assert!(!entry.effective_usage().shader_write);
+        let telemetry = texture_usage_telemetry();
+        assert_eq!(telemetry.recreate_refused, 1);
+        assert_eq!(telemetry.recreate_refusal_classes.get("volume_3d"), Some(&1));
+
+        let mut msaa = desc();
+        msaa.width = 16;
+        msaa.height = 16;
+        msaa.sample_count = 4;
+        msaa.usage = TextureUsage::sampled();
+        registry.register(33, msaa.clone()).expect("sampled MSAA");
+        let msaa_before = registry.raw(33).expect("live MSAA texture");
+        let error = registry
+            .register(
+                33,
+                TextureDesc {
+                    usage: TextureUsage {
+                        shader_read: true,
+                        shader_write: true,
+                        render_target: false,
+                        depth_stencil: false,
+                    },
+                    ..msaa.clone()
+                },
+            )
+            .expect_err("a multisampled texture cannot preserve contents here");
+        assert!(
+            error.to_string().contains("multisampled"),
+            "the refusal is named: {error}"
+        );
+        assert_eq!(
+            msaa_before,
+            registry.raw(33).expect("the original MSAA texture stays live")
+        );
+        assert_eq!(
+            registry.get(33).expect("still registered").desc().usage,
+            msaa.usage
+        );
+        assert_eq!(texture_usage_telemetry().recreate_refused, 2);
+        assert_eq!(
+            texture_usage_telemetry()
+                .recreate_refusal_classes
+                .get("multisample"),
+            Some(&1)
+        );
     }
 
     #[test]
@@ -8049,9 +8952,9 @@ mod tests {
         registry
             .register(7, desc())
             .expect("a valid descriptor must create a real texture");
-        // ADR-054: the same handle with the same geometry is the same texture,
-        // so the idempotent re-registration succeeds; only a different
-        // geometry is a conflict.
+        // The same handle with the same geometry is the same allocation, so the
+        // idempotent re-registration succeeds; only a different geometry is a
+        // conflict.
         registry
             .register(7, desc())
             .expect("the same descriptor is idempotent");
