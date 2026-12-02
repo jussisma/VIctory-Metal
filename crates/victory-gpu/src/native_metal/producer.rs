@@ -4684,6 +4684,15 @@ impl MetalProducer {
         arguments: IndirectArguments,
     ) -> Result<(), ProducerError> {
         Self::checked_indirect(&arguments, 12, OP_EXECUTE_INDIRECT_DISPATCH)?;
+        let Some(pipeline_id) = self.compute.pipeline else {
+            if self.compute.pipeline_refused {
+                return Err(ProducerError::unsupported_opcode(
+                    "ExecuteIndirect(dispatch): compute pipeline registration refused",
+                    OP_EXECUTE_INDIRECT_DISPATCH,
+                ));
+            }
+            return Err(ProducerError::MissingPipeline { stage: "compute" });
+        };
         let Some(threads_per_group) = self.compute.local_size else {
             return Err(ProducerError::unsupported_opcode(
                 "ExecuteIndirect(dispatch): compute threadgroup size not set",
@@ -4696,9 +4705,6 @@ impl MetalProducer {
                 OP_EXECUTE_INDIRECT_DISPATCH,
             ));
         }
-        let Some(pipeline_id) = self.compute.pipeline else {
-            return Err(ProducerError::MissingPipeline { stage: "compute" });
-        };
         self.flush_pending_clears()?;
         self.close_pass_split()?;
         self.begin_compute_dispatch(pipeline_id)?;
@@ -8082,6 +8088,43 @@ mod tests {
             1,
             "the empty dispatch is counted"
         );
+    }
+
+    #[test]
+    fn indirect_dispatch_distinguishes_pipeline_refusal_from_missing_metadata() {
+        let mut producer = MetalProducer::new(0xc68, 1).expect("producer");
+        let arguments = IndirectArguments {
+            allocation_id: 0xc680,
+            generation: 1,
+            offset: 0,
+            max_count: 1,
+            count: None,
+        };
+        assert_eq!(
+            producer.execute_indirect_dispatch(arguments),
+            Err(ProducerError::MissingPipeline { stage: "compute" }),
+        );
+
+        producer.set_pipeline_refused(RefusedStage::Compute);
+        let error = producer.execute_indirect_dispatch(arguments).unwrap_err();
+        assert!(error.to_string().contains("compute pipeline registration refused"));
+
+        let pipeline = 0xc68001;
+        producer.set_compute_pipeline(pipeline).unwrap();
+        let error = producer.execute_indirect_dispatch(arguments).unwrap_err();
+        assert!(error.to_string().contains("compute threadgroup size not set"));
+
+        let threads = [8, 4, 2];
+        crate::native_metal::pso::record_compute_threadgroup(pipeline, threads);
+        producer.set_compute_pipeline(pipeline).unwrap();
+        producer.execute_indirect_dispatch(arguments).unwrap();
+        assert!(producer.commands().iter().any(|command| {
+            matches!(
+                command,
+                CommandV3::ExecuteIndirectDispatch(dispatch)
+                    if dispatch.pipeline_id == pipeline && dispatch.threads_per_group == threads
+            )
+        }));
     }
 
     /// A refused `Dispatch` is counted as an attempt and a refusal, never as

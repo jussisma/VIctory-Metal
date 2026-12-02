@@ -35,13 +35,18 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use victory_metal::MetalTransport;
 use victory_metal::VmBufferId;
+use victory_metal::macos::bindings::{
+    ReflectedStage, RootParameterKind, RootParameterSpec, RootSignatureLayout,
+};
 use victory_metal::macos::device::{DirectMetalTransport, PipelineAbi};
 use victory_metal::macos::registry::{
     FunctionRole, PipelineKey, PipelineRegistry, StageLibrary,
     compute_threadgroup_from_dxil_container, encode_compute_threadgroup_state,
 };
-use victory_metal::wire::{BufferBinding, Dispatch3d};
-use victory_metal::wire_v3::{CommandV3, PipelineRef, SubmissionV3};
+use victory_metal::wire::Dispatch3d;
+use victory_metal::wire_v3::{
+    CommandV3, ExecuteIndirectDispatch, IndirectArguments, PipelineRef, RootBufferView, SubmissionV3,
+};
 
 /// Threads the kernel runs: one group of the declared 64 threads.
 const THREADS: u32 = 64;
@@ -62,9 +67,13 @@ const COMPUTE_MSL: &str = r#"
 #include <metal_stdlib>
 using namespace metal;
 
-kernel void write_words(device uint *out [[buffer(0)]],
+struct Arguments {
+    device uint *out [[id(0)]];
+};
+
+kernel void write_words(constant Arguments &args [[buffer(2)]],
                         uint tid [[thread_position_in_grid]]) {
-    out[tid] = tid * 3u + 7u;
+    args.out[tid] = tid * 3u + 7u;
 }
 "#;
 
@@ -230,12 +239,21 @@ fn a_registered_compute_pso_dispatches_with_its_parsed_threadgroup() {
         metallib: metallib.as_slice(),
         entry: "write_words",
     }];
+    let layout = RootSignatureLayout::from_parameters(
+        ReflectedStage::Compute,
+        &[RootParameterSpec {
+            kind: RootParameterKind::UnorderedAccessView,
+            size: 8,
+            register: 0,
+            space: 0,
+        }],
+    ).expect("compute argument buffer layout");
     transport
         .register_content_hashed_compute_pipeline_stages(
             HANDLE,
             &stages,
             &state,
-            PipelineAbi::default(),
+            PipelineAbi::compute(layout),
         )
         .expect("the compute PSO registers");
 
@@ -272,16 +290,18 @@ fn a_registered_compute_pso_dispatches_with_its_parsed_threadgroup() {
             CommandV3::SetComputePipeline(PipelineRef {
                 pipeline_id: HANDLE,
             }),
+            CommandV3::SetRootBufferView(RootBufferView {
+                slot: 0,
+                allocation_id: ALLOCATION,
+                generation: GENERATION,
+                offset: 0,
+                length: PAYLOAD_BYTES,
+            }),
             CommandV3::Dispatch3d(Dispatch3d {
                 pipeline_id: HANDLE,
                 group_counts: [1, 1, 1],
                 threads_per_group: parsed,
-                bindings: vec![BufferBinding {
-                    allocation_id: ALLOCATION,
-                    generation: GENERATION,
-                    offset: 0,
-                    length: PAYLOAD_BYTES,
-                }],
+                bindings: Vec::new(),
             }),
         ],
     };
@@ -308,6 +328,48 @@ fn a_registered_compute_pso_dispatches_with_its_parsed_threadgroup() {
         counters_before.dispatches + 1,
         "the host encoded exactly one dispatch"
     );
+    let arguments = HostPage::zeroed(PAGE);
+    // SAFETY: this page is CPU-owned and has three words at its start.
+    unsafe { std::ptr::copy_nonoverlapping([1u32, 1, 1].as_ptr(), arguments.ptr.cast(), 3) };
+    let indirect = HostPage::zeroed(PAGE);
+    let arguments_id = ALLOCATION + 1;
+    let indirect_id = ALLOCATION + 2;
+    allocations.insert((arguments_id, GENERATION), arguments.register(&transport));
+    allocations.insert((indirect_id, GENERATION), indirect.register(&transport));
+    let indirect_submission = SubmissionV3 {
+        sequence: 2,
+        list: None,
+        commands: vec![
+            CommandV3::SetComputePipeline(PipelineRef { pipeline_id: HANDLE }),
+            CommandV3::SetRootBufferView(RootBufferView {
+                slot: 0,
+                allocation_id: indirect_id,
+                generation: GENERATION,
+                offset: 0,
+                length: PAYLOAD_BYTES,
+            }),
+            CommandV3::ExecuteIndirectDispatch(ExecuteIndirectDispatch {
+                pipeline_id: HANDLE,
+                threads_per_group: parsed,
+                arguments: IndirectArguments {
+                    allocation_id: arguments_id,
+                    generation: GENERATION,
+                    offset: 0,
+                    max_count: 1,
+                    count: None,
+                },
+            }),
+        ],
+    };
+    let reply = transport
+        .submit_v3(&indirect_submission, &allocations)
+        .expect("indirect dispatch with the registered size");
+    assert_eq!(reply.status, victory_metal::wire::ReplyStatus::Ok);
+    transport.wait_for_gpu().expect("indirect dispatch completes");
+    assert_eq!(indirect.words(), page.words(), "direct and indirect GPU readback");
+    drop(registry);
+    drop(transport);
+
     eprintln!(
         "compute threadgroup proof: parsed={parsed:?} words={WORDS} \
          dispatches={} (before {})",

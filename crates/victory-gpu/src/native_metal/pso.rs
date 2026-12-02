@@ -4627,6 +4627,19 @@ fn compute_threadgroup_of(programs: &[StageProgram]) -> Option<[u32; 3]> {
         .and_then(|program| compute_threadgroup_from_container(&program.dxil))
 }
 
+/// The compute dimensions carried by a registration, preferring its state
+/// chunk when the caller supplied one explicitly.
+#[cfg(any(windows, test))]
+fn registered_compute_threadgroup(
+    programs: &[StageProgram],
+    state: &[u8],
+) -> Option<([u32; 3], usize)> {
+    if let Some(size) = compute_threadgroup_from_state(state) {
+        return Some((size, compute_threadgroup_census::STATE));
+    }
+    compute_threadgroup_of(programs).map(|size| (size, compute_threadgroup_census::PARSED))
+}
+
 /// The `PipelineState` blob a host-translated registration carries.
 #[cfg(any(windows, test))]
 fn host_pipeline_state(    programs: &[StageProgram],
@@ -4786,10 +4799,10 @@ fn register_with_host_translation(
     // reconnect must still ask the (new) host session again.
     if kind == PipelineKind::Compute {
         compute_threadgroup_census::note(compute_threadgroup_census::REGISTERED);
-        match compute_threadgroup_of(programs) {
-            Some(size) => {
+        match registered_compute_threadgroup(programs, details.state) {
+            Some((size, source)) => {
                 record_compute_threadgroup(id, size);
-                compute_threadgroup_census::note(compute_threadgroup_census::PARSED);
+                compute_threadgroup_census::note(source);
             }
             None => {
                 compute_threadgroup_census::note(compute_threadgroup_census::MISSING);
@@ -5099,9 +5112,12 @@ fn register_with_details_inner(
         .any(|program| program.stage == PipelineStage::Compute)
     {
         compute_threadgroup_census::note(compute_threadgroup_census::REGISTERED);
-        match compute_threadgroup {
-            Some(_) => {
-                compute_threadgroup_census::note(compute_threadgroup_census::PARSED);
+        match registered_compute_threadgroup(programs, details.state) {
+            Some((size, source)) => {
+                record_compute_threadgroup(id, size);
+                if source == compute_threadgroup_census::PARSED {
+                    compute_threadgroup_census::note(source);
+                }
             }
             None => {
                 compute_threadgroup_census::note(compute_threadgroup_census::MISSING);
@@ -8499,6 +8515,26 @@ mod tests {
             Some([64, 1, 1]),
             "the declared [numthreads] is the state the host registers"
         );
+    }
+
+    #[test]
+    fn explicit_compute_registration_state_supplies_dimensions_without_psv() {
+        let state = encode_compute_threadgroup_state([8, 4, 2]);
+        assert_eq!(
+            registered_compute_threadgroup(&[], &state),
+            Some(([8, 4, 2], compute_threadgroup_census::STATE)),
+        );
+        let container = fixture(PipelineStage::Compute);
+        let program = stage_program(PipelineStage::Compute, &container).unwrap();
+        assert_eq!(
+            registered_compute_threadgroup(std::slice::from_ref(&program), &state),
+            Some(([8, 4, 2], compute_threadgroup_census::STATE)),
+        );
+        assert_eq!(
+            registered_compute_threadgroup(&[program], &[]),
+            Some(([64, 1, 1], compute_threadgroup_census::PARSED)),
+        );
+        assert_eq!(registered_compute_threadgroup(&[], &[]), None);
     }
 
     /// An empty host reason is impossible: the guest names the refusal class
