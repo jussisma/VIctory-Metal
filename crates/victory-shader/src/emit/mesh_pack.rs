@@ -201,6 +201,36 @@ pub fn fits_mesh_output_budget(dxil: &[u8]) -> Result<bool, ShaderError> {
     )
 }
 
+/// The exact refusal text for a linked mesh that still does not fit: the
+/// declaration's packed and aligned footprints, the count the runtime uses,
+/// the limit, and the row and count shape. A refusal must say what it measured
+/// so the next cycle can compare it without a boot (#172).
+pub(crate) fn budget_refusal_text(
+    dxil: &[u8],
+    declared_aligned: u32,
+    declared_packed: u32,
+) -> String {
+    let (vertices, primitives) = declared_mesh_counts(dxil)
+        .ok()
+        .flatten()
+        .unwrap_or((0, 0));
+    let packed = packed_mesh_bytes(dxil).unwrap_or(0);
+    let aligned = aligned_mesh_bytes(dxil).ok().flatten().unwrap_or(0);
+    let required = packed.max(aligned);
+    let rows = Container::parse(dxil)
+        .ok()
+        .and_then(|c| c.part(FourCC::OSG1).map(|part| part.data))
+        .and_then(|data| u32_at(data, 0).ok())
+        .unwrap_or(0);
+    format!(
+        "mesh outputs required by the next stage exceed 32 KiB \
+         ({METAL_MESH_OUTPUT_BYTES} B): declared_aligned={declared_aligned} \
+         declared_packed={declared_packed} aligned={aligned} \
+         packed={packed} required={required} rows={rows} vertices={vertices} \
+         primitives={primitives} limit={METAL_MESH_OUTPUT_BYTES}"
+    )
+}
+
 // ---------------------------------------------------------------------------
 // Linked-pair proof.
 //
@@ -673,15 +703,27 @@ fn register_sorted(elements: &[SigElement]) -> bool {
 }
 
 /// The fixed start of a vertex's output layout: every clip/cull distance
-/// component as a 4-byte scalar, then the 16-byte position. Distances are
-/// counted again in emitted order, as the host counts them.
+/// component as a 4-byte scalar, then the 16-byte position, **folded** the
+/// same way the host lays them out. Distances are counted again in emitted
+/// order, as the host counts them.
+///
+/// Folding matters when a distance is present: the scalars take 4 bytes each
+/// and the position is 16-byte aligned, so one distance places the position at
+/// offset 16 and the head ends at 32, not at `4 * 1 + 16 = 20`. Using the
+/// un-folded sum here made the packers under-count the head by the padding
+/// before a position (12 bytes for one distance) on every signature with a
+/// clip/cull distance; the live 22-row mesh class packs to its 128 * 248 B
+/// only once the head is folded.
 pub(crate) fn head_bytes(elements: &[SigElement]) -> u32 {
     let distances: u32 = elements
         .iter()
         .filter(|e| matches!(e.kind, 6 | 7))
         .map(|e| u32::from(e.cols))
         .sum();
-    4 * distances + 16
+    fold(
+        std::iter::repeat_n(4u32, distances as usize).chain([16]),
+        0,
+    )
 }
 
 /// The order of `sizes` that leaves the smallest aligned end after `start`.
@@ -792,17 +834,223 @@ pub(crate) fn split_wide_rows(elements: &mut Vec<SigElement>) {
     *elements = out;
 }
 
+/// One register row, for the joint within-row and whole-row layout planner.
+struct RowBlock {
+    /// The guest register row (`u32::MAX` for an unallocated row).
+    row: u32,
+    /// The row's arbitrary elements, in the order they currently appear.
+    members: Vec<usize>,
+    /// Every non-position element's size in bytes, in current order. For a
+    /// reorderable row these are exactly [`RowBlock::members`]' sizes.
+    sizes: Vec<u32>,
+    /// All the row's elements are arbitrary and there are at least two: their
+    /// order inside the row may change.
+    reorderable: bool,
+    /// The position and colour-target rows keep their slot (the position is
+    /// laid out specially and an `SV_Target` export names its register).
+    fixed: bool,
+}
+
+/// The register rows of `elements`, in emitted order.
+fn row_blocks(elements: &[SigElement]) -> Vec<RowBlock> {
+    let mut blocks = Vec::new();
+    let mut i = 0;
+    while i < elements.len() {
+        let row = elements[i].row;
+        let mut j = i + 1;
+        while j < elements.len() && elements[j].row == row {
+            j += 1;
+        }
+        let all_arbitrary = elements[i..j].iter().all(|e| e.kind == 0);
+        let members: Vec<usize> = (i..j)
+            .filter(|&k| elements[k].kind == 0 && elements[k].row.is_some())
+            .collect();
+        let sizes: Vec<u32> = elements[i..j]
+            .iter()
+            .filter(|e| e.kind != 3)
+            .map(element_bytes)
+            .collect();
+        blocks.push(RowBlock {
+            row: row.unwrap_or(u32::MAX),
+            reorderable: all_arbitrary && members.len() >= 2,
+            fixed: row.is_none() || elements[i..j].iter().any(|e| matches!(e.kind, 3 | 16)),
+            members,
+            sizes,
+        });
+        i = j;
+    }
+    blocks
+}
+
+/// The smallest aligned end for one block from `start`, with the element order
+/// that reaches it (the block's own order when it cannot be reordered).
+fn block_end(
+    block: &RowBlock,
+    index: usize,
+    start: u32,
+    cache: &mut HashMap<(usize, u32), (u32, Vec<usize>)>,
+) -> u32 {
+    if !block.reorderable {
+        return fold(block.sizes.iter().copied(), start);
+    }
+    if let Some(&(end, _)) = cache.get(&(index, start)) {
+        return end;
+    }
+    let order = least_padded(&block.sizes, start);
+    let end = fold(order.iter().map(|&k| block.sizes[k]), start);
+    cache.insert((index, start), (end, order));
+    end
+}
+
+/// Chooses the element order **inside each register row** jointly with the
+/// order Metal lays the register rows out in. A row's internal order that is
+/// smallest for the declared row sequence can be worse once the rows move, and
+/// the live 22-row world-load class is 8 bytes per vertex over the budget for
+/// exactly that reason (#172): the declared order is 39,424 B, the previous
+/// declared-order compaction 36,352 B, and the joint order 31,744 B.
+///
+/// Rows never change their register numbers here: the vector stays
+/// register-sorted, a guest row still names the same elements for a mesh
+/// export, and [`row_order`] later renumbers whole rows through the export
+/// map. Only the order of elements that share a register row changes.
+///
+/// `false` when the signature is not register-sorted or has too many movable
+/// rows for the exact search; the caller then keeps the declared-order pass.
+fn joint_within_orders(elements: &mut [SigElement]) -> bool {
+    if !register_sorted(elements) {
+        return false;
+    }
+    let blocks = row_blocks(elements);
+    let mut slots: Vec<(u32, usize)> = blocks
+        .iter()
+        .enumerate()
+        .map(|(b, block)| (block.row, b))
+        .collect();
+    slots.sort_by_key(|(row, _)| *row);
+    let positions: Vec<usize> = slots
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, b))| !blocks[*b].fixed)
+        .map(|(i, _)| i)
+        .collect();
+    let movable: Vec<usize> = slots
+        .iter()
+        .filter(|(_, b)| !blocks[*b].fixed)
+        .map(|(_, b)| *b)
+        .collect();
+    let n = movable.len();
+    // The live classes carry 16-17 movable rows; the exact search below is
+    // 2^n n. Stay at the same bound row_order uses for its own exact pass.
+    if n < 2 || n > 18 {
+        return false;
+    }
+    let mut base = head_bytes(elements);
+    for &slot in &slots[..positions[0]] {
+        let block = &blocks[slot.1];
+        if block.fixed {
+            base = fold(block.sizes.iter().copied(), base);
+        }
+    }
+    let full = (1usize << n) - 1;
+    let mut best_end = vec![u32::MAX; full + 1];
+    let mut choice = vec![usize::MAX; full + 1];
+    best_end[0] = base;
+    let mut cache: HashMap<(usize, u32), (u32, Vec<usize>)> = HashMap::new();
+    for mask in 0..=full {
+        let cost = best_end[mask];
+        if cost == u32::MAX {
+            continue;
+        }
+        let k = mask.count_ones() as usize;
+        if k == n {
+            continue;
+        }
+        let stop = if k + 1 < n {
+            positions[k + 1]
+        } else {
+            slots.len()
+        };
+        for j in 0..n {
+            let bit = 1usize << j;
+            if mask & bit != 0 {
+                continue;
+            }
+            let block = movable[j];
+            let mut candidate = block_end(&blocks[block], block, cost, &mut cache);
+            for &slot in &slots[positions[k] + 1..stop] {
+                if blocks[slot.1].fixed {
+                    candidate = fold(blocks[slot.1].sizes.iter().copied(), candidate);
+                }
+            }
+            let next = mask | bit;
+            if candidate < best_end[next] {
+                best_end[next] = candidate;
+                choice[next] = j;
+            }
+        }
+    }
+    if best_end[full] == u32::MAX {
+        return false;
+    }
+    // The chosen row sequence, then each row's internal order at the start it
+    // actually takes there.
+    let mut order = vec![0usize; n];
+    let mut mask = full;
+    for k in (0..n).rev() {
+        let j = choice[mask];
+        order[k] = j;
+        mask &= !(1usize << j);
+    }
+    let mut end = base;
+    let mut at = 0;
+    let mut perms: Vec<(usize, Vec<usize>)> = Vec::new();
+    for slot in positions[0]..slots.len() {
+        let block = slots[slot].1;
+        if blocks[block].fixed {
+            end = fold(blocks[block].sizes.iter().copied(), end);
+        } else {
+            let at_block = movable[order[at]];
+            at += 1;
+            debug_assert!(!blocks[at_block].fixed, "a movable block fills a movable slot");
+            if blocks[at_block].reorderable {
+                let perm = least_padded(&blocks[at_block].sizes, end);
+                end = fold(perm.iter().map(|&k| blocks[at_block].sizes[k]), end);
+                perms.push((at_block, perm));
+            } else {
+                end = fold(blocks[at_block].sizes.iter().copied(), end);
+            }
+        }
+    }
+    for (block, perm) in perms {
+        if perm.iter().enumerate().all(|(at, &k)| at == k) {
+            continue;
+        }
+        let members = &blocks[block].members;
+        let before: Vec<SigElement> = members.iter().map(|&i| elements[i].clone()).collect();
+        for (at, &k) in perm.iter().enumerate() {
+            elements[members[at]] = before[k].clone();
+        }
+    }
+    true
+}
+
 /// Reorders the arbitrary (`kind == 0`) elements **within each register row**
 /// to the order Metal's aligned layout counts smallest. The host lays mesh
 /// outputs out as the clip/cull distances, the position, then every other
 /// element in emitted order, each rounded up to its own size. Trimming cannot
 /// remove the padding between elements; their order can.
 ///
-/// Elements never move across a row here, so a guest row still names the same
-/// elements for a mesh export, the vector stays register-sorted, and each
-/// element's index therefore stays the signature id its emitted store names.
+/// The row order is chosen jointly with the within-row order (see
+/// [`joint_within_orders`]); whole register rows are still left to
+/// [`row_order`]. Elements never move across a row here, so a guest row still
+/// names the same elements for a mesh export, the vector stays
+/// register-sorted, and each element's index therefore stays the signature id
+/// its emitted store names.
 pub(crate) fn pack_within_rows(elements: &mut [SigElement]) {
     if !register_sorted(elements) {
+        return;
+    }
+    if joint_within_orders(elements) {
         return;
     }
     let mut end = head_bytes(elements);
@@ -1484,6 +1732,116 @@ mod tests {
         assert_eq!((kept.col, kept.cols), (2, 1));
         assert_eq!(kept.read, 0b0100);
         assert!(proof.fits);
+    }
+
+    /// The live 22-row world-load class after its pixel consumer has narrowed
+    /// every channel it does not read: 39,424 B declared, 29,696 B packed, and
+    /// 36,352 B in the declared-order packing. The row order and the order
+    /// inside each register row only fit together: the joint search reaches
+    /// 128 * 248 = 31,744 B, 1,024 B inside Metal's limit, without dropping a
+    /// row, a semantic or a channel the pixel stage reads.
+    #[test]
+    fn joint_row_and_within_row_packing_fits_the_live_22_row_class() {
+        fn row(name: &str, index: u32, kind: u8, register: u32, col: u8, cols: u8) -> SigElement {
+            let mut e = el(name, kind, register, col, cols);
+            e.index = index;
+            e
+        }
+        let mut els = vec![
+            row("SV_Position", 0, 3, 0, 0, 4),
+            row("TEXCOORD", 0, 0, 1, 0, 4),
+            row("TEXCOORD", 1, 0, 2, 0, 4),
+            row("TEXCOORD", 2, 0, 3, 0, 4),
+            // The pixel reads only channel 3 of TEXCOORD3.
+            row("TEXCOORD", 3, 0, 4, 3, 1),
+            row("TEXCOORD", 4, 0, 5, 0, 3),
+            row("TEXCOORD", 7, 0, 5, 3, 1),
+            row("TEXCOORD", 5, 0, 6, 0, 3),
+            row("TEXCOORD", 8, 0, 6, 3, 1),
+            row("TEXCOORD", 6, 0, 7, 0, 3),
+            row("TEXCOORD", 14, 0, 7, 3, 1),
+            row("TEXCOORD", 11, 0, 8, 0, 4),
+            row("TEXCOORD", 12, 0, 9, 0, 3),
+            row("TEXCOORD", 15, 0, 9, 3, 1),
+            row("TEXCOORD", 13, 0, 10, 0, 3),
+            row("TEXCOORD", 16, 0, 10, 3, 1),
+            row("TEXCOORD", 17, 0, 11, 0, 4),
+            row("TEXCOORD", 18, 0, 12, 0, 4),
+            row("TEXCOORD", 19, 0, 13, 0, 3),
+            row("COLOR", 0, 0, 14, 0, 1),
+            row("TEXCOORD", 21, 0, 15, 0, 4),
+            row("SV_ClipDistance", 0, 6, 16, 0, 1),
+        ];
+        // The declared order the console shipped: the same elements with
+        // TEXCOORD3 declared four wide (the pixel reads only its channel 3).
+        let mut declared = els.clone();
+        declared[4] = row("TEXCOORD", 3, 0, 4, 0, 4);
+        assert_eq!(vertex_aligned(&declared) * 128, 39_424);
+        assert_eq!(packed_count(&declared, &[], 128, 0), 31_232);
+
+        // The emitted-order packing (what the previous packer reached): 284 B
+        // per vertex, 36,352 B at 128 vertices, still over the limit.
+        let mut old = els.clone();
+        split_wide_rows(&mut old);
+        // Emulate the declared-order within-row pass without the joint plan.
+        let mut end = head_bytes(&old);
+        let mut i = 0;
+        while i < old.len() {
+            let start = i;
+            let mut j = i + 1;
+            while j < old.len() && old[j].row == old[start].row {
+                j += 1;
+            }
+            if old[start].row.is_some()
+                && j - start >= 2
+                && old[start..j].iter().all(|e| e.kind == 0)
+            {
+                let sizes: Vec<u32> = old[start..j].iter().map(element_bytes).collect();
+                let order = least_padded(&sizes, end);
+                let before: Vec<SigElement> = old[start..j].to_vec();
+                for (at, &k) in order.iter().enumerate() {
+                    old[start + at] = before[k].clone();
+                }
+            }
+            let sizes: Vec<u32> = old[start..j]
+                .iter()
+                .filter(|e| e.kind != 3)
+                .map(element_bytes)
+                .collect();
+            end = fold(sizes.iter().copied(), end);
+            i = j;
+        }
+        assert!(vertex_aligned(&old) * 128 > METAL_MESH_OUTPUT_BYTES);
+
+        // The joint pass.
+        let mut packed = els.clone();
+        split_wide_rows(&mut packed);
+        pack_within_rows(&mut packed);
+        let order = row_order(&packed);
+        if let Some(order) = order {
+            for e in &mut packed {
+                if let Some(emitted) = e.row.and_then(|r| order.get(&r).copied()) {
+                    e.row = Some(emitted);
+                }
+            }
+            packed.sort_by_key(|e| e.row.unwrap_or(u32::MAX));
+        }
+        assert_eq!(vertex_aligned(&packed) * 128, 31_744);
+        assert_eq!(packed_count(&packed, &[], 128, 0), 29_696);
+        assert!(vertex_aligned(&packed) * 128 <= METAL_MESH_OUTPUT_BYTES);
+        // Nothing is dropped: every element that entered is still there, with
+        // the same semantic, index, kind and channel span.
+        let mut before: Vec<_> = els
+            .iter()
+            .map(|e| (e.name.clone(), e.index, e.kind, e.cols))
+            .collect();
+        let mut after: Vec<_> = packed
+            .iter()
+            .map(|e| (e.name.clone(), e.index, e.kind, e.cols))
+            .collect();
+        before.sort();
+        after.sort();
+        assert_eq!(before, after);
     }
 
     /// A pair that still does not fit is reported as such: every row stays

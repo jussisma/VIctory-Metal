@@ -931,9 +931,25 @@ pub fn translate_linked(
         // signature the packed count puts under 32 KiB can still overrun the
         // limit through per-element padding (#172, the title's refused pairs).
         if !mesh_pack::fits_mesh_output_budget(&linked.dxil)? {
+            // The declared footprint is measured on the standalone lowering
+            // (the same container the pipeline layer publishes beside its
+            // refusal), so the reason carries the before and after numbers.
+            let (declared_aligned, declared_packed) = emit_pruned(&ms_in, options, None)
+                .ok()
+                .and_then(|standalone| {
+                    mesh_pack::mesh_pack_proof(&standalone.dxil, None)
+                        .ok()
+                        .flatten()
+                })
+                .map(|proof| (proof.declared_aligned, proof.declared_packed))
+                .unwrap_or((0, 0));
             return Err(ShaderError::Unsupported {
                 offset: 0,
-                what: "mesh outputs required by the next stage exceed 32 KiB",
+                what: intern_budget_refusal(mesh_pack::budget_refusal_text(
+                    &linked.dxil,
+                    declared_aligned,
+                    declared_packed,
+                )),
             });
         }
         Ok(linked)
@@ -960,6 +976,29 @@ pub fn translate_linked(
     let linked_ms = emit_mesh(&reads)?;
     let linked_ps = emit_pruned(&ps_in, options, Some(&reads))?;
     Ok((linked_ms, Some(linked_ps)))
+}
+
+/// Returns `text` as the `&'static str` [`ShaderError::Unsupported`] carries,
+/// without leaking an unbounded number of distinct refusals.
+///
+/// A refused mesh pair is rare (a handful per boot) and repeats; the table
+/// keeps one copy per distinct measurement and falls back to the historical
+/// generic reason once it is full.
+fn intern_budget_refusal(text: String) -> &'static str {
+    use std::sync::{Mutex, OnceLock};
+    const GENERIC: &str = "mesh outputs required by the next stage exceed 32 KiB";
+    static CACHE: OnceLock<Mutex<Vec<&'static str>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(Vec::new()));
+    let mut cache = cache.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(found) = cache.iter().find(|entry| **entry == text) {
+        return found;
+    }
+    if cache.len() >= 32 {
+        return GENERIC;
+    }
+    let leaked: &'static str = Box::leak(text.into_boxed_str());
+    cache.push(leaked);
+    leaked
 }
 
 struct EmitInput<'a> {
