@@ -1,6 +1,6 @@
-# Native ARM64 Metal Graphics Backend — Engineering Chronicle (Cycles 60–71)
+# Native ARM64 Metal Graphics Backend — Engineering Chronicle (Cycles 60–72)
 
-> **Purpose:** Reproducible, clean-room engineering chronicle of the iterative architecture, experiments, negative results, reverts, and verified Apple Silicon (M4 Max) hardware measurements for `VIctory-Metal` from `cycle-59` (`514e860e`) through `cycle-71` (`3839ae67`).
+> **Purpose:** Reproducible, clean-room engineering chronicle of the iterative architecture, experiments, negative results, reverts, and verified Apple Silicon (M4 Max) hardware measurements for `VIctory-Metal` from `cycle-59` (`514e860e`) through Cycle 72.
 > **Scope & Compliance:** All measurements were collected on Apple M4 Max (macOS, `aarch64-apple-darwin` native host + Win64 guest under CrossOver Wine/Rosetta 2) with authorized local test inputs. No proprietary executables, assets, or keys are included.
 
 ---
@@ -17,7 +17,7 @@ Every engineering cycle follows an evidence-driven loop:
 
 ---
 
-## 2. Quantitative Progression Summary (Cycles 60–69)
+## 2. Quantitative Progression Summary (Cycles 60–72)
 
 | Milestone | Tag / Commit | Key Architectural Milestone | Cold Translation / Watchdog | Refused Submissions | Compute Dispatches Refused | Draws Refused | Presented Output Progression |
 |---|---|---|---|---:|---:|---:|---|
@@ -34,6 +34,7 @@ Every engineering cycle follows an evidence-driven loop:
 | Cycle 69 | `cycle-69` (`60179d17`) | Input latch (`press_observed`), live-texture copy bounds, framegraph probe | 0 crashes (`3,127` presents) | **2 → 0** | **`0`** | **0** | **Full 37-pass deferred 3D renderer enumerated** (`frame 2700`); isolated hidden Metal `SubmissionsIgnored` GPU fault |
 | Cycle 70 | `cycle-70` (`66b7f513`) | Tracing sink, first-GPU-error recorder, guest VA ledger, whole-descriptor-heap binding | 0 crashes (`2,832` presents) | 177 | `0` | `0` | **42-pass / 472-draw world frame encoded**; first GPU fault named (hang on `compute#0`); live opening scene on screen |
 | Cycle 71 | `cycle-71` (`3839ae67`) | Named pipeline/shader attribution, real fence retirement, guest heap-identity seam, whole-heap budget experiment (reverted) | 0 crashes (`2,440` presents) | 128 | `0` | `0` | Hang class **eliminated** (`41,317 → 21,743` faults, all `SubmissionsIgnored` cascade after one named `PageFault`); **47-pass / 330-draw world frame** enumerated; opening-screen frames sample clean (`0` failures) |
+| Cycle 72 | `2c2c48a1`, `51bd94bd`, `daa4d7b2`, `aa451de9` | Versioned whole heaps, fence-safe Metal replicas, streamed sampler records | Guest null write after 3,412 presents in the last binary-identical run | 6 | 191 | 0 indexed | 1.377 ms submit p95 and 166.089 ms p99, zero GPU faults and zero failed samples across 14 opening passes. Exact GPU readbacks through both whole heaps. Lit-world gate open. |
 
 ---
 
@@ -166,3 +167,41 @@ Every subsequent cycle (`cycle-70`, `cycle-71`, …) appends a verified section 
   2. **Sampler heap sharing.** Either placeholder-backed reservations (so a sub-commit can be mapped as a share view) or a guest-converted heap field in the wire; the in-place page-window route is proven impossible on this host.
   3. **Sampler entry identity.** Whole-heap sampler entries carry a content hash; the converter's sampler handle layout was not verified, and it is unreachable while the heap cannot resolve.
   4. **World readbacks.** With the address fault removed, the 45+ pass world frame must reach `sample_failures=0` and non-zero pixels, which is the cycle-70 gate unchanged.
+
+### Cycle 72 — Versioned Whole Heaps and Bindless Sampler Readback
+
+The experiment tested two causes identified in Cycle 71. A resource heap with 1,245,184 entries occupied 39,845,888 guest bytes and exceeded the legacy conversion budget. Raising that budget in Cycle 71 rebuilt the heap at each bind and raised host submission p95 to 226.7 ms. The sampler heap occupied a small sub-commit that Wine could not export as an aligned share mapping. Its legacy host conversion also wrote a content key where the Metal Shader Converter ABI expects a device resource ID.
+
+**Resource heap architecture.** At command-list execution, the guest compares current descriptor records with the last snapshot for that heap. The existing write watch supplies dirty ranges where available. With write watch disabled under Rosetta, the guest reads the mapped span and compares pages before decoding changed slots. Both paths cover descriptor API writes and direct copies into guest memory. Typed Wire v3 updates carry heap identity, monotonic versions, changed slot indices and explicit clears. Stream metadata is consumed before GPU work validation, so an unrelated GPU command refusal leaves the descriptor stream version intact. A reconnect invalidates the guest snapshot for the next execution.
+
+The host retains the converted Metal buffers and the stride table across frames. Clean binds reuse the current replica. Dirty binds patch the stale indices of an idle replica. When an older version remains in flight, a separate replica holds the new version and the existing completion watermark protects the previous buffer and resource references. The full view allocation includes the translator's reserved null buffer slots and the per-index stride table at `t255`. Existing per-table and guest-VA namespaces retain precedence on stages that use them. The protocol is additive to Wire v3 and preserves frames that omit the new opcode.
+
+**Sampler heap architecture.** The guest sends changed records for the sampler heap using its geometry as identity. This route needs no mapping of the sampler heap itself. The host resolves the registered sampler to `MTLSamplerState.gpuResourceID`, enables argument-buffer support and writes the ID through the existing 24-byte Metal Shader Converter table encoder. The registration key continues to identify content on the wire. The registered shape currently represents min/mag filtering and address modes. Comparison, anisotropy, border values, and full mip/LOD behavior remain outside that shape. [Apple argument-buffer documentation](https://developer.apple.com/documentation/Metal/managing-groups-of-resources-with-argument-buffers?language=objc)
+
+**Hardware measurements.** On Apple M4 Max using the optimized `diag` profile and `MTL_DEBUG_LAYER=1`, two submissions read `0xDEADBEEF` and `0x1234ABCD` through view index 1,245,183 before waiting on either submission. The output also required a four-byte stride at the same `t255` index. The pixel test sampled an uploaded RGBA8 texture through sampler index 2,047 and returned `[32,48,80,255]` with the linear sampler and `[16,32,64,255]` after a one-slot update to point filtering. Across 32 sparse full-capacity iterations, p95 was 20.042 µs for cold materialization, 0.208 µs for a clean bind, and 0.709 µs for an update to one slot in a retired replica. These host measurements exclude guest capture, IPC and GPU execution. Cold cost with a dense population remains unmeasured.
+
+**Live acceptance.** Six trials were configured for 540 s with optimized Windows and ARM64 binaries, a 600 s guard, the GPU fault recorder and framegraph sampling every 600 frames. Every guest exited early. The resource and sampler roles bound their whole heaps with zero observed host-side unresolved or eight-byte fallback events in the opening workload. The first trial recorded one compute hang at pipeline 15039, sequence 3969, with 3,072-byte and 1,296-byte entries in the fault buffer list. The next trial added the stride table and translator null entries and ended at a guest null write after consent. The third trial added page-level comparison and stable compute content attribution. A private window PNG shows the opening interface with horizontal streaking. A short-pulse input walkthrough triggered the consent transition in that trial, while the automated driver's verdict remained negative. The fifth trial disabled the separate continuous scene probe and retained the required framegraph probe. The sixth reduced guest logging while retaining shader offload counters, heap capture telemetry, the fault recorder and the same framegraph probe. The guest reproduced the null write with zero observed GPU faults and zero local shader offloads. The launcher rebuilt the x86-64 converter helper before execution in trials one and six. The Windows and ARM64 hashes matched in each before-and-after pair. The converter rebuild prevents either trial from qualifying as binary-identical.
+
+| Boot | Automated consent | Identical artifacts | Presents | Host p95 / p99 | GPU faults | Probed passes / failed samples |
+|---|---|---|---:|---|---:|---:|
+| `c72-armed1` | crossed | converter rebuilt | 1,915 | 1.321 ms / 183.098 ms | 1 hang | 10 / 0 |
+| `c72-armed2` | crossed | yes | 1,788 | 1.340 ms / 192.602 ms | 0 | 8 / 0 |
+| `c72-armed3` | negative automated verdict | yes | 5,644 | 1.317 ms / 2.026 ms | 0 | 26 / 0 |
+| `c72-armed4` | crossed | yes | 3,451 | 1.274 ms / 159.214 ms | 0 | 14 / 0 |
+| `c72-armed5` | crossed | yes | 3,412 | 1.377 ms / 166.089 ms | 0 | 14 / 0 |
+| `c72-armed6` | crossed | converter rebuilt | 1,775 | 1.327 ms / 186.117 ms | 0 | 6 / 0 |
+
+The fifth trial had zero local shader offloads and sampled at most four scene passes in a single frame. At frame 1,200 it measured 12,288 nonzero pixels across the sampled passes. One alpha-only attachment was skipped because the probe lacks readback support for its format. The full opening-interface surface had 3,620 distinct RGBA values and 32 luma buckets at 3840 × 2160, with minimum `[0,0,0,255]` and maximum `[249,249,249,255]`. The fault-free traces cover that workload. The guest telemetry recorded six refused submissions, 191 refused compute dispatches and zero refused indexed draws. Its last compute refusal used a buffer argument index outside Metal's 0–30 limit, a refusal also recorded in Cycle 71. The compute hang did not recur, and the later trials did not exercise the deferred-world path that produced faults in Cycle 71. The guest null write matches the earlier termination marker in the engineering devlog. The fifth boot logged five concurrent threads exceeding 1 s of accumulated first-bind time at its last frame, with individual maxima of 226–452 ms. The trigger for the termination remains unverified. Cycle 71's deferred-world frame and lit-world pixels remain unverified in Cycle 72.
+
+Resource snapshot telemetry distinguishes rejected guest records from host heap-identity failures. The fourth trial's first snapshot converted 41 entries and reported 327,639 unresolved records with write watch disabled. A later read-only census identified large repeated record classes with zero buffer length or addresses outside the supported title VA range. The final build handled zero-length buffer records as empty and reused decoded duplicate records within a snapshot. Its initial view snapshot took 89.4 ms and converted 41 entries with 13 unresolved. The 128-entry sampler snapshot took 3.0 ms and converted 11 entries with zero unresolved. Raw textures without a registered Metal view and stages that require both direct indexing and an overlapping translated namespace remain gaps in exact descriptor coverage. The Rosetta fallback still reads the span to identify changed pages. Converted replicas retire by GPU fence, while distinct cached heap identities remain resident for the session.
+
+**Validation.** The Windows diagnostic guest and native ARM64 `victory_metal_host` built successfully. Both targets passed `--all-targets` checks for the shader, GPU, Metal and HLE crates.
+
+| Suite | Passed | Failed | Ignored |
+|---|---:|---:|---:|
+| `victory-shader` | 458 | 0 | 5 |
+| `victory-gpu --lib` | 697 | 0 | 1 |
+| `victory-metal --lib` | 937 | 0 | 11 |
+| `victory-hle --lib` | 89 | 0 | 0 |
+
+The serialized Metal debug-layer sweep executed 107 integration suites. It recorded 90 passes, 16 failures and one partial run. The two whole-heap readbacks and the preceding cycle's seven Metal regression suites passed. The 16 failing suites and the partial depth-stencil proof reproduced on the clean `02ed9816` baseline with matching assertion signatures and partial reason. This leaves the expanded integration sweep non-green on both revisions. The full-capacity cache benchmark passed separately under the debug layer. The final process census found zero surviving Wine, guest, native host and converter processes, and the GPU lock was free.
