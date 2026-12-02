@@ -409,6 +409,23 @@ impl VertexFormat {
     }
 }
 
+/// Whether a vertex format can carry a clip-space position.
+///
+/// `float`/`half` with at least two components and the two-or-more-component
+/// `short_norm` family are the layouts observed to carry clip-space geometry. A
+/// two-component position is legitimate — the measured indexed pipelines declare
+/// `R32G32_FLOAT` at offset 8 — so it is a candidate. A `uchar_norm4` colour is
+/// deliberately not one: decoding it as a position is exactly the nonsense the
+/// vertex-decode probe was added to stop.
+pub fn format_can_carry_position(format: VertexFormat) -> bool {
+    let group = (format.code() - 1) / 4;
+    match group {
+        0 | 1 => format.components() >= 2,
+        9 => format.components() >= 2,
+        _ => false,
+    }
+}
+
 /// One Metal vertex attribute.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct VertexAttribute {
@@ -870,6 +887,34 @@ impl VertexLayout {
     /// Whether this layout has no attributes.
     pub fn is_empty(&self) -> bool {
         self.attributes.is_empty()
+    }
+
+    /// Byte offset of the position attribute inside one vertex of `buffer`.
+    ///
+    /// A rect-list expansion has to synthesize the API's fourth corner
+    /// `p3 = p0 + p2 - p1`, so it must read the two position components from
+    /// the byte the installed descriptor actually fetches them from. The
+    /// converter numbers attributes `11 + ISG1 row`, and a vertex function's
+    /// `POSITION` input is the first signature row (a leading
+    /// `SV_VertexID` only shifts the rows it precedes), so attribute 11 is the
+    /// position whenever it lives in `buffer`. When attribute 11 is not in the
+    /// slot, the first float-shaped attribute of the slot is used; a slot that
+    /// declares neither returns `None` and the caller keeps its legacy offset.
+    pub fn position_offset(&self, buffer: u8) -> Option<u32> {
+        self.attributes
+            .iter()
+            .find(|attribute| {
+                attribute.index == CONVERTER_ATTRIBUTE_BASE
+                    && attribute.buffer_index == buffer
+                    && format_can_carry_position(attribute.format)
+            })
+            .or_else(|| {
+                self.attributes.iter().find(|attribute| {
+                    attribute.buffer_index == buffer
+                        && format_can_carry_position(attribute.format)
+                })
+            })
+            .map(|attribute| attribute.offset)
     }
 
     /// The smallest stride one slot's declared attributes fit in: the aligned
@@ -3719,5 +3764,65 @@ mod tests {
             count_stage_in_refusal(STAGE_IN_COMPONENT_MISMATCH),
             "stage-in-component-mismatch"
         );
+    }
+
+    /// The rect-list expansion asks this for the byte the descriptor fetches
+    /// the position from. A colour-first record declares it at 4; a
+    /// position-first record at 0; a slot with no position has no answer.
+    #[test]
+    fn position_offset_follows_the_declared_attribute() {
+        let float2 = VertexFormat::with_components(VertexFormat::FLOAT, 2).unwrap();
+        let unorm8x4 = VertexFormat::with_components(VertexFormat::UNORM8, 4).unwrap();
+        let colour_first = VertexLayout::from_attributes(vec![
+            VertexAttribute {
+                index: CONVERTER_ATTRIBUTE_BASE,
+                format: float2,
+                offset: 4,
+                buffer_index: 0,
+                stride: 12,
+            },
+            VertexAttribute {
+                index: CONVERTER_ATTRIBUTE_BASE + 1,
+                format: unorm8x4,
+                offset: 0,
+                buffer_index: 0,
+                stride: 12,
+            },
+        ])
+        .expect("colour-first layout");
+        assert_eq!(colour_first.position_offset(0), Some(4));
+        assert_eq!(colour_first.position_offset(1), None);
+
+        let position_first =
+            VertexLayout::from_attributes(vec![VertexAttribute {
+                index: CONVERTER_ATTRIBUTE_BASE,
+                format: float2,
+                offset: 0,
+                buffer_index: 0,
+                stride: 8,
+            }])
+            .expect("position-first layout");
+        assert_eq!(position_first.position_offset(0), Some(0));
+
+        // A signature whose first row is the colour still names the float2
+        // position, whichever attribute index it landed on.
+        let colour_is_first = VertexLayout::from_attributes(vec![
+            VertexAttribute {
+                index: CONVERTER_ATTRIBUTE_BASE,
+                format: unorm8x4,
+                offset: 0,
+                buffer_index: 0,
+                stride: 12,
+            },
+            VertexAttribute {
+                index: CONVERTER_ATTRIBUTE_BASE + 1,
+                format: float2,
+                offset: 4,
+                buffer_index: 0,
+                stride: 12,
+            },
+        ])
+        .expect("colour-first signature");
+        assert_eq!(colour_is_first.position_offset(0), Some(4));
     }
 }

@@ -87,9 +87,12 @@ const MAX_INLINE_BYTES: usize = 4096;
 const MAX_RENDER_TARGET_DIMENSION: u32 = 16_384;
 
 /// Xbox rect lists carry three vertices per rectangle. The fourth corner is
-/// synthesized as `v3 = v0 + v2 - v1`, so a rect list's position is read as two
-/// little-endian `f32` components at this byte offset inside each vertex.
-const RECT_LIST_POSITION_OFFSET: usize = 0;
+/// synthesized as `v3 = v0 + v2 - v1` from two little-endian `f32` position
+/// components. This is the *legacy* offset used when no vertex layout is known;
+/// the layout's own position attribute offset wins whenever it is available,
+/// because the UI's colour-first record stores `R8G8B8A8_UNORM` at 0 and
+/// `R32G32_FLOAT` at 4.
+pub(crate) const RECT_LIST_POSITION_OFFSET: usize = 0;
 /// Bytes of one rect-list position (`float2`), the minimum usable stride.
 const RECT_LIST_POSITION_BYTES: usize = 8;
 /// Bound on one rect-list expansion: 2^14 rects become 2^16 vertices, which
@@ -887,8 +890,8 @@ pub(crate) fn plan_rect_list_vertexless(
 }
 
 /// Reads the two `f32` position components of one rect-list vertex.
-fn read_rect_list_position(vertex: &[u8]) -> [f32; 2] {
-    let at = RECT_LIST_POSITION_OFFSET;
+fn read_rect_list_position(vertex: &[u8], position_offset: usize) -> [f32; 2] {
+    let at = position_offset;
     let x = f32::from_le_bytes(
         vertex[at..at + 4]
             .try_into()
@@ -3714,10 +3717,11 @@ impl<'a> RenderEncoder<'a> {
     /// with the wrong coverage.
     ///
     /// Every vertex position is read as two little-endian `f32` components at
-    /// [`RECT_LIST_POSITION_OFFSET`]. All other bytes of each stride are copied
-    /// verbatim; the synthesized fourth vertex copies `v0`'s bytes and only its
-    /// position components are recomputed. `vertices` starts at the first
-    /// vertex the draw reads and `vertex_start` is a further vertex offset.
+    /// [`RECT_LIST_POSITION_OFFSET`] (the legacy position-first offset). All
+    /// other bytes of each stride are copied verbatim; the synthesized fourth
+    /// vertex copies `v0`'s bytes and only its position components are
+    /// recomputed. `vertices` starts at the first vertex the draw reads and
+    /// `vertex_start` is a further vertex offset.
     ///
     /// The expansion uses bounded shared-storage scratch (at most
     /// [`MAX_RECT_LIST_RECTS`] rectangles and [`MAX_RECT_LIST_SCRATCH_BYTES`]
@@ -3744,7 +3748,14 @@ impl<'a> RenderEncoder<'a> {
         let Some(source) = vertices.get(source_start..source_end) else {
             return Ok(self.refuse_rect_list(RectListRefusal::VertexRangeUnreadable));
         };
-        self.expand_rect_list(source, stride, vertex_buffer_index, vertex_count, None)
+        self.expand_rect_list(
+            source,
+            stride,
+            vertex_buffer_index,
+            vertex_count,
+            None,
+            RECT_LIST_POSITION_OFFSET,
+        )
     }
 
     /// Encodes a rect list whose vertices carry no position stream.
@@ -3906,6 +3917,45 @@ impl<'a> RenderEncoder<'a> {
         vertex_count: usize,
         attribute_stride: Option<usize>,
     ) -> Result<RectListOutcome, MetalError> {
+        // SAFETY: the caller's contract is forwarded unchanged.
+        unsafe {
+            self.draw_rect_list_buffer_with_layout(
+                vertex_buffer,
+                vertex_buffer_offset,
+                stride,
+                vertex_buffer_index,
+                vertex_start,
+                vertex_count,
+                attribute_stride,
+                RECT_LIST_POSITION_OFFSET,
+            )
+        }
+    }
+
+    /// Expands a rect list whose position starts at `position_offset` bytes.
+    ///
+    /// `position_offset` is the byte the installed descriptor fetches the
+    /// `float2` position from inside one vertex record. The three guest corners
+    /// are copied verbatim; only the synthesized fourth corner is read from and
+    /// written to that offset. A colour-first UI record (`R8G8B8A8_UNORM` at 0,
+    /// `R32G32_FLOAT` at 4) therefore keeps its colour bytes instead of having
+    /// `p3` computed from them.
+    ///
+    /// # Safety
+    ///
+    /// As [`Self::draw_rect_list_buffer_with_attribute_stride`].
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn draw_rect_list_buffer_with_layout(
+        &mut self,
+        vertex_buffer: *mut c_void,
+        vertex_buffer_offset: usize,
+        stride: usize,
+        vertex_buffer_index: usize,
+        vertex_start: usize,
+        vertex_count: usize,
+        attribute_stride: Option<usize>,
+        position_offset: usize,
+    ) -> Result<RectListOutcome, MetalError> {
         if vertex_buffer.is_null() {
             return Ok(self.refuse_rect_list(RectListRefusal::BufferNotCpuReadable));
         }
@@ -3940,6 +3990,7 @@ impl<'a> RenderEncoder<'a> {
             vertex_buffer_index,
             vertex_count,
             attribute_stride,
+            position_offset,
         )
     }
 
@@ -3957,11 +4008,15 @@ impl<'a> RenderEncoder<'a> {
         vertex_buffer_index: usize,
         vertex_count: usize,
         attribute_stride: Option<usize>,
+        position_offset: usize,
     ) -> Result<RectListOutcome, MetalError> {
         if stride == 0 {
             return Ok(self.refuse_rect_list(RectListRefusal::ZeroStride));
         }
-        if stride < RECT_LIST_POSITION_OFFSET + RECT_LIST_POSITION_BYTES {
+        let Some(minimum) = position_offset.checked_add(RECT_LIST_POSITION_BYTES) else {
+            return Ok(self.refuse_rect_list(RectListRefusal::VertexRangeUnreadable));
+        };
+        if stride < minimum {
             return Ok(self.refuse_rect_list(RectListRefusal::StrideTooSmall));
         }
         if vertex_count < 3 || !vertex_count.is_multiple_of(3) {
@@ -4001,13 +4056,13 @@ impl<'a> RenderEncoder<'a> {
                 .copy_from_slice(&three[stride..2 * stride]);
             expanded[dest_at + 2 * stride..dest_at + 3 * stride]
                 .copy_from_slice(&three[2 * stride..3 * stride]);
-            let p0 = read_rect_list_position(&three[..stride]);
-            let p1 = read_rect_list_position(&three[stride..2 * stride]);
-            let p2 = read_rect_list_position(&three[2 * stride..3 * stride]);
+            let p0 = read_rect_list_position(&three[..stride], position_offset);
+            let p1 = read_rect_list_position(&three[stride..2 * stride], position_offset);
+            let p2 = read_rect_list_position(&three[2 * stride..3 * stride], position_offset);
             let p3 = [p0[0] + p2[0] - p1[0], p0[1] + p2[1] - p1[1]];
             let fourth = dest_at + 3 * stride;
             expanded[fourth..fourth + stride].copy_from_slice(&three[..stride]);
-            let position = fourth + RECT_LIST_POSITION_OFFSET;
+            let position = fourth + position_offset;
             expanded[position..position + 4].copy_from_slice(&p3[0].to_le_bytes());
             expanded[position + 4..position + 8].copy_from_slice(&p3[1].to_le_bytes());
             // The corners of the first rectangle are exactly the clip-space

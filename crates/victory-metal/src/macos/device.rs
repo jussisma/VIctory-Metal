@@ -2971,6 +2971,7 @@ impl DirectMetalTransport {
                     input,
                     records,
                     position,
+                    position_offset,
                     capacity,
                     expand,
                     ..
@@ -2985,6 +2986,7 @@ impl DirectMetalTransport {
                                 *records,
                                 *capacity,
                                 stride,
+                                *position_offset,
                                 0,
                                 Some(indirect::RectListBinding {
                                     buffer: position.binding.buffer,
@@ -3023,6 +3025,7 @@ impl DirectMetalTransport {
                     index_type,
                     index_length,
                     position,
+                    position_offset,
                     capacity,
                     expand,
                     ..
@@ -3052,6 +3055,7 @@ impl DirectMetalTransport {
                                 *records,
                                 *capacity,
                                 bound.map_or(0, |position| position.binding.stride),
+                                *position_offset,
                                 u32::try_from(width).unwrap_or(0),
                                 bound.map(|position| indirect::RectListBinding {
                                     buffer: position.binding.buffer,
@@ -3090,6 +3094,7 @@ impl DirectMetalTransport {
                     vertex_start,
                     vertex_count,
                     length,
+                    position_offset,
                     expand,
                     ..
                 } => {
@@ -3099,7 +3104,7 @@ impl DirectMetalTransport {
                     // one. A shape the direct path would refuse keeps its own
                     // name and draws nothing.
                     let stride_bytes = usize::try_from(*stride).unwrap_or(0);
-                    if *stride < indirect::MIN_RECT_LIST_POSITION_STRIDE {
+                    if *stride < indirect::min_rect_list_stride(*position_offset) {
                         *expand = RectListExpansion::Refused(rect_list_census::REFUSAL_RECT_STRIDE);
                         continue;
                     }
@@ -3142,6 +3147,7 @@ impl DirectMetalTransport {
                                         1,
                                         capacity,
                                         *stride,
+                                        *position_offset,
                                         0,
                                         Some(indirect::RectListBinding {
                                             buffer: *vertex_buffer,
@@ -3269,6 +3275,7 @@ impl DirectMetalTransport {
         records: u32,
         capacity: u32,
         stride: u32,
+        position_offset: u32,
         index_width: u32,
         source: Option<indirect::RectListBinding>,
         source_length: u64,
@@ -3341,6 +3348,7 @@ impl DirectMetalTransport {
         };
         let config = indirect::RectListExpandConfig {
             stride,
+            position_offset,
             index_width,
             source_length: u32::try_from(source_length).unwrap_or(u32::MAX),
             index_length: u32::try_from(index_length).unwrap_or(u32::MAX),
@@ -5941,6 +5949,9 @@ enum PreparedRenderOp {
         vertex_count: usize,
         /// Wire byte length of the bound position range.
         length: u64,
+        /// Byte offset of the `float2` position inside one vertex record, as
+        /// the bound pipeline's layout declares it.
+        position_offset: u32,
         /// Wire pipeline handle selected when this draw was prepared, for the
         /// opt-in visibility probe's per-pipeline attribution.
         pipeline_id: u64,
@@ -6016,6 +6027,8 @@ enum PreparedRenderOp {
         records: u32,
         /// The bound position stream the expansion fetches corners from.
         position: RectPosition,
+        /// Byte offset of the `float2` position inside one copied vertex.
+        position_offset: u32,
         /// Rectangles one pass may expand for this stride.
         capacity: u32,
         /// Wire pipeline handle, for the per-pipeline rect-list census.
@@ -6043,6 +6056,9 @@ enum PreparedRenderOp {
         index_length: u64,
         /// The bound position stream, when the draw fetches vertices.
         position: Option<RectPosition>,
+        /// Byte offset of the `float2` position inside one copied vertex; `0`
+        /// for the ids-only shape.
+        position_offset: u32,
         /// Rectangles one pass may expand for this stride (`0` for ids-only).
         capacity: u32,
         /// Wire pipeline handle, for the per-pipeline rect-list census.
@@ -6935,12 +6951,7 @@ fn decode_vertex_component(
 /// candidate: decoding it as a position is exactly the nonsense Boot #50
 /// published.
 fn is_position_format(format: crate::macos::vertex_layout::VertexFormat) -> bool {
-    let group = (format.code() - 1) / 4;
-    match group {
-        0 | 1 => format.components() >= 2,
-        9 => format.components() >= 2,
-        _ => false,
-    }
+    crate::macos::vertex_layout::format_can_carry_position(format)
 }
 
 /// Decodes one attribute over the reached vertices with exactly one stride.
@@ -8188,6 +8199,25 @@ fn note_dynamic_slot_draw(
     });
 }
 
+/// Byte offset of the position attribute inside the bound rect-list stream.
+///
+/// The rect-list expansion synthesizes the fourth corner from the position, so
+/// it has to read the same byte the installed descriptor fetches. A layout that
+/// declares no position attribute (or no layout at all) keeps the legacy
+/// position-first offset `0`.
+fn rect_list_position_offset(
+    layout: Option<&crate::macos::vertex_layout::VertexLayout>,
+    slot: usize,
+) -> u32 {
+    layout
+        .and_then(|layout| {
+            u8::try_from(slot)
+                .ok()
+                .and_then(|slot| layout.position_offset(slot))
+        })
+        .unwrap_or(crate::macos::render::RECT_LIST_POSITION_OFFSET as u32)
+}
+
 /// Encodes one draw op, expanding a rect list into two triangles (ADR-065).
 ///
 /// A rect list the host cannot expand is a named, counted refusal: the
@@ -8233,6 +8263,7 @@ fn push_draw_ops(
                 length: position.length,
                 pipeline_id,
                 guest_topology,
+                position_offset: rect_list_position_offset(layout, position.binding.slot),
                 expand: RectListExpansion::Cpu,
             });
             // The expansion's own bind asks the encoder whether the corner slot
@@ -19780,7 +19811,11 @@ fn build_render_ops(
                     // synthesized ids per rectangle over that copy.
                     if let Some(position) = rect_position {
                         let stride_bytes = usize::try_from(position.binding.stride).unwrap_or(0);
-                        if position.binding.stride < indirect::MIN_RECT_LIST_POSITION_STRIDE {
+                        let position_offset =
+                            rect_list_position_offset(active_layout.as_ref(), position.binding.slot);
+                        if position.binding.stride
+                            < indirect::min_rect_list_stride(position_offset)
+                        {
                             rect_list_census::note(rect_list_census::RECT_STRIDE);
                             return Err(
                                 MetalError::InvalidArg(rect_list_census::REFUSAL_RECT_STRIDE)
@@ -19847,6 +19882,7 @@ fn build_render_ops(
                             input: arguments,
                             records: arguments.max_count,
                             position,
+                            position_offset,
                             capacity,
                             pipeline_id: current_pipeline_id,
                             expand: None,
@@ -19965,6 +20001,9 @@ fn build_render_ops(
                         indirect::DRAW_INDEXED_ARGUMENT_STRIDE,
                     )?;
                     indirect::validate(&arguments)?;
+                    let position_offset = rect_position.map_or(0, |position| {
+                        rect_list_position_offset(active_layout.as_ref(), position.binding.slot)
+                    });
                     let (capacity, kernels): (
                         u32,
                         Vec<indirect::RectListExpandKernel>,
@@ -19973,7 +20012,7 @@ fn build_render_ops(
                             let stride_bytes =
                                 usize::try_from(position.binding.stride).unwrap_or(0);
                             if position.binding.stride
-                                < indirect::MIN_RECT_LIST_POSITION_STRIDE
+                                < indirect::min_rect_list_stride(position_offset)
                             {
                                 rect_list_census::note(rect_list_census::RECT_STRIDE);
                                 return Err(MetalError::InvalidArg(
@@ -20057,6 +20096,7 @@ fn build_render_ops(
                         index_type,
                         index_length,
                         position: rect_position,
+                        position_offset,
                         capacity,
                         pipeline_id: current_pipeline_id,
                         expand: None,
@@ -22703,6 +22743,7 @@ impl DirectMetalTransport {
                                     slot,
                                     vertex_start,
                                     vertex_count,
+                                    position_offset,
                                     pipeline_id,
                                     guest_topology,
                                     ..
@@ -22721,7 +22762,7 @@ impl DirectMetalTransport {
                                     // synchronous submit and its readable range was
                                     // validated when it was bound.
                                     let outcome = unsafe {
-                                        encoder.draw_rect_list_buffer_with_attribute_stride(
+                                        encoder.draw_rect_list_buffer_with_layout(
                                             *vertex_buffer,
                                             *offset,
                                             usize::try_from(*stride).unwrap_or(0),
@@ -22733,6 +22774,7 @@ impl DirectMetalTransport {
                                             // encoder decides whether the
                                             // corner slot needs it.
                                             None,
+                                            usize::try_from(*position_offset).unwrap_or(0),
                                         )?
                                     };
                                     // A refusal is counted under its own name inside

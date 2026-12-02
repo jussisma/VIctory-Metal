@@ -523,7 +523,7 @@ impl RectListExpandKernel {
 
 /// The `constant` block every expansion kernel reads.
 ///
-/// Six 32-bit words, `repr(C)`, uploaded with `setBytes:length:atIndex:` — the
+/// Seven 32-bit words, `repr(C)`, uploaded with `setBytes:length:atIndex:` — the
 /// same mechanism the ADR-210 rewrite kernel uses for its capacity. Lengths are
 /// clipped to `u32::MAX` by the caller because a guest buffer range larger than
 /// 4 GiB cannot be described by a 32-bit indirect record either.
@@ -532,6 +532,15 @@ impl RectListExpandKernel {
 pub(crate) struct RectListExpandConfig {
     /// Bytes of one guest vertex record.
     pub(crate) stride: u32,
+    /// Byte offset of the `float2` position inside one guest vertex record.
+    ///
+    /// The three fetched corners are copied verbatim, but the synthesized
+    /// fourth corner `p3 = p0 + p2 - p1` has to be written where the installed
+    /// descriptor actually reads the position. A layout that stores the colour
+    /// first (`R8G8B8A8_UNORM` at 0, `R32G32_FLOAT` at 4) reads offset 4; the
+    /// historic offset 0 wrote `p3` over the colour and computed it from the
+    /// colour bytes.
+    pub(crate) position_offset: u32,
     /// Guest index width in bytes (2 or 4); unused by the position kernels.
     pub(crate) index_width: u32,
     /// Readable bytes of the bound vertex stream.
@@ -546,6 +555,15 @@ pub(crate) struct RectListExpandConfig {
 
 /// Smallest vertex stride that can hold the `float2` position a rect list reads.
 pub(crate) const MIN_RECT_LIST_POSITION_STRIDE: u32 = 8;
+
+/// Smallest vertex stride that can hold a `float2` position at `position_offset`.
+///
+/// The rect-list expansion only refuses a stride that cannot hold the position
+/// at the byte the installed descriptor reads it from, so a colour-first record
+/// needs `4 + 8` bytes while a position-first record needs `8`.
+pub(crate) fn min_rect_list_stride(position_offset: u32) -> u32 {
+    position_offset.saturating_add(MIN_RECT_LIST_POSITION_STRIDE)
+}
 
 /// MSL of the Cycle-54C rect-list expansion.
 ///
@@ -563,6 +581,7 @@ using namespace metal;
 
 struct c54_rect_config {
     uint stride;         // bytes of one guest vertex record
+    uint position_offset;// byte offset of the float2 position inside a record
     uint index_width;    // 2 or 4; unused by the position kernels
     uint source_length;  // readable bytes of the bound vertex stream
     uint index_length;   // readable bytes of the bound index stream
@@ -627,9 +646,14 @@ static inline void c54_store_float(device uchar *bytes, ulong offset, float valu
 
 // Copies the three fetched guest vertex records and writes the API's fourth
 // corner `p3 = p0 + p2 - p1` into a fourth record that starts as p0's copy, so
-// every non-position attribute of the synthesized corner comes from `p0`.
+// every non-position attribute of the synthesized corner comes from `p0`. The
+// position is read and written at `position_offset`, the byte the installed
+// descriptor fetches it from; a colour-first record keeps its `R32G32_FLOAT`
+// position at offset 4, and reading offset 0 there would compute `p3` from the
+// colour bytes.
 static inline void c54_copy_rect(const device uchar *source, ulong i0, ulong i1, ulong i2,
-                                 device uchar *expanded, ulong rect, uint stride)
+                                 device uchar *expanded, ulong rect, uint stride,
+                                 uint position_offset)
 {
     const device uchar *p0 = source + i0 * (ulong)stride;
     const device uchar *p1 = source + i1 * (ulong)stride;
@@ -639,14 +663,17 @@ static inline void c54_copy_rect(const device uchar *source, ulong i0, ulong i1,
     for (uint i = 0u; i < stride; ++i) { dest[(ulong)stride + i] = p1[i]; }
     for (uint i = 0u; i < stride; ++i) { dest[2ul * (ulong)stride + i] = p2[i]; }
     for (uint i = 0u; i < stride; ++i) { dest[3ul * (ulong)stride + i] = p0[i]; }
-    if (stride >= 8u) {
-        const float2 p0v = float2(c54_float_at(p0, 0ul), c54_float_at(p0, 4ul));
-        const float2 p1v = float2(c54_float_at(p1, 0ul), c54_float_at(p1, 4ul));
-        const float2 p2v = float2(c54_float_at(p2, 0ul), c54_float_at(p2, 4ul));
+    if (stride >= position_offset + 8u) {
+        const float2 p0v = float2(c54_float_at(p0, position_offset),
+                                  c54_float_at(p0, position_offset + 4ul));
+        const float2 p1v = float2(c54_float_at(p1, position_offset),
+                                  c54_float_at(p1, position_offset + 4ul));
+        const float2 p2v = float2(c54_float_at(p2, position_offset),
+                                  c54_float_at(p2, position_offset + 4ul));
         const float2 p3v = p0v + p2v - p1v;
         device uchar *fourth = dest + 3ul * (ulong)stride;
-        c54_store_float(fourth, 0ul, p3v.x);
-        c54_store_float(fourth, 4ul, p3v.y);
+        c54_store_float(fourth, position_offset, p3v.x);
+        c54_store_float(fourth, position_offset + 4ul, p3v.y);
     }
 }
 
@@ -692,7 +719,7 @@ kernel void c54_rectlist_position_status(
         region_base += c54_primitive_rects(in_args, record, cfg.rect_capacity, other);
     }
     const uint total = c54_primitive_total(in_args, cfg);
-    if (code == 0u && cfg.stride < 8u) { code = 9u; }
+    if (code == 0u && cfg.stride < cfg.position_offset + 8u) { code = 9u; }
     if (code == 0u && total > cfg.rect_capacity) { code = 2u; }
     if (code == 0u) {
         const ulong last = (ulong)in_args[gid * 4u + 2u] + 3ul * (ulong)rects;
@@ -715,7 +742,7 @@ kernel void c54_rectlist_position_vertices(
     constant c54_rect_config &cfg [[buffer(3)]],
     uint gid [[thread_position_in_grid]])
 {
-    if (cfg.stride < 8u || gid >= cfg.rect_capacity) { return; }
+    if (cfg.stride < cfg.position_offset + 8u || gid >= cfg.rect_capacity) { return; }
     if (c54_primitive_total(in_args, cfg) > cfg.rect_capacity) { return; }
     uint region = 0u;
     for (uint record = 0u; record < cfg.records; ++record) {
@@ -726,7 +753,8 @@ kernel void c54_rectlist_position_vertices(
             const uint local = gid - region;
             const ulong first = (ulong)in_args[record * 4u + 2u] + 3ul * (ulong)local;
             if ((first + 3ul) * (ulong)cfg.stride > (ulong)cfg.source_length) { return; }
-            c54_copy_rect(source, first, first + 1ul, first + 2ul, expanded, (ulong)gid, cfg.stride);
+            c54_copy_rect(source, first, first + 1ul, first + 2ul, expanded, (ulong)gid,
+                          cfg.stride, cfg.position_offset);
             return;
         }
         region += rects;
@@ -837,7 +865,7 @@ kernel void c54_rectlist_indexed_position_status(
         region_base += c54_indexed_rects(in_args, record, cfg.rect_capacity, other);
     }
     const uint total = c54_indexed_total(in_args, cfg);
-    if (code == 0u && cfg.stride < 8u) { code = 9u; }
+    if (code == 0u && cfg.stride < cfg.position_offset + 8u) { code = 9u; }
     if (code == 0u && total > cfg.rect_capacity) { code = 2u; }
     if (code == 0u) {
         const ulong elements = 3ul * (ulong)rects;
@@ -873,7 +901,7 @@ kernel void c54_rectlist_indexed_position_vertices(
     constant c54_rect_config &cfg [[buffer(4)]],
     uint gid [[thread_position_in_grid]])
 {
-    if (cfg.stride < 8u || gid >= cfg.rect_capacity) { return; }
+    if (cfg.stride < cfg.position_offset + 8u || gid >= cfg.rect_capacity) { return; }
     if (c54_indexed_total(in_args, cfg) > cfg.rect_capacity) { return; }
     uint region = 0u;
     for (uint record = 0u; record < cfg.records; ++record) {
@@ -892,7 +920,8 @@ kernel void c54_rectlist_indexed_position_vertices(
             if (i0 < 0l || i1 < 0l || i2 < 0l) { return; }
             const long last = max(max(i0, i1), i2);
             if ((last + 1l) * (long)cfg.stride > (long)cfg.source_length) { return; }
-            c54_copy_rect(source, (ulong)i0, (ulong)i1, (ulong)i2, expanded, (ulong)gid, cfg.stride);
+            c54_copy_rect(source, (ulong)i0, (ulong)i1, (ulong)i2, expanded, (ulong)gid,
+                          cfg.stride, cfg.position_offset);
             return;
         }
         region += rects;
@@ -1550,9 +1579,12 @@ mod tests {
     }
 
     #[test]
-    fn macos_indirect_expand_config_is_six_words_and_fits_set_bytes() {
-        assert_eq!(std::mem::size_of::<RectListExpandConfig>(), 24);
+    fn macos_indirect_expand_config_is_seven_words_and_fits_set_bytes() {
+        assert_eq!(std::mem::size_of::<RectListExpandConfig>(), 28);
         assert_eq!(MIN_RECT_LIST_POSITION_STRIDE, 8);
+        assert_eq!(min_rect_list_stride(0), 8);
+        assert_eq!(min_rect_list_stride(4), 12);
+        assert_eq!(min_rect_list_stride(u32::MAX), u32::MAX);
         assert_eq!(
             rect_list_expand_capacity(0),
             0,
