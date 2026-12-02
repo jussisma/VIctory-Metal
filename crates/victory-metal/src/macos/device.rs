@@ -4719,7 +4719,11 @@ pub struct PipelineAbi {
     /// C70B: the per-stage binding manifest built once when this ABI is
     /// constructed. The per-draw flush clones it and marks the heap roles the
     /// submission actually supplied, so no encode re-derives declarations.
-    manifests: Vec<(ShaderStage, crate::macos::bindings::BindingManifest)>,
+    ///
+    /// Public only because the ABI is a value type that callers construct with
+    /// `..PipelineAbi::default()`, which requires every field to be visible;
+    /// it is derived state, not an input, and is rebuilt from the stage layouts.
+    pub manifests: Vec<(ShaderStage, crate::macos::bindings::BindingManifest)>,
 }
 
 /// Outcome of resolving a wire `DescriptorTableV3.set` against one pipeline.
