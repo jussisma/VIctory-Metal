@@ -4901,6 +4901,9 @@ impl PipelineRegistry {
                 "computeCommandEncoder returned null".to_string(),
             )));
         }
+        // Attribute the registry pipeline id to the live encoder; the label
+        // created above could not know it.
+        crate::macos::gpu_fault::note_encoder_pipeline(encoder, id.0, None);
         unsafe {
             objc::msg_send_void_1(encoder, objc::sel(c"setComputePipelineState:"), entry.raw());
             for (slot, buffer) in bound.iter().enumerate() {
