@@ -3718,6 +3718,10 @@ pub struct PipelineEntry {
     canonical: [u8; 32],
     object: Arc<ObjcObject>,
     depth_only: Option<Arc<DepthOnlyPipeline>>,
+    /// The pixel-less PSO's variant for a pass that binds colour attachments.
+    /// `None` for a colour pipeline and for a depth-only state that declares no
+    /// colour format.
+    colour_pass: Option<Arc<ColourPassPipeline>>,
     state: PipelineState,
     raw_state: Vec<u8>,
     reuse_count: u64,
@@ -3799,6 +3803,40 @@ impl PipelineEntry {
                     device, descriptor.as_raw(), variant.kind, variant.key, &mut error,
                 ),
                 "depth-only",
+            )
+            .ok()?;
+            ObjcObject::from_retained(raw)
+        }).as_ref().map(ObjcObject::as_raw)
+    }
+
+    /// Raw state of the pixel-less pipeline's colour-pass variant.
+    ///
+    /// The variant declares the state's colour formats and a fragment function
+    /// that produces no colour output, with every attachment's write mask
+    /// cleared. It is what lets a D3D12 PSO with no pixel shader draw into a
+    /// pass whose RTVs the guest bound, without writing any of them.
+    pub(crate) fn colour_pass_raw(&self, device: objc::Id) -> Option<objc::Id> {
+        let variant = self.colour_pass.as_ref()?;
+        variant.object.get_or_init(|| {
+            let _pool = AutoreleasePool::new();
+            let _compile = admit_compile("depth-only colour pass").ok()?;
+            let descriptor = variant.descriptor.lock()
+                .unwrap_or_else(|poison| poison.into_inner()).take()?;
+            // The library must outlive the pipeline creation.
+            let (_library, fragment) = no_colour_fragment(device)?;
+            unsafe {
+                objc::msg_send_void_1(
+                    descriptor.as_raw(),
+                    objc::sel(c"setFragmentFunction:"),
+                    fragment.as_raw(),
+                );
+            }
+            let mut error = objc::empty_id();
+            let raw = admitted(
+                binary_archive::compile(
+                    device, descriptor.as_raw(), variant.kind, variant.key, &mut error,
+                ),
+                "depth-only colour pass",
             )
             .ok()?;
             ObjcObject::from_retained(raw)
@@ -4030,11 +4068,12 @@ impl PipelineRegistry {
         compute_threadgroup: Option<[u32; 3]>,
     ) -> Option<PipelineId> {
         let representative = self.canonical_entries.get(canonical)?.clone();
-        let (object, depth_only, raster_sample_count, state_matches) = {
+        let (object, depth_only, colour_pass, raster_sample_count, state_matches) = {
             let entry = self.pipelines.get(&representative)?;
             (
                 entry.object.clone(),
                 entry.depth_only.clone(),
+                entry.colour_pass.clone(),
                 entry.raster_sample_count,
                 entry.raw_state == state,
             )
@@ -4053,6 +4092,7 @@ impl PipelineRegistry {
                 canonical: *canonical,
                 object,
                 depth_only,
+                colour_pass,
                 state: parsed,
                 raw_state: state.to_vec(),
                 reuse_count: 0,
@@ -4106,9 +4146,10 @@ impl PipelineRegistry {
         // The single-metallib path is a whole compile too: one admission for
         // the library load, the function lookups and the creation.
         let _compile = admit_compile(stage.as_str())?;
-        let (object, depth_only, raster_sample_count) = match stage {
+        let (object, depth_only, colour_pass, raster_sample_count) = match stage {
             PipelineStage::Compute => (
                 create_compute_pso(self.device.as_raw(), canonical, metallib, entry)?,
+                None,
                 None,
                 0,
             ),
@@ -4120,12 +4161,22 @@ impl PipelineRegistry {
                     entry,
                     &parsed_state,
                 )?;
-                (built.object, built.depth_only, built.raster_sample_count)
+                (
+                    built.object,
+                    built.depth_only,
+                    built.colour_pass,
+                    built.raster_sample_count,
+                )
             }
             PipelineStage::Mesh => {
                 let built =
                     create_mesh_pso(self.device.as_raw(), canonical, metallib, entry, &parsed_state)?;
-                (built.object, built.depth_only, built.raster_sample_count)
+                (
+                    built.object,
+                    built.depth_only,
+                    built.colour_pass,
+                    built.raster_sample_count,
+                )
             }
         };
 
@@ -4135,6 +4186,7 @@ impl PipelineRegistry {
             canonical,
             object,
             depth_only,
+            colour_pass,
             parsed_state,
             state,
             compute_threadgroup,
@@ -4151,6 +4203,7 @@ impl PipelineRegistry {
         canonical: [u8; 32],
         object: ObjcObject,
         depth_only: Option<Arc<DepthOnlyPipeline>>,
+        colour_pass: Option<Arc<ColourPassPipeline>>,
         parsed_state: PipelineState,
         state: &[u8],
         compute_threadgroup: Option<[u32; 3]>,
@@ -4163,6 +4216,7 @@ impl PipelineRegistry {
             canonical,
             object: Arc::new(object),
             depth_only,
+            colour_pass,
             state: parsed_state,
             raw_state: state.to_vec(),
             reuse_count: 0,
@@ -4452,17 +4506,27 @@ impl StagedPipelineLayout {
         // One admission before the first metallib byte is read: the library
         // load, the function lookups and the creation are one compiler unit.
         let _compile = admit_compile(self.stage.as_str())?;
-        let (object, depth_only, raster_sample_count) = match self.stage {
+        let (object, depth_only, colour_pass, raster_sample_count) = match self.stage {
             PipelineStage::Graphics => {
                 let built = create_graphics_pso_stages(device, canonical, stages, &self.parsed)?;
-                (built.object, built.depth_only, built.raster_sample_count)
+                (
+                    built.object,
+                    built.depth_only,
+                    built.colour_pass,
+                    built.raster_sample_count,
+                )
             }
             PipelineStage::Mesh => {
                 let built = create_mesh_pso_stages(device, canonical, stages, &self.parsed)?;
-                (built.object, built.depth_only, built.raster_sample_count)
+                (
+                    built.object,
+                    built.depth_only,
+                    built.colour_pass,
+                    built.raster_sample_count,
+                )
             }
             PipelineStage::Compute => {
-                (create_compute_pso_stages(device, canonical, stages)?, None, 0)
+                (create_compute_pso_stages(device, canonical, stages)?, None, None, 0)
             }
         };
         Ok(PipelineEntry {
@@ -4472,6 +4536,7 @@ impl StagedPipelineLayout {
             canonical,
             object: Arc::new(object),
             depth_only,
+            colour_pass,
             state: self.parsed,
             raw_state: state.to_vec(),
             reuse_count: 0,
@@ -4715,7 +4780,22 @@ fn build_compute_pso(
 struct CreatedPipeline {
     object: ObjcObject,
     depth_only: Option<Arc<DepthOnlyPipeline>>,
+    colour_pass: Option<Arc<ColourPassPipeline>>,
     raster_sample_count: u32,
+}
+
+/// A pixel-less PSO's variant for a pass that binds colour attachments.
+///
+/// D3D12 lets a PSO with no pixel shader draw into a pass with RTVs; it writes
+/// no colour. Metal's exact expression of that rule is a fragment function
+/// that declares no colour output, the pass's colour formats in the descriptor
+/// and every attachment's colour write mask cleared. The variant is compiled
+/// lazily, from the same descriptor the depth-only object was created from.
+struct ColourPassPipeline {
+    object: OnceLock<Option<ObjcObject>>,
+    descriptor: Mutex<Option<ObjcObject>>,
+    kind: binary_archive::Kind,
+    key: binary_archive::Key,
 }
 
 struct DepthOnlyPipeline {
@@ -4723,6 +4803,96 @@ struct DepthOnlyPipeline {
     descriptor: Mutex<Option<ObjcObject>>,
     kind: binary_archive::Kind,
     key: binary_archive::Key,
+}
+
+/// MSL for the fragment function a pixel-less PSO uses in a colour pass.
+///
+/// `fragment void` declares no colour output, so with every write mask cleared
+/// the draw cannot alter any attachment. It is a constant host string: no guest
+/// shader byte, name or path is involved.
+const NO_COLOUR_FRAGMENT_SOURCE: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+
+fragment void c63b_depth_only_no_colour() {}
+"#;
+const NO_COLOUR_FRAGMENT_ENTRY: &str = "c63b_depth_only_no_colour";
+
+/// Compiles the constant no-colour fragment function for this device.
+///
+/// Returns the library alongside the function because the function's pipeline
+/// creation must not outlive the library that owns it.
+fn no_colour_fragment(device: objc::Id) -> Option<(ObjcObject, ObjcObject)> {
+    let _library_scope = crate::pipeline_timing::Scope::new(crate::pipeline_timing::Bucket::Library);
+    let source = objc::nsstring(NO_COLOUR_FRAGMENT_SOURCE)?;
+    let mut error = objc::empty_id();
+    let library = ObjcObject::from_retained(unsafe {
+        objc::msg_send_id_3_err(
+            device,
+            objc::sel(c"newLibraryWithSource:options:error:"),
+            source.as_raw(),
+            objc::empty_id(),
+            &mut error,
+        )
+    })?;
+    let function =
+        new_function(&library, NO_COLOUR_FRAGMENT_ENTRY, MTL_FUNCTION_TYPE_FRAGMENT).ok()?;
+    Some((library, function))
+}
+
+/// Builds the colour-pass variant of a pixel-less graphics PSO.
+///
+/// The descriptor already carries the vertex function and the depth format;
+/// this adds the pass's colour formats with every write mask cleared. A state
+/// with a fragment stage is a colour pipeline and needs no such variant.
+fn colour_pass_pipeline(
+    descriptor: ObjcObject,
+    state: &PipelineState,
+    kind: binary_archive::Kind,
+    key: binary_archive::Key,
+) -> Option<Arc<ColourPassPipeline>> {
+    if state
+        .fragment_entry
+        .as_deref()
+        .is_some_and(|entry| !entry.is_empty())
+    {
+        return None;
+    }
+    if state.depth_format.is_none() || state.color_formats.is_empty() {
+        return None;
+    }
+    let attachments = unsafe {
+        objc::msg_send_id_0(descriptor.as_raw(), objc::sel(c"colorAttachments"))
+    };
+    if attachments.is_null() {
+        return None;
+    }
+    for (index, format) in state.color_formats.iter().enumerate() {
+        let (pixel_format, _) = attachment_pixel_format(*format).ok()?;
+        let attachment = unsafe {
+            objc::msg_send_id_usize(
+                attachments,
+                objc::sel(c"objectAtIndexedSubscript:"),
+                index,
+            )
+        };
+        if attachment.is_null() {
+            return None;
+        }
+        unsafe {
+            objc::msg_send_void_usize(attachment, objc::sel(c"setPixelFormat:"), pixel_format);
+            // D3D12 cannot write colour without a pixel shader; clearing every
+            // write mask is Metal's exact expression of "no colour writes".
+            objc::msg_send_void_usize(attachment, objc::sel(c"setWriteMask:"), 0);
+            objc::msg_send_void_u8(attachment, objc::sel(c"setBlendingEnabled:"), 0);
+        }
+    }
+    Some(Arc::new(ColourPassPipeline {
+        object: OnceLock::new(),
+        descriptor: Mutex::new(Some(descriptor)),
+        kind,
+        key,
+    }))
 }
 
 fn depth_only_pipeline(
@@ -4948,12 +5118,38 @@ fn build_graphics_pso(
             )))
         }
     })?;
+    let kind = binary_archive::Kind::Render;
+    // The two variants are mutually exclusive: a state with a fragment stage is
+    // a colour pipeline whose depth-only variant strips the colour slots, while
+    // a state with no fragment stage is depth-only by construction and needs a
+    // variant that declares the pass's colour slots without writing them.
+    let fragment_missing = state.fragment_entry.as_deref().is_none_or(str::is_empty);
+    let (depth_only, colour_pass) = if fragment_missing {
+        (
+            None,
+            colour_pass_pipeline(
+                descriptor,
+                state,
+                kind,
+                // A variant distinct from the main (0) and stride (1/3) keys.
+                binary_archive::Key::new(key, 4),
+            ),
+        )
+    } else {
+        (
+            depth_only_pipeline(
+                descriptor,
+                state,
+                kind,
+                binary_archive::Key::new(key, depth_variant),
+            ),
+            None,
+        )
+    };
     Ok(CreatedPipeline {
         object,
-        depth_only: depth_only_pipeline(
-            descriptor, state, binary_archive::Kind::Render,
-            binary_archive::Key::new(key, depth_variant),
-        ),
+        depth_only,
+        colour_pass,
         raster_sample_count,
     })
 }
@@ -5400,6 +5596,7 @@ fn build_mesh_pso(
     Ok(CreatedPipeline {
         object,
         depth_only,
+        colour_pass: None,
         raster_sample_count,
     })
 }

@@ -15835,17 +15835,11 @@ fn first_pipeline_color_formats(
             return Some(graphics.color_formats().to_vec());
         }
         if let Ok(entry) = resolve_content_pipeline(state, pipeline_id, PipelineStage::Graphics) {
-            // A vertex-only state declares no writable colour attachment even
-            // if the guest's stale RTV formats are present; it must not steer
-            // the pass descriptor's attachment shape.
-            if entry
-                .state()
-                .fragment_entry
-                .as_deref()
-                .is_none_or(str::is_empty)
-            {
-                return Some(Vec::new());
-            }
+            // A vertex-only state declares no writable colour attachment, but a
+            // pass may still bind the RTVs its stale PSO description names. The
+            // colour-pass variant declares exactly those formats, so they steer
+            // the pass descriptor's twin; a state with no colour format still
+            // contributes none.
             return Some(formats(&entry.state().color_formats));
         }
         None
@@ -16732,8 +16726,28 @@ fn build_render_ops(
                     } else {
                         None
                     };
+                    // A pixel-less PSO whose state carried the pass's colour
+                    // formats draws through the variant that declares those
+                    // formats with every write mask cleared. D3D12 allows such a
+                    // draw; Metal needs the descriptor to name the attachments
+                    // it will not write. The variant exists only when the state
+                    // declared colour formats and a depth format, so a failure
+                    // here refuses by the colour class instead of encoding a
+                    // nil-fragment state into a colour pass.
+                    let colour_pass = if depth_only.is_none()
+                        && declared_depth_only
+                        && !pass_color_numbers.is_empty()
+                        && declared.depth_format.is_some_and(|format| {
+                            format.mtl_pixel_format() as u32 == pass_depth_number
+                        })
+                        && entry.raster_sample_count() == pass_sample_count
+                    {
+                        entry.colour_pass_raw(transport.device_raw())
+                    } else {
+                        None
+                    };
                     pipeline_color_numbers.clear();
-                    if depth_only.is_none() && !declared_depth_only {
+                    if !declared_depth_only || colour_pass.is_some() {
                         pipeline_color_numbers.extend(
                             declared.color_formats.iter()
                                 .map(|format| format.mtl_pixel_format() as u32),
@@ -16769,7 +16783,9 @@ fn build_render_ops(
                             trace::FRAGMENT_REASON_NO_PIPELINE_BLEND,
                         );
                     }
-                    state_raw = depth_only.unwrap_or_else(|| entry.raw());
+                    state_raw = depth_only
+                        .or(colour_pass)
+                        .unwrap_or_else(|| entry.raw());
                     // A dynamic slot's stride is proved against the streams
                     // each draw binds, so that layout is retained even when the
                     // probe is off. A fixed layout needs nothing here: its
@@ -16916,13 +16932,42 @@ fn build_render_ops(
                         PipelineStage::Graphics,
                     )?;
                     let declared = entry.state();
+                    let declared_depth_only = declared
+                        .fragment_entry
+                        .as_deref()
+                        .is_none_or(str::is_empty);
+                    let depth_only = if pass_color_numbers.is_empty() && pass_depth_number != 0
+                        && declared.depth_format.is_some_and(|format| {
+                            format.mtl_pixel_format() as u32 == pass_depth_number
+                        })
+                        && entry.raster_sample_count() == pass_sample_count
+                    {
+                        entry.depth_only_raw(transport.device_raw())
+                    } else {
+                        None
+                    };
+                    // The same exact rule as `SetGraphicsPipeline`: a pixel-less
+                    // PSO that declared the pass's colour formats runs through
+                    // the variant that declares them and writes none of them.
+                    let colour_pass = if depth_only.is_none()
+                        && declared_depth_only
+                        && !pass_color_numbers.is_empty()
+                        && declared.depth_format.is_some_and(|format| {
+                            format.mtl_pixel_format() as u32 == pass_depth_number
+                        })
+                        && entry.raster_sample_count() == pass_sample_count
+                    {
+                        entry.colour_pass_raw(transport.device_raw())
+                    } else {
+                        None
+                    };
                     pipeline_color_numbers.clear();
-                    pipeline_color_numbers.extend(
-                        declared
-                            .color_formats
-                            .iter()
-                            .map(|format| format.mtl_pixel_format() as u32),
-                    );
+                    if !declared_depth_only || colour_pass.is_some() {
+                        pipeline_color_numbers.extend(
+                            declared.color_formats.iter()
+                                .map(|format| format.mtl_pixel_format() as u32),
+                        );
+                    }
                     check_pipeline_pass(
                         pipeline.pipeline_id,
                         entry.raster_sample_count(),
@@ -16953,7 +16998,9 @@ fn build_render_ops(
                             trace::FRAGMENT_REASON_NO_PIPELINE_BLEND,
                         );
                     }
-                    state_raw = entry.raw();
+                    state_raw = depth_only
+                        .or(colour_pass)
+                        .unwrap_or_else(|| entry.raw());
                     // A dynamic slot's stride is proved against the streams
                     // each draw binds, so that layout is retained even when the
                     // probe is off. A fixed layout needs nothing here: its
