@@ -311,6 +311,7 @@ fn a_framed_local_skip_keeps_the_session_open_and_is_counted() {
             submissions: 2,
             allocations: 1,
             bytes_mapped: BYTES as u64,
+            shader_translations: 0,
         }
     );
     let stats = host.session_stats();

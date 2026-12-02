@@ -363,6 +363,7 @@ fn async_submit_publishes_completion_and_failures_stay_pending() {
             submissions: 4,
             allocations: 0,
             bytes_mapped: 0,
+            shader_translations: 0,
         }
     );
 }

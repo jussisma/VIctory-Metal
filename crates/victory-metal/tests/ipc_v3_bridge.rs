@@ -297,6 +297,7 @@ fn v3_executes_once_and_refuses_replay() {
             submissions: 2,
             allocations: 1,
             bytes_mapped: BYTES as u64,
+            shader_translations: 0,
         }
     );
     let state = state.lock().expect("fake state mutex");
