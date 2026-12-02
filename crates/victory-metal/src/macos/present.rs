@@ -2214,9 +2214,15 @@ impl NativeSwapchain {
         }
 
         // SAFETY: `queue` is the retained transport queue; `commandBuffer`
-        // returns an autoreleased buffer that lives in this pool.
-        let command_buffer =
-            unsafe { objc::msg_send_id_0(self.queue.as_raw(), objc::sel(c"commandBuffer")) };
+        // returns an autoreleased buffer that lives in this pool. The fault
+        // recorder labels it and attaches its handler only while armed.
+        let command_buffer = crate::macos::gpu_fault::create_command_buffer(
+            self.queue.as_raw(),
+            "present",
+            crate::macos::gpu_fault::SiteKind::Present,
+            0,
+            0,
+        );
         if command_buffer.is_null() {
             return Err(PresentError::Metal(
                 "MTLCommandQueue.commandBuffer returned null".to_string(),
@@ -2324,9 +2330,9 @@ fn encode_drawable_blit(
     width: u32,
     height: u32,
 ) -> Result<(), PresentError> {
-    // SAFETY: `command_buffer` is a live uncommitted buffer; `blitCommandEncoder`
-    // returns an autoreleased encoder.
-    let encoder = unsafe { objc::msg_send_id_0(command_buffer, objc::sel(c"blitCommandEncoder")) };
+    // SAFETY: `command_buffer` is a live uncommitted buffer;
+    // `blitCommandEncoder` returns an autoreleased encoder.
+    let encoder = crate::macos::gpu_fault::begin_blit_encoder(command_buffer, 0, 0);
     if encoder.is_null() {
         return Err(PresentError::Metal(
             "MTLCommandBuffer.blitCommandEncoder returned null".to_string(),
@@ -2446,13 +2452,12 @@ fn encode_drawable_clear(command_buffer: objc::Id, texture: objc::Id) -> Result<
     }
     // SAFETY: `command_buffer` is uncommitted and `descriptor` is a fully
     // populated render pass descriptor targeting the drawable texture.
-    let encoder = unsafe {
-        objc::msg_send_id_1(
-            command_buffer,
-            objc::sel(c"renderCommandEncoderWithDescriptor:"),
-            descriptor,
-        )
-    };
+    let encoder = crate::macos::gpu_fault::begin_render_encoder(
+        command_buffer,
+        descriptor,
+        0,
+        0,
+    );
     if encoder.is_null() {
         return Err(PresentError::Metal(
             "drawable renderCommandEncoderWithDescriptor: returned null".to_string(),
@@ -3636,13 +3641,18 @@ impl FrameProbe {
 
         // SAFETY: `queue` is the live transport queue; `commandBuffer` returns
         // an autoreleased buffer that lives in the caller's pool.
-        let command_buffer = unsafe { objc::msg_send_id_0(queue, objc::sel(c"commandBuffer")) };
+        let command_buffer = crate::macos::gpu_fault::create_command_buffer(
+            queue,
+            "transport",
+            crate::macos::gpu_fault::SiteKind::Blit,
+            0,
+            0,
+        );
         if command_buffer.is_null() {
             return Err("probe_command_buffer_null".to_string());
         }
         // SAFETY: `command_buffer` is live and uncommitted.
-        let encoder =
-            unsafe { objc::msg_send_id_0(command_buffer, objc::sel(c"blitCommandEncoder")) };
+        let encoder = crate::macos::gpu_fault::begin_blit_encoder(command_buffer, 0, 0);
         if encoder.is_null() {
             return Err("probe_blit_encoder_null".to_string());
         }
@@ -4726,7 +4736,13 @@ fn encode_clear_pass(
 
     // SAFETY: `queue` is the live transport queue; `commandBuffer` returns an
     // autoreleased `MTLCommandBuffer` that lives for this pool.
-    let command_buffer = unsafe { objc::msg_send_id_0(queue, objc::sel(c"commandBuffer")) };
+    let command_buffer = crate::macos::gpu_fault::create_command_buffer(
+        queue,
+        "transport",
+        crate::macos::gpu_fault::SiteKind::Present,
+        0,
+        0,
+    );
     if command_buffer.is_null() {
         return Err(PresentError::Metal(
             "MTLCommandQueue.commandBuffer returned null".to_string(),
@@ -4795,13 +4811,12 @@ fn encode_clear_pass(
 
     // SAFETY: `command_buffer` is an uncommitted command buffer and
     // `descriptor` is a fully populated render pass descriptor.
-    let encoder = unsafe {
-        objc::msg_send_id_1(
-            command_buffer,
-            objc::sel(c"renderCommandEncoderWithDescriptor:"),
-            descriptor,
-        )
-    };
+    let encoder = crate::macos::gpu_fault::begin_render_encoder(
+        command_buffer,
+        descriptor,
+        0,
+        0,
+    );
     if encoder.is_null() {
         return Err(PresentError::Metal(
             "renderCommandEncoderWithDescriptor: returned null".to_string(),
@@ -4873,7 +4888,13 @@ fn wait_for_queue_completion(queue: objc::Id) -> Result<(), PresentError> {
 
     // SAFETY: `queue` is the live transport queue; `commandBuffer` returns an
     // autoreleased `MTLCommandBuffer` that lives for this pool.
-    let command_buffer = unsafe { objc::msg_send_id_0(queue, objc::sel(c"commandBuffer")) };
+    let command_buffer = crate::macos::gpu_fault::create_command_buffer(
+        queue,
+        "transport",
+        crate::macos::gpu_fault::SiteKind::Present,
+        0,
+        0,
+    );
     if command_buffer.is_null() {
         return Err(PresentError::Metal(
             "MTLCommandQueue.commandBuffer returned null".to_string(),
@@ -6132,10 +6153,15 @@ mod tests {
         // SAFETY: `queue` is the live transport queue and both textures are
         // live 64x64 BGRA8 textures.
         unsafe {
-            let command_buffer =
-                objc::msg_send_id_0(transport.queue_raw(), objc::sel(c"commandBuffer"));
+            let command_buffer = crate::macos::gpu_fault::create_command_buffer(
+                transport.queue_raw(),
+                "transport",
+                crate::macos::gpu_fault::SiteKind::Blit,
+                0,
+                0,
+            );
             assert!(!command_buffer.is_null());
-            let encoder = objc::msg_send_id_0(command_buffer, objc::sel(c"blitCommandEncoder"));
+            let encoder = crate::macos::gpu_fault::begin_blit_encoder(command_buffer, 0, 0);
             assert!(!encoder.is_null());
             for grid_y in 0..FRAME_PROBE_GRID {
                 for grid_x in 0..FRAME_PROBE_GRID {
@@ -6298,9 +6324,14 @@ mod tests {
             // block rectangles are inside the 4K source and the 64x64 atlas,
             // and `pixels` holds 64 rows of 256 bytes for `getBytes`.
             unsafe {
-                let command_buffer =
-                    objc::msg_send_id_0(transport.queue_raw(), objc::sel(c"commandBuffer"));
-                let encoder = objc::msg_send_id_0(command_buffer, objc::sel(c"blitCommandEncoder"));
+                let command_buffer = crate::macos::gpu_fault::create_command_buffer(
+                    transport.queue_raw(),
+                    "transport",
+                    crate::macos::gpu_fault::SiteKind::Blit,
+                    0,
+                    0,
+                );
+                let encoder = crate::macos::gpu_fault::begin_blit_encoder(command_buffer, 0, 0);
                 for grid_y in 0..FRAME_PROBE_GRID {
                     for grid_x in 0..FRAME_PROBE_GRID {
                         encode_texture_block_copy(
@@ -6396,10 +6427,15 @@ mod tests {
         // rectangle lies inside the source and the 64x64 atlas, and the
         // readback buffer is the whole atlas at its 256-byte row pitch.
         unsafe {
-            let command_buffer =
-                objc::msg_send_id_0(transport.queue_raw(), objc::sel(c"commandBuffer"));
+            let command_buffer = crate::macos::gpu_fault::create_command_buffer(
+                transport.queue_raw(),
+                "transport",
+                crate::macos::gpu_fault::SiteKind::Blit,
+                0,
+                0,
+            );
             assert!(!command_buffer.is_null());
-            let encoder = objc::msg_send_id_0(command_buffer, objc::sel(c"blitCommandEncoder"));
+            let encoder = crate::macos::gpu_fault::begin_blit_encoder(command_buffer, 0, 0);
             assert!(!encoder.is_null());
             for grid_y in 0..FRAME_PROBE_GRID {
                 for grid_x in 0..FRAME_PROBE_GRID {

@@ -597,9 +597,15 @@ mod tests {
         // A real encoder exercises the O(n) useResource loop with no allocations
         // (the loop body must not run) and never panics.
         let queue = transport.queue_raw();
-        let cb = unsafe { objc::msg_send_id_0(queue, objc::sel(c"commandBuffer")) };
+        let cb = crate::macos::gpu_fault::create_command_buffer(
+            queue,
+            "transport",
+            crate::macos::gpu_fault::SiteKind::Compute,
+            0,
+            0,
+        );
         assert!(!cb.is_null());
-        let encoder = unsafe { objc::msg_send_id_0(cb, objc::sel(c"computeCommandEncoder")) };
+        let encoder = crate::macos::gpu_fault::begin_compute_encoder(cb, 0, 0);
         assert!(!encoder.is_null());
         set.use_resources(encoder);
         unsafe {

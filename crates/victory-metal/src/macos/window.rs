@@ -197,6 +197,7 @@ impl NativeWindow {
         let queue = ObjcObject::from_retained(queue).ok_or(WindowError::Unsupported(
             "MTLDevice.newCommandQueue returned null",
         ))?;
+        crate::macos::gpu_fault::label_queue(queue.as_raw(), "present");
         Self::open_with(config, device, queue)
     }
 

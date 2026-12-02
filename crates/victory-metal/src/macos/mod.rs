@@ -8,6 +8,7 @@ pub mod cache;
 pub mod device;
 pub mod draw_probe;
 pub mod framegraph;
+pub mod gpu_fault;
 pub mod indirect;
 pub mod irconverter;
 pub mod memory_space_bind;

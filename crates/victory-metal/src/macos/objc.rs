@@ -461,6 +461,7 @@ pub(crate) unsafe fn msg_send_set_buffer(enc: Id, buf: Id, offset: usize, index:
         let f: Fn = mem::transmute(objc_msgSend as unsafe extern "C" fn());
         f(enc, sel(c"setBuffer:offset:atIndex:"), buf, offset, index);
     }
+    crate::macos::gpu_fault::note_buffer_binding(enc, buf);
 }
 
 pub(crate) unsafe fn msg_send_use_resource(enc: Id, resource: Id, usage: usize) {

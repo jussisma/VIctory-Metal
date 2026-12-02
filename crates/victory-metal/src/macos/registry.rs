@@ -2165,14 +2165,8 @@ impl TextureRegistry {
         }
         let _pool = AutoreleasePool::new();
         let descriptor = new_render_pass_descriptor(view, color)?;
-        let cb = self.new_command_buffer()?;
-        let encoder = unsafe {
-            objc::msg_send_id_1(
-                cb,
-                objc::sel(c"renderCommandEncoderWithDescriptor:"),
-                descriptor,
-            )
-        };
+        let cb = self.new_command_buffer(crate::macos::gpu_fault::SiteKind::Render, 0)?;
+        let encoder = crate::macos::gpu_fault::begin_render_encoder(cb, descriptor, 0, 0);
         if encoder.is_null() {
             return Err(RegistryError::Metal(MetalError::InternalError(
                 "renderCommandEncoderWithDescriptor: returned null".to_string(),
@@ -2224,8 +2218,8 @@ impl TextureRegistry {
                 "readback MTLBuffer allocation returned null".to_string(),
             ))
         })?;
-        let cb = self.new_command_buffer()?;
-        let encoder = unsafe { objc::msg_send_id_0(cb, objc::sel(c"blitCommandEncoder")) };
+        let cb = self.new_command_buffer(crate::macos::gpu_fault::SiteKind::Blit, 0)?;
+        let encoder = crate::macos::gpu_fault::begin_blit_encoder(cb, 0, 0);
         if encoder.is_null() {
             return Err(RegistryError::Metal(MetalError::InternalError(
                 "blitCommandEncoder returned null".to_string(),
@@ -2286,9 +2280,9 @@ impl TextureRegistry {
     ) -> Result<(), RegistryError> {
         let reference = self.single_subresource(id, subresource)?;
         let _pool = AutoreleasePool::new();
-        let cb = self.new_command_buffer()?;
+        let cb = self.new_command_buffer(crate::macos::gpu_fault::SiteKind::Blit, 0)?;
         // SAFETY: `cb` is a live uncommitted command buffer.
-        let encoder = unsafe { objc::msg_send_id_0(cb, objc::sel(c"blitCommandEncoder")) };
+        let encoder = crate::macos::gpu_fault::begin_blit_encoder(cb, 0, 0);
         if encoder.is_null() {
             return Err(RegistryError::Metal(MetalError::InternalError(
                 "blitCommandEncoder returned null".to_string(),
@@ -2370,9 +2364,9 @@ impl TextureRegistry {
                 "readback MTLBuffer allocation returned null".to_string(),
             ))
         })?;
-        let cb = self.new_command_buffer()?;
+        let cb = self.new_command_buffer(crate::macos::gpu_fault::SiteKind::Blit, 0)?;
         // SAFETY: `cb` is a live uncommitted command buffer.
-        let encoder = unsafe { objc::msg_send_id_0(cb, objc::sel(c"blitCommandEncoder")) };
+        let encoder = crate::macos::gpu_fault::begin_blit_encoder(cb, 0, 0);
         if encoder.is_null() {
             return Err(RegistryError::Metal(MetalError::InternalError(
                 "blitCommandEncoder returned null".to_string(),
@@ -2468,9 +2462,9 @@ impl TextureRegistry {
         region.validate().map_err(RegistryError::Metal)?;
 
         let _pool = AutoreleasePool::new();
-        let cb = self.new_command_buffer()?;
+        let cb = self.new_command_buffer(crate::macos::gpu_fault::SiteKind::Blit, 0)?;
         // SAFETY: `cb` is a live uncommitted command buffer.
-        let encoder = unsafe { objc::msg_send_id_0(cb, objc::sel(c"blitCommandEncoder")) };
+        let encoder = crate::macos::gpu_fault::begin_blit_encoder(cb, 0, 0);
         if encoder.is_null() {
             return Err(RegistryError::Metal(MetalError::InternalError(
                 "blitCommandEncoder returned null".to_string(),
@@ -2541,8 +2535,18 @@ impl TextureRegistry {
         })
     }
 
-    fn new_command_buffer(&self) -> Result<objc::Id, RegistryError> {
-        let cb = unsafe { objc::msg_send_id_0(self.queue.as_raw(), objc::sel(c"commandBuffer")) };
+    fn new_command_buffer(
+        &self,
+        kind: crate::macos::gpu_fault::SiteKind,
+        index: usize,
+    ) -> Result<objc::Id, RegistryError> {
+        let cb = crate::macos::gpu_fault::create_command_buffer(
+            self.queue.as_raw(),
+            "transport",
+            kind,
+            index,
+            0,
+        );
         if cb.is_null() {
             return Err(RegistryError::Metal(MetalError::InternalError(
                 "MTLCommandQueue.commandBuffer returned null".to_string(),
@@ -4365,13 +4369,19 @@ impl PipelineRegistry {
             ));
         }
 
-        let cb = unsafe { objc::msg_send_id_0(self.queue.as_raw(), objc::sel(c"commandBuffer")) };
+        let cb = crate::macos::gpu_fault::create_command_buffer(
+            self.queue.as_raw(),
+            "transport",
+            crate::macos::gpu_fault::SiteKind::Compute,
+            0,
+            0,
+        );
         if cb.is_null() {
             return Err(RegistryError::Metal(MetalError::InternalError(
                 "MTLCommandQueue.commandBuffer returned null".to_string(),
             )));
         }
-        let encoder = unsafe { objc::msg_send_id_0(cb, objc::sel(c"computeCommandEncoder")) };
+        let encoder = crate::macos::gpu_fault::begin_compute_encoder(cb, 0, 0);
         if encoder.is_null() {
             return Err(RegistryError::Metal(MetalError::InternalError(
                 "computeCommandEncoder returned null".to_string(),
