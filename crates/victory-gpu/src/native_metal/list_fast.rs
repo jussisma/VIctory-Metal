@@ -88,7 +88,8 @@ pub struct IndirectPlan {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct IndirectLayout {
     /// The argument type (draw 0, indexed draw 1, dispatch 2, mesh 9, the
-    /// console's single-pass dispatch 105).
+    /// console's single-pass dispatch 105, and the GPU-driven dispatch whose
+    /// type value is 10 when its record is the 12-byte dispatch record).
     pub kind: u32,
     /// The argument record stride in bytes.
     pub stride: u32,
@@ -97,10 +98,18 @@ pub struct IndirectLayout {
     pub multi_argument: bool,
 }
 
+/// Bytes of a thread-group dispatch record: `X`, `Y`, `Z` as three `u32`.
+///
+/// This is the record type 2 and 105 execute, and the one
+/// `MTLDispatchThreadgroupsIndirectArguments` reads.
+pub const DISPATCH_RECORD_STRIDE: u32 = 12;
+
 impl IndirectLayout {
     /// The wire stage this argument kind consumes.
     pub const fn domain(self) -> RootSignatureStage {
-        if matches!(self.kind, 2 | 105) {
+        if matches!(self.kind, 2 | 105)
+            || (self.kind == 10 && self.stride == DISPATCH_RECORD_STRIDE)
+        {
             RootSignatureStage::Compute
         } else {
             RootSignatureStage::Graphics
@@ -309,6 +318,29 @@ pub fn record_execute_indirect(
         0 => producer.execute_indirect_draw(arguments),
         1 => producer.execute_indirect_draw_indexed(arguments),
         2 | 105 => producer.execute_indirect_dispatch(arguments),
+        // Argument type 10 is a GPU-driven dispatch this backend admits *only*
+        // when the signature's record is the 12-byte `{X, Y, Z}` thread-group
+        // record types 2 and 105 execute. The type value alone proves nothing
+        // about the record: D3D12's ray dispatch carries a 100-byte
+        // `D3D12_DISPATCH_RAYS_DESC` (four shader-table ranges plus
+        // width/height/depth), and running that record through the 12-byte path
+        // would read its first three dwords as group counts: a silently wrong
+        // dispatch. The guard is therefore `(kind, stride)`, never kind alone,
+        // and any other stride keeps refusing by its own word below.
+        10 if layout.stride == DISPATCH_RECORD_STRIDE => {
+            producer.execute_indirect_dispatch(arguments)?;
+            crate::native_metal::producer::indirect_argument_census::note(
+                crate::native_metal::producer::indirect_argument_census::TYPE10_DISPATCH,
+            );
+            Ok(())
+        }
+        10 => {
+            census::signature_miss_shape(layout.kind, layout.stride, plan.max);
+            Err(ProducerError::unsupported_opcode(
+                "ExecuteIndirect: argument type 10 is not a 12-byte dispatch record",
+                victory_metal::wire_v3::OP_EXECUTE_INDIRECT_DRAW,
+            ))
+        }
         9 => {
             let Some(pipeline) = producer.mesh_pipeline() else {
                 return Err(ProducerError::MissingPipeline { stage: "mesh" });
@@ -576,4 +608,212 @@ pub fn record_bind_descriptor_table(
     }
     list.set_last_table_bind(stage_index, memo);
     Ok(DescriptorPins::Held(pins))
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::native_metal::bindings;
+    use crate::native_metal::bindings::{GuestRange, ResolveError};
+    use crate::native_metal::producer::{indirect_argument_census, MetalList};
+    use victory_metal::wire_v3::{CommandV3, ExecuteIndirectDispatch};
+
+    /// The synthetic guest buffer both the argument and the count record live
+    /// in. The address is synthetic; no guest allocation exists.
+    const GUEST_BUFFER: u64 = 0x6_7000_0000;
+    /// The allocation the resolver names.
+    const ALLOCATION: u64 = 0xC67;
+
+    /// A resolver over one page of the synthetic guest buffer. Both the
+    /// argument range and the count range lie inside that page.
+    struct OnePage;
+
+    impl GuestRangeResolver for OnePage {
+        fn resolve(&self, guest_address: u64, len: u64) -> Result<GuestRange, ResolveError> {
+            let end = guest_address.checked_add(len);
+            let inside = guest_address >= GUEST_BUFFER
+                && end.is_some_and(|end| end <= GUEST_BUFFER + crate::native_metal::bindings::PAGE);
+            if len == 0 || !inside {
+                return Err(ResolveError::Unmapped {
+                    address: guest_address,
+                    len,
+                });
+            }
+            Ok(GuestRange {
+                allocation_id: ALLOCATION,
+                generation: victory_metal::guest_ipc::REGISTRATION_GENERATION,
+                byte_offset: 0,
+                size: crate::native_metal::bindings::PAGE,
+            })
+        }
+
+        fn retain(&self, _range: &GuestRange) -> Result<u64, ResolveError> {
+            Ok(1)
+        }
+
+        fn retire(&self, _token: u64) -> Result<(), ResolveError> {
+            Ok(())
+        }
+    }
+
+    /// Installs the synthetic session the record core resolves against.
+    fn install_session() -> Arc<OnePage> {
+        let resolver = Arc::new(OnePage);
+        bindings::set_resolver_arc(resolver.clone());
+        // The live client answers "registered" for a range the host session
+        // already knows; the harness mirrors that early return.
+        queue::bench_install_registered([ALLOCATION]);
+        resolver
+    }
+
+    fn clear_session() {
+        queue::bench_clear_registered();
+        bindings::clear_resolver();
+    }
+
+    /// A list whose compute pipeline and threadgroup size are set, so a
+    /// refusal can only come from the indirect guard under test.
+    fn compute_list() -> MetalList {
+        let mut list = MetalList::new(0xC67).expect("list");
+        let producer = list.producer_mut();
+        producer
+            .set_compute_pipeline(0x9C67)
+            .expect("compute pipeline");
+        producer
+            .set_compute_threadgroup_size([64, 1, 1])
+            .expect("threadgroup size");
+        list
+    }
+
+    fn plan(kind: u32, stride: u32, max: u32, counted: bool) -> IndirectPlan {
+        IndirectPlan {
+            layout: Some(IndirectLayout {
+                kind,
+                stride,
+                multi_argument: false,
+            }),
+            arguments: Some((GUEST_BUFFER, 4096)),
+            offset: 0,
+            max,
+            count_present: counted,
+            count: counted.then_some((GUEST_BUFFER + 16, 4096, 0)),
+        }
+    }
+
+    fn indirect_dispatch(submission: &victory_metal::wire_v3::SubmissionV3) -> &ExecuteIndirectDispatch {
+        submission
+            .commands
+            .iter()
+            .find_map(|command| match command {
+                CommandV3::ExecuteIndirectDispatch(dispatch) => Some(dispatch),
+                _ => None,
+            })
+            .expect("the plan recorded an indirect dispatch")
+    }
+
+    /// `(kind = 10, stride = 12)` is a GPU-driven group-count dispatch: the
+    /// plan encodes the same `ExecuteIndirectDispatch` types 2 and 105 do, with
+    /// the argument range read from the guest buffer, and no direct dispatch is
+    /// synthesised instead.
+    #[test]
+    fn a_type10_dispatch_record_encodes_an_indirect_dispatch() {
+        let resolver = install_session();
+        let mut list = compute_list();
+        let before = indirect_argument_census::counts()
+            [indirect_argument_census::TYPE10_DISPATCH];
+        let mut plan = plan(10, DISPATCH_RECORD_STRIDE, 3, false);
+        plan.offset = 4;
+        record_execute_indirect(
+            &mut list,
+            &*resolver,
+            &plan,
+            RecordSite::HEADLESS,
+            false,
+        )
+        .expect("a 12-byte type-10 record is a dispatch record");
+        let submission = list.producer_mut().flush().expect("flush");
+        let dispatch = indirect_dispatch(&submission);
+        assert_eq!(dispatch.arguments.allocation_id, ALLOCATION);
+        assert_eq!(dispatch.arguments.offset, 4, "the guest offset is carried");
+        assert_eq!(dispatch.arguments.max_count, 3, "the guest max count is carried");
+        assert_eq!(dispatch.arguments.count, None, "no count buffer was named");
+        assert_eq!(
+            dispatch.threads_per_group, [64, 1, 1],
+            "the compute threadgroup size is the pipeline's"
+        );
+        assert!(
+            !submission
+                .commands
+                .iter()
+                .any(|command| matches!(command, CommandV3::Dispatch3d(_))),
+            "the guest's command stays indirect, never a direct dispatch"
+        );
+        let after =
+            indirect_argument_census::counts()[indirect_argument_census::TYPE10_DISPATCH];
+        assert_eq!(after, before + 1, "one admitted type-10 dispatch is counted");
+        clear_session();
+    }
+
+    /// The count-buffer form of the same record still encodes as one indirect
+    /// dispatch carrying the count reference: the guest half of the max-count
+    /// path the host then refuses (Metal's legacy selectors have no count
+    /// operand), never a guessed count.
+    #[test]
+    fn a_type10_dispatch_record_carries_its_count_buffer() {
+        let resolver = install_session();
+        let mut list = compute_list();
+        record_execute_indirect(
+            &mut list,
+            &*resolver,
+            &plan(10, DISPATCH_RECORD_STRIDE, 2, true),
+            RecordSite::HEADLESS,
+            false,
+        )
+        .expect("a counted 12-byte type-10 record is a dispatch record");
+        let submission = list.producer_mut().flush().expect("flush");
+        let dispatch = indirect_dispatch(&submission);
+        assert_eq!(dispatch.arguments.max_count, 2);
+        let count = dispatch
+            .arguments
+            .count
+            .expect("the count buffer is carried");
+        assert_eq!(count.allocation_id, ALLOCATION);
+        assert_eq!(count.offset, 16);
+        clear_session();
+    }
+
+    /// The same type value with any other record stride is not a dispatch
+    /// record, so it keeps refusing with its own named word (a 100-byte record
+    /// is `D3D12_DISPATCH_RAYS_DESC`, which a 12-byte read would mis-run).
+    #[test]
+    fn a_type10_record_with_a_foreign_stride_refuses_by_name() {
+        use crate::list::census;
+
+        let resolver = install_session();
+        let mut list = compute_list();
+        let before = census::snapshot().signature_miss_count(10);
+        let error = record_execute_indirect(
+            &mut list,
+            &*resolver,
+            &plan(10, 100, 1, false),
+            RecordSite::HEADLESS,
+            false,
+        )
+        .expect_err("a 100-byte type-10 record is not a dispatch record");
+        assert!(
+            error
+                .to_string()
+                .contains("argument type 10 is not a 12-byte dispatch record"),
+            "the refusal names the record, not the type alone: {error}"
+        );
+        assert!(
+            list.producer().commands().is_empty(),
+            "a refused record records no command"
+        );
+        let after = census::snapshot().signature_miss_count(10);
+        assert_eq!(after, before + 1, "the foreign shape stays in the census");
+        clear_session();
+    }
 }

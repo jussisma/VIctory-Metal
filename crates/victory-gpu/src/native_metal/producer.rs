@@ -596,6 +596,43 @@ pub mod hint_census {
     }
 }
 
+/// `ExecuteIndirect` argument types this backend admits by *record shape*
+/// rather than by D3D12 type alone (Cycle 67).
+///
+/// The guest issues GPU-driven dispatches under argument type 10, a value this
+/// layer used to drop. Its signature's record is the same 12-byte
+/// `{X, Y, Z}` thread-group record types 2 and 105 execute, not a
+/// ray-dispatch record. Admission is counted here so a live boot can attribute
+/// the recovered dispatches numerically; one logged line at powers of two keeps
+/// it bounded and carries no payload.
+pub mod indirect_argument_census {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    /// An argument type 10 dispatch admitted because its record stride is 12
+    /// bytes.
+    pub const TYPE10_DISPATCH: usize = 0;
+
+    /// The static counter names, in the order of the constants above.
+    pub const NAMES: [&str; 1] = ["indirect_type10_dispatch"];
+
+    static COUNTS: [AtomicU64; NAMES.len()] = [const { AtomicU64::new(0) }; NAMES.len()];
+
+    /// Counts one admitted dispatch and logs the census at powers of two.
+    pub(crate) fn note(outcome: usize) -> u64 {
+        let count = COUNTS[outcome].fetch_add(1, Relaxed) + 1;
+        if count.is_power_of_two() {
+            let counts = counts();
+            tracing::info!(?counts, "indirect argument admission census");
+        }
+        count
+    }
+
+    /// The counters, in [`NAMES`] order.
+    pub fn counts() -> [u64; NAMES.len()] {
+        std::array::from_fn(|i| COUNTS[i].load(Relaxed))
+    }
+}
+
 /// Root arguments the producer cannot express, counted under bounded names.
 ///
 /// A root argument that names a space, a sampler table or a constants write the
