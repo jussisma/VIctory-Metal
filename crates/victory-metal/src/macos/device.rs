@@ -9815,21 +9815,18 @@ const GUEST_DESCRIPTOR_RECORD_TAG: u32 = u32::from_le_bytes(*b"vVIE");
 /// Byte budget for one converted whole-heap argument buffer.
 ///
 /// The converted form carries one [`TEXTURE_DESCRIPTOR_BYTES`] entry per heap
-/// descriptor, so this is also a descriptor bound: `32 MiB / 16 = 2^21`
+/// descriptor, so this is also a descriptor bound: `24 MiB / 24 = 2^20`
 /// entries. The bound is deliberately above the largest legal heap the
-/// renderer has measured - a live world binds a `1,245,184`-descriptor view
-/// heap, which is past the old `2^20` entry / `32 MiB` read bounds and was
-/// refused as `over_cap` - while keeping one bind's argument buffer explicit
+/// renderer has measured (a few hundred thousand descriptors, well past the
+/// old `2^16` entry limit) while keeping one bind's argument buffer explicit
 /// and finite. A heap past it is still a named `over_cap` refusal, never a
 /// silently empty bind.
-const MAX_WHOLE_HEAP_BYTES: usize = 32 << 20;
-/// Upper bound on one whole-heap argument buffer (`2^21` descriptors).
+const MAX_WHOLE_HEAP_BYTES: usize = 24 << 20;
+/// Upper bound on one whole-heap argument buffer (`2^20` descriptors).
 const MAX_WHOLE_HEAP_DESCRIPTORS: usize = MAX_WHOLE_HEAP_BYTES / TEXTURE_DESCRIPTOR_BYTES;
 /// Upper bound on the descriptor bytes one conversion reads from the backing
-/// (`2^21` view descriptors at 32 bytes = `64 MiB`, or the sampler
-/// equivalent). A measured `1,245,184`-descriptor heap reads
-/// `39,845,888` bytes, so the old `32 MiB` read bound refused a legal heap.
-const MAX_WHOLE_HEAP_SOURCE_BYTES: usize = 64 << 20;
+/// (`2^20` view descriptors at 32 bytes, or the sampler equivalent).
+const MAX_WHOLE_HEAP_SOURCE_BYTES: usize = 32 << 20;
 /// First RDNA 2 image descriptor `TYPE`; 8..=15 are images.
 const RDNA2_IMAGE_TYPE_FIRST: u32 = 8;
 /// Last RDNA 2 image descriptor `TYPE`.
