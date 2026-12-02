@@ -306,6 +306,14 @@ pub(crate) struct DeviceState {
     texture_registry: Option<TextureRegistry>,
     pipeline_registry: Option<PipelineRegistry>,
     residency: Option<ResidencySet>,
+    /// Cycle 73B: wire handle to raw object already recorded in `residency`.
+    /// Every submission used to re-walk every live buffer and texture and
+    /// re-run the residency set's linear duplicate scan for each one, so the
+    /// device-state lock hold grew with the square of the world's live
+    /// resources. Tracking what was already handed over makes the per-submit
+    /// walk touch only new (or replaced) objects.
+    residency_buffers: HashMap<u64, usize>,
+    residency_textures: HashMap<u64, usize>,
     /// v3 list identities already executed or executing.
     executed_lists: HashSet<(u64, u32)>,
     executed_list_order: VecDeque<(u64, u32)>,
@@ -1549,6 +1557,8 @@ impl DirectMetalTransport {
                 texture_registry: None,
                 pipeline_registry: None,
                 residency: None,
+                residency_buffers: HashMap::new(),
+                residency_textures: HashMap::new(),
                 executed_lists: HashSet::new(),
                 executed_list_order: VecDeque::new(),
                 depth_states: DepthStencilCache::new(),
@@ -2317,7 +2327,13 @@ impl DirectMetalTransport {
         visibility: Option<PendingVisibility>,
         rect_list_rewrites: Vec<PendingRectListRewrite>,
     ) -> Result<u64, MetalError> {
-        self.await_slot()?;
+        {
+            // Cycle 73B: a full in-flight pipeline waits here with the device
+            // state lock still held, so name the wait as its own hold term.
+            let _wait =
+                crate::pipeline_timing::Scope::new(crate::pipeline_timing::Bucket::Backpressure);
+            self.await_slot()?;
+        }
         let state_ptr = Arc::as_ptr(&self.async_submit);
         let EncodedSubmission {
             command_buffer,
@@ -21536,6 +21552,10 @@ impl DirectMetalTransport {
             let _lock = crate::pipeline_timing::Scope::new(crate::pipeline_timing::Bucket::StateLock);
             self.lock_state()?
         };
+        // Cycle 73B: measure the bind's own state-lock hold so a boot can
+        // separate the waiter from the holder. The compile below drops the
+        // guard, so the hold is recorded in two spans.
+        let mut register_hold = Instant::now();
         let pipeline = match content_pipeline_registry(self, &mut state)?.reuse_by_key(&key) {
             Some(id) => id,
             None => {
@@ -21546,6 +21566,10 @@ impl DirectMetalTransport {
                 match canonical_hit {
                     Some(id) => id,
                     None => {
+                        crate::pipeline_timing::record(
+                            crate::pipeline_timing::Bucket::RegisterHold,
+                            register_hold.elapsed(),
+                        );
                         drop(state);
                         let entry = layout
                             .compile(
@@ -21557,6 +21581,7 @@ impl DirectMetalTransport {
                             )
                             .map_err(registry_error)?;
                         state = self.lock_state()?;
+                        register_hold = Instant::now();
                         let registry = content_pipeline_registry(self, &mut state)?;
                         registry
                             .reuse_with(&key, canonical)
@@ -21565,6 +21590,10 @@ impl DirectMetalTransport {
                 }
             }
         };
+        crate::pipeline_timing::record(
+            crate::pipeline_timing::Bucket::RegisterHold,
+            register_hold.elapsed(),
+        );
         state.content_pipelines.insert(handle, pipeline);
         note_constants_declaration(&abi, handle, pipeline_domain_word(stage));
         state.abis.insert(handle, abi);
@@ -21578,6 +21607,26 @@ impl DirectMetalTransport {
     /// the fallback records why it could not create a native set and declares
     /// each allocation per encoder through [`ResidencySet::use_resources`].
     fn sync_residency(&self, state: &mut DeviceState) -> Result<(), MetalError> {
+        let started = Instant::now();
+        let result = self.sync_residency_locked(state);
+        let elapsed = started.elapsed();
+        if result.is_ok() {
+            // Counts only: no handle, label or path ever reaches the line.
+            let buffers = state.buffers.len();
+            let textures = state.textures.len() + state.texture_views.len();
+            let allocations = state
+                .residency
+                .as_ref()
+                .map_or(0, ResidencySet::allocation_count);
+            crate::pipeline_timing::note_residency_hold(elapsed, buffers, textures, allocations);
+        } else {
+            crate::pipeline_timing::record(crate::pipeline_timing::Bucket::Residency, elapsed);
+        }
+        result
+    }
+
+    /// The residency walk itself; the caller already holds the state lock.
+    fn sync_residency_locked(&self, state: &mut DeviceState) -> Result<(), MetalError> {
         if state.residency.is_none() {
             let residency = ResidencySet::new(self)
                 .map_err(|error| MetalError::InternalError(error.to_string()))?;
@@ -21586,28 +21635,61 @@ impl DirectMetalTransport {
                 .map_err(|error| MetalError::InternalError(error.to_string()))?;
             state.residency = Some(residency);
         }
-        let residency = state.residency.as_mut().ok_or(MetalError::InternalError(
+        let DeviceState {
+            residency,
+            buffers,
+            textures,
+            texture_views,
+            residency_buffers,
+            residency_textures,
+            ..
+        } = state;
+        let residency = residency.as_mut().ok_or(MetalError::InternalError(
             "residency set was not created".to_string(),
         ))?;
         // Keep retired objects resident while any command buffer may still
         // reference them. The caller holds the device state lock, so no new
         // submission can start between this check and the residency commit.
         let can_prune = self.async_submit.lock().is_ok_and(|pending| pending.held.is_empty());
-        let textures = state.textures.values().chain(state.texture_views.values());
         if can_prune {
-            let live = textures.clone().map(|texture| texture.as_raw()).collect();
+            let live = textures
+                .values()
+                .chain(texture_views.values())
+                .map(|texture| texture.as_raw())
+                .collect();
             residency.prune_textures(&live);
         }
-        for buffer in state.buffers.values() {
+        // Only resources the set has not already been handed (or whose object
+        // was replaced under the same handle) are added. The resulting set and
+        // append order are identical to the old re-add-everything walk; the
+        // linear duplicate scan inside the set now runs once per resource
+        // instead of once per resource per submission.
+        for (id, buffer) in buffers.iter() {
+            let raw = buffer.buffer.as_raw();
+            let token = raw as usize;
+            if residency_buffers.get(id) == Some(&token) {
+                continue;
+            }
             residency
-                .add_buffer_raw(buffer.buffer.as_raw(), buffer.len)
+                .add_buffer_raw(raw, buffer.len)
                 .map_err(|error| MetalError::InternalError(error.to_string()))?;
+            residency_buffers.insert(*id, token);
         }
-        for texture in textures {
+        for (id, texture) in textures.iter().chain(texture_views.iter()) {
+            let raw = texture.as_raw();
+            let token = raw as usize;
+            if residency_textures.get(id) == Some(&token) {
+                continue;
+            }
             residency
                 .add_owned_texture(texture)
                 .map_err(|error| MetalError::InternalError(error.to_string()))?;
+            residency_textures.insert(*id, token);
         }
+        // A handle that is no longer live must not keep its entry, or a later
+        // texture registered under the same handle would be skipped.
+        residency_textures
+            .retain(|id, _| textures.contains_key(id) || texture_views.contains_key(id));
         residency.commit();
         Ok(())
     }
@@ -21896,6 +21978,11 @@ impl DirectMetalTransport {
             }
         };
         let _pool = AutoreleasePool::new();
+        // Cycle 73B: name the state-lock holder, not only the waiter. The
+        // guard is declared after this scope so it releases before the hold is
+        // recorded.
+        let _hold =
+            crate::pipeline_timing::LockHold::new(crate::pipeline_timing::Bucket::SubmitHold);
         let mut state = self.lock_state()?;
         apply_descriptor_heap_updates(&mut state, &submission.commands)?;
         state.whole_heaps.begin();
@@ -22057,16 +22144,19 @@ impl DirectMetalTransport {
         // sampled submission carried no indexed draw. With the draw trace on,
         // every submission may arm its own bounded buffer instead.
         let visibility_wanted = crate::macos::trace::enabled();
-        let (encoded, visibility, rect_list_rewrites) = match self.encode_v3_segments(
-            prepared,
-            &mut stats,
-            state.residency.as_ref(),
-            visibility_wanted,
-        ) {
-            Ok(encoded) => encoded,
-            Err(error) => {
-                self.note_refusal();
-                return Err(error);
+        let (encoded, visibility, rect_list_rewrites) = {
+            let _encode = crate::pipeline_timing::Scope::new(crate::pipeline_timing::Bucket::Encode);
+            match self.encode_v3_segments(
+                prepared,
+                &mut stats,
+                state.residency.as_ref(),
+                visibility_wanted,
+            ) {
+                Ok(encoded) => encoded,
+                Err(error) => {
+                    self.note_refusal();
+                    return Err(error);
+                }
             }
         };
         // ADR-069: take this submission's queued fragment textures only once the

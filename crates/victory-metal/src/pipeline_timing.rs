@@ -16,7 +16,7 @@
 
 use std::cell::RefCell;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// One step of the registration path.
@@ -62,9 +62,27 @@ pub enum Bucket {
     /// extends the hold was not, so a slow bind could not say whether it waited
     /// or held. Counts nested calls too; it is attribution, not a total.
     Registry,
+    /// Cycle 73B: how long one pipeline registration actually held the device
+    /// state lock (lookup plus inserts). The `state_lock` bucket only measures
+    /// a *waiter*, so without this term a boot cannot say whether the bind or
+    /// the frame that ran while it waited was the holder.
+    RegisterHold,
+    /// Cycle 73B: how long one v3 submission held the device state lock, from
+    /// acquisition to release. This is the term a registration waits behind.
+    SubmitHold,
+    /// Cycle 73B: the nested part of a submission hold spent adding live
+    /// buffers/textures to the persistent residency set. Before this bucket the
+    /// residency walk was invisible inside `submit_hold`.
+    Residency,
+    /// Cycle 73B: the nested part of a submission hold spent encoding Metal
+    /// command buffers.
+    Encode,
+    /// Cycle 73B: the nested part of a submission hold spent waiting for an
+    /// in-flight slot to free (GPU backpressure) before commit.
+    Backpressure,
 }
 
-const BUCKETS: usize = 17;
+const BUCKETS: usize = 22;
 
 /// Number of buckets in a per-request breakdown (`[u64; BUCKET_COUNT]`).
 pub const BUCKET_COUNT: usize = BUCKETS;
@@ -92,6 +110,11 @@ const NAMES: [&str; BUCKETS] = [
     "reply",
     "register",
     "registry",
+    "register_hold",
+    "submit_hold",
+    "residency",
+    "encode",
+    "backpressure",
 ];
 
 static TOTAL_US: [AtomicU64; BUCKETS] = [const { AtomicU64::new(0) }; BUCKETS];
@@ -235,6 +258,116 @@ impl Drop for Scope {
     }
 }
 
+/// At most this many per-boot `pipeline_hold_slow` lines are emitted.
+const MAX_SLOW_HOLD_LINES: u64 = 6;
+
+static SLOW_HOLD_LINES: AtomicU64 = AtomicU64::new(0);
+static HOLD_ATTRIBUTED: AtomicBool = AtomicBool::new(false);
+
+/// Emits a bounded one-shot attribution of the accumulated lock hold.
+///
+/// A boot that never reaches the archive flush never prints `pipeline_timing`,
+/// so a stalled load had no in-boot answer to "who holds the state lock". This
+/// line is printed once, after two seconds of accumulated submission hold, and
+/// names the totals and the residency share. It carries numbers only.
+fn maybe_attribute_hold() {
+    if HOLD_ATTRIBUTED.load(Ordering::Relaxed) {
+        return;
+    }
+    let slot = |bucket: Bucket| index(bucket);
+    let total = |bucket: Bucket| TOTAL_US[slot(bucket)].load(Ordering::Relaxed) / 1_000;
+    let submit = total(Bucket::SubmitHold);
+    if submit < 2_000 {
+        return;
+    }
+    if HOLD_ATTRIBUTED
+        .compare_exchange(false, true, Ordering::Relaxed, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    let residency = total(Bucket::Residency);
+    let share = if submit == 0 {
+        0
+    } else {
+        residency.saturating_mul(100) / submit
+    };
+    eprintln!(
+        "victory-metal-host: pipeline_hold_attribution submit_hold_ms={submit} \
+         submit_hold_max_ms={} register_hold_ms={} register_hold_max_ms={} \
+         residency_ms={residency} residency_max_ms={} encode_ms={} \
+         backpressure_ms={} residency_share_pct={share}",
+        MAX_US[slot(Bucket::SubmitHold)].load(Ordering::Relaxed) / 1_000,
+        total(Bucket::RegisterHold),
+        MAX_US[slot(Bucket::RegisterHold)].load(Ordering::Relaxed) / 1_000,
+        MAX_US[slot(Bucket::Residency)].load(Ordering::Relaxed) / 1_000,
+        total(Bucket::Encode),
+        total(Bucket::Backpressure),
+    );
+}
+
+/// Records one observed state-lock hold and names it once when it is long.
+fn note_hold(bucket: Bucket, elapsed: Duration) {
+    record(bucket, elapsed);
+    if elapsed < Duration::from_millis(75) {
+        return;
+    }
+    if SLOW_HOLD_LINES.fetch_add(1, Ordering::Relaxed) >= MAX_SLOW_HOLD_LINES {
+        return;
+    }
+    eprintln!(
+        "victory-metal-host: pipeline_hold_slow kind={} ms={}",
+        bucket_name(index(bucket)),
+        elapsed.as_millis(),
+    );
+}
+
+/// Times how long the caller holds the device state lock.
+///
+/// Declare it *before* the guard so the guard is released first; the
+/// measurement then ends after the lock is free and the line cannot report a
+/// hold that has already been dropped.
+pub struct LockHold {
+    bucket: Bucket,
+    start: Instant,
+}
+
+impl LockHold {
+    /// Starts timing a state-lock hold for `bucket` (`SubmitHold` or
+    /// `RegisterHold`).
+    pub fn new(bucket: Bucket) -> Self {
+        Self {
+            bucket,
+            start: Instant::now(),
+        }
+    }
+}
+
+impl Drop for LockHold {
+    fn drop(&mut self) {
+        note_hold(self.bucket, self.start.elapsed());
+        maybe_attribute_hold();
+    }
+}
+
+/// Records one residency sync performed while the state lock is held.
+///
+/// `buffers`, `textures` and `allocations` are counts, never handles or names.
+pub fn note_residency_hold(elapsed: Duration, buffers: usize, textures: usize, allocations: usize) {
+    record(Bucket::Residency, elapsed);
+    if elapsed < Duration::from_millis(75) {
+        return;
+    }
+    if SLOW_HOLD_LINES.fetch_add(1, Ordering::Relaxed) >= MAX_SLOW_HOLD_LINES {
+        return;
+    }
+    eprintln!(
+        "victory-metal-host: pipeline_hold_slow kind=residency ms={} buffers={buffers} \
+         textures={textures} allocations={allocations}",
+        elapsed.as_millis(),
+    );
+}
+
 /// The one-line summary the daemon prints at shutdown.
 pub fn report() -> String {
     let mut out = String::from("pipeline_timing");
@@ -305,16 +438,40 @@ mod tests {
         // Cycle 59: `register` is appended after `reply`, so every earlier
         // index (and the log line's field order) is unchanged. Cycle 73
         // appends `registry` after it for the state-lock hold attribution.
-        assert_eq!(BUCKET_COUNT, 17);
+        // Cycle 73B appends the state-lock hold terms after `registry`, again
+        // leaving every earlier index unchanged.
+        assert_eq!(BUCKET_COUNT, 22);
         assert_eq!(bucket_name(index(Bucket::Reply)), "reply");
         assert_eq!(bucket_name(index(Bucket::Register)), "register");
         assert_eq!(bucket_name(index(Bucket::Registry)), "registry");
-        assert_eq!(index(Bucket::Register), BUCKET_COUNT - 2);
-        assert_eq!(index(Bucket::Registry), BUCKET_COUNT - 1);
+        assert_eq!(index(Bucket::Register), BUCKET_COUNT - 7);
+        assert_eq!(index(Bucket::Registry), BUCKET_COUNT - 6);
+        assert_eq!(bucket_name(index(Bucket::RegisterHold)), "register_hold");
+        assert_eq!(bucket_name(index(Bucket::SubmitHold)), "submit_hold");
+        assert_eq!(bucket_name(index(Bucket::Residency)), "residency");
+        assert_eq!(bucket_name(index(Bucket::Encode)), "encode");
+        assert_eq!(bucket_name(index(Bucket::Backpressure)), "backpressure");
         record(Bucket::Register, Duration::from_micros(250));
         record(Bucket::Registry, Duration::from_micros(120));
         assert!(report().contains("; register="), "{}", report());
         assert!(report().contains("; registry="), "{}", report());
+    }
+
+    #[test]
+    fn the_state_lock_hold_terms_are_separately_reported() {
+        // Cycle 73B: a submission hold and the residency work nested inside it
+        // must be distinguishable in the one-line summary.
+        record(Bucket::SubmitHold, Duration::from_millis(400));
+        record(Bucket::Residency, Duration::from_millis(350));
+        record(Bucket::Encode, Duration::from_millis(40));
+        record(Bucket::Backpressure, Duration::from_millis(10));
+        record(Bucket::RegisterHold, Duration::from_millis(2));
+        let line = report();
+        assert!(line.contains("; submit_hold="), "{line}");
+        assert!(line.contains("; residency="), "{line}");
+        assert!(line.contains("; encode="), "{line}");
+        assert!(line.contains("; backpressure="), "{line}");
+        assert!(line.contains("; register_hold="), "{line}");
     }
 
     #[test]
