@@ -144,6 +144,19 @@
 //! observable, and a re-read at the console lane's own address is the same
 //! read. That is the live title's read-only compute class.
 //!
+//! A read whose address the affine proof does not name is still one console
+//! instruction when it is **slot-local** ([`slot_local_read`]): each pass
+//! evaluates the address with its own console lane and per-slot values
+//! (`slot_lane()` is `n` for slot 0 and `n + 32` for slot 1), the descriptor is
+//! a scalar root/table entry both slots share, and the address contains a VGPR
+//! the console wave does not share. The two interleaved loads are then exactly
+//! the console's 64-lane read, each into its own slot's result VGPR. A typed
+//! or sub-dword buffer read (whose emitted byte window is not the instruction's
+//! width), an `idxen` read with an undeclared scale (both slots could collapse
+//! onto one record), a uniform address (both slots read the same bytes, so a
+//! write could move between the passes) and a per-lane descriptor keep
+//! [`LOAD`].
+//!
 //! A program that writes keeps saying no unless the write is proven disjoint
 //! from every read **in address**, which holds in any block order and any
 //! control flow — this is *not* a "store before the load" proof, which would
@@ -1220,6 +1233,101 @@ pub fn two_slot_read_family_counts() -> [(&'static str, u32); ReadRefusal::COUNT
     out
 }
 
+/// Whether a descriptor `source` differs between lanes: a descriptor read from
+/// a per-lane load, or one chosen per lane by a mask or a per-lane phi. Such a
+/// descriptor is not slot-invariant, so the two slots would use different
+/// handles and the read is not the console's one 64-lane read.
+fn source_is_per_lane(src: &Source) -> bool {
+    match src {
+        Source::Lanes { .. } | Source::LanePhi { .. } | Source::Fetched { .. } => true,
+        Source::Phi { args, .. } | Source::Select { args, .. } => {
+            args.iter().any(source_is_per_lane)
+        }
+        Source::Loaded { .. } | Source::Built { .. } | Source::Constant(_) => false,
+    }
+}
+
+/// The per-lane VGPRs a memory read's address is computed from. Scalar
+/// (descriptor/offset) values are not per-lane and are not returned.
+fn address_values(inst: &Inst) -> Vec<Value> {
+    let vector = |op: &Operand, out: &mut Vec<Value>| {
+        if let Operand::Vector { reg, dwords } = op {
+            for k in 0..*dwords {
+                if let Some(v) = inst.read(Reg::V(reg + k)) {
+                    out.push(v);
+                }
+            }
+        }
+    };
+    let mut out = Vec::new();
+    match &inst.fields {
+        Fields::Buffer { addr, .. } => vector(addr, &mut out),
+        Fields::Image { addr, .. } => {
+            for op in addr {
+                vector(op, &mut out);
+            }
+        }
+        Fields::Flat { addr: Some(addr), .. } => vector(addr, &mut out),
+        _ => {}
+    }
+    out
+}
+
+/// Whether a refused per-lane read is nevertheless one console instruction:
+/// every pass issues it at its own console lane's address, through a
+/// descriptor both slots share. The read's *value* is then exact even though
+/// the write-disjointness proof cannot place its byte window.
+///
+/// This is deliberately narrow:
+///
+/// * Only [`ReadRefusal::ReadFormUnproven`] reaches here; an address the proof
+///   could place stays with the write-disjointness rule, and an overlap, an
+///   atomic, another base or a uniform window keeps its named refusal.
+/// * The descriptor must be slot-invariant ([`source_is_per_lane`]).
+/// * An `idxen` access needs a declared scale: an unknown scale could map both
+///   slots to the same record.
+/// * The address must contain a VGPR the whole console wave does not share.
+///   A uniform address reads the same bytes in both slots, so a write could
+///   move between the passes; that shape stays `window-unproven`.
+/// * A typed or sub-dword buffer read does not reach it: the emitter reads the
+///   format's field or the dword around a byte, so the instruction's own width
+///   is not the byte window the proof would need.
+fn slot_local_read(x: &Parts<'_>, site: Site, uniform: &HashSet<Value>) -> bool {
+    let inst = &x.p.blocks[site.0].insts[site.1];
+    if let Some(source) = x
+        .res
+        .descriptors
+        .iter()
+        .find(|d| d.site == site && d.role == Role::Resource)
+        .map(|d| &d.source)
+        && source_is_per_lane(source)
+    {
+        return false;
+    }
+    if matches!(&inst.fields, Fields::Buffer { idxen: true, .. })
+        && buffer_scale(x, site).is_none()
+    {
+        return false;
+    }
+    match &inst.fields {
+        Fields::Buffer { format, .. } => {
+            // A typed field's byte window is the format's, not `buffer_width`'s.
+            if format.is_some() || buffer_width(inst.name()).is_none() {
+                return false;
+            }
+        }
+        Fields::Flat { .. } => {
+            if raw_width(inst.name()).is_none() {
+                return false;
+            }
+        }
+        Fields::Image { .. } => {}
+        _ => return false,
+    }
+    let values = address_values(inst);
+    values.iter().any(|v| !uniform.contains(v))
+}
+
 /// Whether the descriptor at a buffer `site` falls in a used-resource entry:
 /// `false` means its source cannot be tied to a root or table entry, the
 /// `descriptor-not-root` family. A built descriptor with a layout entry is
@@ -1336,6 +1444,15 @@ impl Memory {
         if !write_free {
             for &site in &loads {
                 if let Some(reason) = Self::read_refusal(x, site, &writes, &uniform) {
+                    // A read the address proof cannot place is still one
+                    // console instruction when every pass issues it at its own
+                    // console lane through a slot-invariant descriptor
+                    // ([`slot_local_read`]).
+                    if reason == ReadRefusal::ReadFormUnproven
+                        && slot_local_read(x, site, &uniform)
+                    {
+                        continue;
+                    }
                     loads_ok = false;
                     if count {
                         count_read_refusal(reason);
@@ -1501,7 +1618,11 @@ impl Memory {
         writes: &[Site],
         uniform: &HashSet<Value>,
     ) -> bool {
-        Self::read_refusal(x, site, writes, uniform).is_none()
+        match Self::read_refusal(x, site, writes, uniform) {
+            None => true,
+            Some(ReadRefusal::ReadFormUnproven) => slot_local_read(x, site, uniform),
+            Some(_) => false,
+        }
     }
 
     /// Why a read's byte window is not proven disjoint from every write and
@@ -1721,6 +1842,9 @@ pub(super) fn refused_read_reasons(x: &Parts<'_>) -> Vec<(&'static str, usize)> 
         let Some(reason) = Memory::read_refusal(x, site, &mem.writes, &uniform) else {
             continue;
         };
+        if reason == ReadRefusal::ReadFormUnproven && slot_local_read(x, site, &uniform) {
+            continue;
+        }
         let name = reason.name();
         match out.iter_mut().find(|(n, _)| *n == name) {
             Some((_, count)) => *count += 1,
@@ -3482,8 +3606,10 @@ mod memory_tests {
         0xDC00_0000 | 0x01C << 18 | 2 << 14 | 40 << 16 | 1 << 8,
         0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
     ];
-    /// `flat_load_dword v2, v3` (a FLAT-encoded private read).
-    const FLAT_LOAD: [u32; 2] = [0xDC00_0000 | 0x00C << 18, 2 << 24 | 3];
+    /// `flat_load_ubyte v2, v3`: a byte read, whose emitted dword window the
+    /// read proof does not name (the Cycle 66 slot-local rule admits only the
+    /// plain dword forms whose width it can place).
+    const FLAT_LOAD: [u32; 2] = [0xDC00_0000 | 0x008 << 18, 2 << 24 | 3];
     /// `scratch_load_dword v2, off, s0` (a SCRATCH-encoded private read).
     const SCRATCH_LOAD: [u32; 2] = [0xDC00_0000 | 1 << 14 | 0x00C << 18, 2 << 24];
     /// `buffer_load_dword v1, v0, s[40:43], 0 idxen` (an unknown scale: the
@@ -3896,4 +4022,5 @@ mod memory_tests {
         body.extend(store(1, 0));
         assert_eq!(refusal(&program(&body), 0), Some(exact(LOAD)));
     }
+
 }

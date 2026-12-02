@@ -2717,3 +2717,147 @@ fn a_two_slot_shared_lds_runs_lane_tagged_on_metal() {
         );
     }
 }
+
+// ----- Cycle 66: a per-lane idxen read the affine proof cannot place ---------
+
+/// `v_mul_lo_u32 v3, v0, 3`: a per-lane index the affine proof does not name.
+const C66_MUL_V3_V0_3: [u32; 2] = [
+    0x35 << 26 | 0x169 << 16 | 3, // VOP3 v_mul_lo_u32, vdst = v3
+    256 | 131 << 9,               // v0 * 3 (inline constant 3)
+];
+
+/// `buffer_load_dword v2, v3, s[40:43], 0 idxen`.
+const C66_IDXEN_LOAD_V2_V3: [u32; 2] = [0xE030_2000, 0x800A_0203];
+
+/// The mask + LDS poison region, no buffer write: a lane mask written and read
+/// inside a per-lane block (halves cannot place the exchange) whose count is
+/// written to and read back from this lane's LDS dword so it stays live.
+const C66_POISON_LDS: [u32; 13] = [
+    0x7D88_00A8, // v_cmp_gt_u32 vcc, 40, v0
+    0xBE80_246A, // s_or_saveexec_b64 s[0:1], vcc
+    0xBF88_0009, // s_cbranch_execz +9
+    0x7D88_00A8, // the mask, written inside the region
+    0xBE8C_106A, // s_bcnt1_i32_b64 s12, vcc
+    0x7E02_020C, // v_mov_b32 v1, s12
+    0x340A_0082, // v_lshlrev_b32 v5, 2, v0
+    0xD834_0000, // ds_write_b32 v5, v1
+    0x0000_0105,
+    S_WAITCNT_LGKM,
+    0xD8D8_0000, // ds_read_b32 v6, v5
+    0x0600_0005,
+    0xBEFE_0400, // s_mov_b64 exec, s[0:1]
+];
+
+/// A console program that reads one dword per lane through an `idxen` UAV
+/// whose declared stride is four bytes, indexed by `3 * lane`. Both slots
+/// evaluate the index with their own console lane, so slot 0 lane `n` reads
+/// dword `3n` and slot 1 lane `n` reads dword `3(n + 32)`. The read is stored
+/// at the lane's own row dword 0. The LDS poison makes halves refuse.
+fn two_slot_idxen_read_fixture() -> Vec<u32> {
+    let mut w = PROLOGUE.to_vec();
+    w.push(0x3420_0085); // v_lshlrev_b32 v16, 5, v0 (this lane's UAV row)
+    w.extend(C66_POISON_LDS);
+    w.extend(C66_MUL_V3_V0_3);
+    w.extend(C66_IDXEN_LOAD_V2_V3);
+    w.push(S_WAITCNT_LGKM);
+    w.extend(store(2, 0)); // publish the read at the lane's row dword 0
+    w.push(S_ENDPGM);
+    w
+}
+
+/// Lowers `words` as a two-slot wave64 with a 4-byte `idxen` stride on the
+/// table UAV, converts it, dispatches 32 host threads (64 console lanes) and
+/// returns the 64 rows. The UAV is pre-filled by `fill`.
+fn run_two_slot_idxen(words: &[u32], fill: &dyn Fn(usize) -> u32) -> Vec<u32> {
+    let range = |kind, table_offset_dwords, dwords, stride| UsedResource {
+        kind,
+        root: RootType::Table,
+        table_offset_dwords,
+        lower_bound: 0,
+        stride,
+        dwords,
+        user_data: 0,
+        slot: 0,
+    };
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: true,
+        vgprs: 32,
+        layout: vec![RootParam {
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            sgprs: 1,
+            base_register: 0,
+            user_data: 0,
+            slot: 0,
+        }],
+        used: vec![
+            range(ResourceType::Srv, 0, 8, 0),
+            range(ResourceType::Srv, 8, 4, 0),
+            range(ResourceType::Uav, 16, 4, 4), // the idxen element stride
+        ],
+        io: StageIo::Cs(ComputeIo {
+            rsrc2: 1 << 1 | 512u32.div_ceil(512) << 15,
+            threads: [64, 1, 1],
+        }),
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let halves = emitted_dxil(
+        words,
+        64,
+        512,
+        Options {
+            host_wave32: true,
+            ..Options::default()
+        },
+    );
+    assert!(
+        halves.is_err(),
+        "the LDS poison must make halves refuse the fixture"
+    );
+    let dxil = emitted_dxil_native(
+        &native,
+        Options {
+            host_wave32: true,
+            wave64_two_slot: true,
+            ..Options::default()
+        },
+    )
+    .expect("the per-lane idxen read lowers as two slots");
+    assert!(!names(&dxil, "dx.op.barrier"), "no group or wave barrier");
+    println!("c66 idxen read: emitted {} bytes, converting", dxil.len());
+    let converted = convert(&dxil).expect("IRConverter conversion");
+    dispatch_filled(&converted, 32, 32, 64, Some(fill))
+}
+
+/// Cycle 66's hardware proof: every console lane loads its own `3 * lane`
+/// dword through an `idxen` descriptor whose element stride is four bytes,
+/// and all 64 rows are read back from one threadgroup of **32 host threads**
+/// (each carries console lane `h` in slot 0 and `h + 32` in slot 1).
+///
+/// Dword `3k` holds `0x5000 + k`; every lane must store `0x5000 + lane` at
+/// its row's dword 0. A pass that read the wrong slot's index, reused one
+/// load for both passes, or read a uniform address shows another lane's
+/// value.
+#[test]
+#[ignore = "GPU: run with --ignored --test-threads=1"]
+fn a_two_slot_per_lane_idxen_read_is_lane_tagged() {
+    let _ = converter().expect("IRConverter worker and library");
+
+    let fill = |n: usize| {
+        if n % 3 == 0 && n / 3 < 64 {
+            0x5000 + (n / 3) as u32
+        } else {
+            0xdead_0000u32.wrapping_add(n as u32)
+        }
+    };
+    let got = run_two_slot_idxen(&two_slot_idxen_read_fixture(), &fill);
+    let want: Vec<u32> = (0..64u32).map(|l| 0x5000 + l).collect();
+    assert_lanes("c66 per-lane idxen two-slot read", &got, &want, 1);
+    for lane in [0u32, 1, 31, 32, 33, 63] {
+        println!(
+            "c66 gpu two-slot idxen read: lane={lane} loaded=0x{:x}",
+            got[lane as usize * 8]
+        );
+    }
+}
