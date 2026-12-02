@@ -475,6 +475,14 @@ pub const KIND_TEXTURE_REG: u8 = 8;
 pub const KIND_SURFACE_REG: u8 = 9;
 /// Frame kind registering a reduced `MTLSamplerState` (`ipc_host`).
 pub const KIND_SAMPLER_REG: u8 = 10;
+/// Frame kind of one host-side shader translation (`ipc_host::
+/// KIND_SHADER_TRANSLATE`, Cycle 61).
+pub const KIND_SHADER_TRANSLATE: u8 = victory_metal::shader_translate::KIND_SHADER_TRANSLATE;
+/// Frame kind of its reply (`ipc_host::KIND_SHADER_TRANSLATE_REPLY`).
+pub const KIND_SHADER_TRANSLATE_REPLY: u8 = victory_metal::shader_translate::KIND_SHADER_TRANSLATE_REPLY;
+/// Largest payload of a shader-translation frame (`ipc_host::
+/// MAX_SHADER_TRANSLATE_LEN`).
+pub const MAX_SHADER_TRANSLATE_LEN: usize = victory_metal::shader_translate::MAX_SHADER_TRANSLATE_LEN;
 /// Exact length of a fence page registration payload (`byte_len: u64 LE`).
 pub const FENCE_PAGE_REGISTER_PAYLOAD_LEN: usize = 8;
 /// Exact length of a texture registration payload.
@@ -1011,6 +1019,7 @@ impl LiveConfig {
         // host-side DXIL translation uses the dedicated pipeline connection
         // rather than the render socket.
         publish_live_pipeline_session(client.pipeline_session());
+        publish_live_shader_session(client.shader_translate_session());
         Ok(client)
     }
 }
@@ -1110,6 +1119,9 @@ pub struct WireV3Client {
     /// the dedicated [`PipelineChannel`] instead, so a slow DXIL translation
     /// never holds this mutex and never delays a submission.
     stream: Arc<Mutex<Option<TcpStream>>>,
+    /// The dedicated shader-translation connections (Cycle 61): opened on the
+    /// first translation, one per translation worker.
+    shader: Arc<ShaderChannel>,
     /// The dedicated pipeline-registration connection (ADR-041).
     ///
     /// Opened lazily on the first kind 4 exchange and cached for the session.
@@ -1221,6 +1233,14 @@ impl WireV3Client {
             Secret::new(secret.bytes())?,
             timeout,
         ));
+        // The translation connections are not dialled here either: a host that
+        // refuses one never breaks rendering, and a run that never translates
+        // a cold shader opens none.
+        let shader = Arc::new(ShaderChannel::new(
+            endpoint.clone(),
+            Secret::new(secret.bytes())?,
+            timeout,
+        ));
         let mut client = Self {
             endpoint,
             secret,
@@ -1237,6 +1257,7 @@ impl WireV3Client {
             replayed_registrations: 0,
             refused_replays: 0,
             stream: Arc::new(Mutex::new(None)),
+            shader,
             pipeline,
             reconnects: 0,
             transport_errors: 0,
@@ -1295,6 +1316,14 @@ impl WireV3Client {
     pub fn pipeline_session(&self) -> PipelineTranslateSession {
         PipelineTranslateSession {
             channel: Arc::downgrade(&self.pipeline),
+        }
+    }
+
+    /// A handle that can translate console shaders on the native ARM64 host
+    /// (Cycle 61) over the dedicated translation connections.
+    pub fn shader_translate_session(&self) -> ShaderTranslateSession {
+        ShaderTranslateSession {
+            channel: Arc::downgrade(&self.shader),
         }
     }
 
@@ -1621,6 +1650,7 @@ impl WireV3Client {
             let _ = stream.shutdown(Shutdown::Both);
         }
         self.pipeline.close();
+        self.shader.close();
     }
 
     /// The host's published completion fence, when a shared page is mapped
@@ -2517,6 +2547,16 @@ pub(crate) const FIRST_BIND_SOCKETS: usize = 5;
 /// The socket count: first-bind slots first, then the prewarm workers.
 pub(crate) const PIPELINE_SOCKETS: usize = FIRST_BIND_SOCKETS + PREWARM_WORKERS;
 
+/// Dedicated host shader-translation connections (Cycle 61).
+///
+/// Each is one authenticated host session on its own TCP connection, served by
+/// its own host thread, so up to this many console shaders translate at once on
+/// the ARM64 cores. A translation never shares a socket (or a lock) with a
+/// submission or a present: the render session keeps its own connection. The
+/// host's `MAX_CONCURRENT_SESSIONS` must cover these beside its render and
+/// pipeline sessions.
+pub(crate) const SHADER_TRANSLATE_SOCKETS: usize = 8;
+
 static NEXT_FIRST_BIND_SOCKET: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
@@ -2635,6 +2675,139 @@ impl PipelineChannel {
             }
         }
     }
+}
+
+/// The dedicated host shader-translation connections (Cycle 61).
+///
+/// One authenticated connection per guest translation worker, opened lazily and
+/// kept for the session. The guest's translation pool owns one worker per slot,
+/// so a job never waits for another job's socket: `n` workers mean `n`
+/// translations in flight, the queue never holds the translation itself.
+struct ShaderChannel {
+    endpoint: Endpoint,
+    secret: Secret,
+    timeout: Duration,
+    streams: [Mutex<Option<TcpStream>>; SHADER_TRANSLATE_SOCKETS],
+}
+
+impl ShaderChannel {
+    fn new(endpoint: Endpoint, secret: Secret, timeout: Duration) -> Self {
+        Self {
+            endpoint,
+            secret,
+            timeout,
+            streams: std::array::from_fn(|_| Mutex::new(None)),
+        }
+    }
+
+    /// One kind 12 request/reply transaction on `slot`'s connection: the
+    /// request bytes, then exactly one kind 130 reply payload.
+    fn exchange(&self, slot: usize, payload: &[u8]) -> Result<Vec<u8>, NativeQueueError> {
+        let Some(stream) = self.streams.get(slot) else {
+            return Err(NativeQueueError::Transport(format!(
+                "shader translation slot {slot} is outside the {SHADER_TRANSLATE_SOCKETS} \
+                 connections"
+            )));
+        };
+        let mut slot = stream.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_none() {
+            let opened = authenticate(&self.endpoint, &self.secret, self.timeout)
+                .map_err(|error| NativeQueueError::Transport(error.to_string()))?;
+            *slot = Some(opened);
+        }
+        let stream = slot.as_mut().expect("the connection was just opened");
+        let result = write_frame(
+            stream,
+            KIND_SHADER_TRANSLATE,
+            payload,
+            "translate shader",
+            self.timeout,
+        )
+        .and_then(|()| {
+            read_frame(
+                stream,
+                "translate shader",
+                MAX_SHADER_TRANSLATE_LEN,
+                self.timeout,
+            )
+        });
+        match result {
+            Ok((KIND_SHADER_TRANSLATE_REPLY, reply)) => Ok(reply),
+            Ok((kind, _)) => Err(NativeQueueError::Transport(format!(
+                "expected a kind {KIND_SHADER_TRANSLATE_REPLY} shader-translation reply, got kind \
+                 {kind}"
+            ))),
+            Err(error) => {
+                // This connection may be desynchronised: drop it and let the
+                // next translation on this slot authenticate a fresh one. No
+                // other slot and no render submission is affected.
+                if let Some(stream) = slot.take() {
+                    let _ = stream.shutdown(Shutdown::Both);
+                }
+                Err(NativeQueueError::Transport(error.to_string()))
+            }
+        }
+    }
+
+    /// Closes every open translation connection.
+    fn close(&self) {
+        for slot in &self.streams {
+            if let Some(stream) = slot.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                let _ = stream.shutdown(Shutdown::Both);
+            }
+        }
+    }
+}
+
+/// A borrowed view of the host's shader-translation connections (Cycle 61).
+///
+/// It holds a weak reference, like [`PipelineTranslateSession`]: when the
+/// session client is dropped the handle upgrades only while the channel lives,
+/// so a translation fails explicitly into the guest's local fallback instead of
+/// keeping a dead connection alive.
+#[derive(Clone)]
+pub struct ShaderTranslateSession {
+    channel: Weak<ShaderChannel>,
+}
+
+impl ShaderTranslateSession {
+    /// One translation request on `slot`'s connection: the encoded request in,
+    /// the host's encoded reply out.
+    ///
+    /// A transport failure is an error, never a refusal: the caller falls back
+    /// to an in-guest translation, because a connection that broke says nothing
+    /// about whether the container translates.
+    pub fn translate(&self, slot: usize, request: &[u8]) -> Result<Vec<u8>, NativeQueueError> {
+        let Some(channel) = self.channel.upgrade() else {
+            return Err(NativeQueueError::Transport(
+                TransportError::NotConnected.to_string(),
+            ));
+        };
+        channel.exchange(slot, request)
+    }
+}
+
+/// A translation handle to `endpoint` for tests: its own connections, opened
+/// lazily and authenticated with `secret` exactly like a live session's.
+#[cfg(test)]
+pub(crate) fn test_shader_session(
+    endpoint: &str,
+    secret: &[u8],
+) -> Result<ShaderTranslateSession, TransportError> {
+    let endpoint = Endpoint::parse(endpoint)?;
+    let secret = Secret::new(secret)?;
+    let channel = Arc::new(ShaderChannel::new(
+        endpoint,
+        Secret::new(secret.bytes())?,
+        Duration::from_secs(30),
+    ));
+    // The handle is weak, like a live session's; the test keeps the channel
+    // alive for the process so its connections outlive this call.
+    let session = ShaderTranslateSession {
+        channel: Arc::downgrade(&channel),
+    };
+    std::mem::forget(channel);
+    Ok(session)
 }
 
 /// A bounded, printable preview of a reply payload.
@@ -2761,6 +2934,27 @@ impl PipelineTranslateSession {
 /// so host-side DXIL translation runs on the session's dedicated pipeline
 /// connection (ADR-041). The render socket is never held by a translation.
 static LIVE_PIPELINE_SESSION: Mutex<Option<PipelineTranslateSession>> = Mutex::new(None);
+
+/// The most recent session's shader-translation connections (Cycle 61).
+///
+/// The guest's shader cache borrows this so a cold translation runs on the
+/// ARM64 host instead of in the Win64 guest; `None` before a client connected,
+/// which is the in-guest fallback (a run without the native host).
+static LIVE_SHADER_SESSION: Mutex<Option<ShaderTranslateSession>> = Mutex::new(None);
+
+/// The live session's shader-translation handle, when a client has connected.
+pub fn live_shader_session() -> Option<ShaderTranslateSession> {
+    LIVE_SHADER_SESSION
+        .lock()
+        .unwrap_or_else(|failure| failure.into_inner())
+        .clone()
+}
+
+fn publish_live_shader_session(session: ShaderTranslateSession) {
+    *LIVE_SHADER_SESSION
+        .lock()
+        .unwrap_or_else(|failure| failure.into_inner()) = Some(session);
+}
 
 /// The live session a pipeline worker may use, when a client has connected.
 pub fn live_pipeline_session() -> Option<PipelineTranslateSession> {
@@ -2928,10 +3122,12 @@ fn write_frame(
     operation: &'static str,
     timeout: Duration,
 ) -> Result<(), TransportError> {
-    let limit = if kind == KIND_SUBMISSION_V3 {
-        MAX_PAYLOAD_LEN_V3
-    } else {
-        MAX_PAYLOAD_LEN as usize
+    let limit = match kind {
+        KIND_SUBMISSION_V3 => MAX_PAYLOAD_LEN_V3,
+        // A console container and its translated module do not fit the
+        // render-frame bound.
+        KIND_SHADER_TRANSLATE => MAX_SHADER_TRANSLATE_LEN,
+        _ => MAX_PAYLOAD_LEN as usize,
     };
     if payload.len() > limit {
         return Err(TransportError::FrameTooLarge {

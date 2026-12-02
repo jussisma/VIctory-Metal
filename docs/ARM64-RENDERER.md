@@ -45,3 +45,46 @@ The game gate is correct geometry, materials, lighting and streaming with respon
 
 - The experimental mesh worktree at `9ae9f920` reorders arbitrary elements within a register row. In the synthetic fixture the modelled OSG1 footprint falls from 33,280 to 32,768 bytes, with the same signature fields. The fixture passes on ARM64. The candidate stays isolated until a paired mesh and pixel pipeline uses the affected channels and produces the expected pixels on hardware. Review the shared pruning helper's effects on pixel inputs and primitive outputs before enabling it.
 - The wave64 audit found a bounded case where `in_step` refuses a loop because a scalar derived from a lane read lacks a wave-uniformity proof. Test a uniform source and a lane-tagged divergent source before expanding the proof. Only certify a cross-half exchange after independently establishing that both halves reach it the same number of times.
+
+## Host-side shader translation (Cycle 61)
+
+`victory-shader` is pure Rust with no Windows dependency, so the console
+container → DXIL translation no longer has to run in the Win64 guest under Wine
+and Rosetta, where a cold translation pays a 10–15× heap and instruction
+translation penalty (Cycles 59/60: `c60-boot1` spent 381.2 s of wall time on
+5,059 cold translations and `c61-base2` 137.1 s on 1,732 newly encountered
+ones).
+
+- **Wire.** Frame kind `12` (`KIND_SHADER_TRANSLATE`) carries one console
+  container (or a mesh/pixel pair) plus the translation options; frame kind
+  `130` (`KIND_SHADER_TRANSLATE_REPLY`) carries the answer. Both frame formats
+  are documented and versioned in `crates/victory-metal/src/shader_translate.rs`
+  (request magic `VSQ1`, reply magic `VSR1`). A refusal is a *reply* (`status
+  1`, the translator's own text) and leaves the connection open, so a container
+  that does not translate is cached exactly as it was before.
+- **Checked, not assumed.** Every request carries the guest's
+  `victory_shader::SOURCE_HASH`; a host built from another revision refuses the
+  request (status 2), so an artifact from a different translator can never be
+  cached under this translator's key.
+- **One implementation.** The host calls `victory_shader::translate::with_used`
+  — the same function the guest's fallback calls — and the record crosses in
+  `victory_shader::record`'s encoding, the same bytes the `VSH3` cache entry
+  holds. `victory-gpu`'s `c61_host_offload` tests hold a host translation and a
+  local one byte-equal for DXIL, user data, samplers, table reads, used
+  resources and the cache record.
+- **Concurrency.** The transport serves one authenticated peer per connection,
+  so the guest opens `SHADER_TRANSLATE_SOCKETS` (8) dedicated connections and a
+  pool of `workers` (default 6, `VICTORY_SHADER_TRANSLATE_WORKERS`) threads owns
+  one each. Six translations are in flight at once (asserted by
+  `translations_run_concurrently_on_the_host`), and neither the render socket,
+  its mutex, nor a present waits behind one.
+- **Reversibility.** `VICTORY_HOST_SHADER_TRANSLATE=0` forces the in-guest
+  translation with no host attempt (the A/B control). Without a live session
+  the guest translates locally, which is the ordinary Wine/D3DMetal path. A
+  transport failure also falls back: a broken connection is never mistaken for
+  a translation refusal, so no cache entry records a reason the translator did
+  not state.
+- **Telemetry.** The `shader translated` line carries `offload=host|local`
+  (`none` for a cache hit), and the host logs one `shader translated
+  offload=host ms=…` debug line per request. The host reports
+  `shader_translations` in its session summary.

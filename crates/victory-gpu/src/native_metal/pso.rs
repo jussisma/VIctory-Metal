@@ -4870,11 +4870,29 @@ fn fit_mesh_programs_to_budget(
         .find(|program| program.stage == PipelineStage::Pixel);
     let mesh_source = mesh_link_container(mesh);
     let pixel_source = pixel.map(mesh_link_container);
-    let linked = victory_shader::emit::translate_linked(
+    // Cycle 61: the same link step on the native ARM64 host when the guest is
+    // connected to it; `Ok(None)` means no host translated it, so the guest
+    // does, exactly as before.
+    let linked: Result<
+        (
+            victory_shader::emit::HostShader,
+            Option<victory_shader::emit::HostShader>,
+        ),
+        String,
+    > = match crate::native_metal::shader_translate::translate_linked(
         &mesh_source,
         pixel_source.as_deref(),
         mesh_link_options(),
-    );
+    ) {
+        Ok(Some(pair)) => Ok(pair),
+        Ok(None) => victory_shader::emit::translate_linked(
+            &mesh_source,
+            pixel_source.as_deref(),
+            mesh_link_options(),
+        )
+        .map_err(|error| error.to_string()),
+        Err(reason) => Err(reason),
+    };
     match linked {
         Ok((linked_mesh, linked_pixel)) => {
             let mut fitted = Vec::with_capacity(programs.len());
@@ -4894,16 +4912,14 @@ fn fit_mesh_programs_to_budget(
             }
             Ok(Some(fitted))
         }
-        Err(victory_shader::ShaderError::Unsupported { what, .. })
-            if what.contains("exceed 32 KiB") =>
-        {
+        Err(reason) if reason.contains("exceed 32 KiB") => {
             // The link step's existing named refusal: the payload cannot be
             // expressed inside the budget after pruning, so it is refused
             // whole rather than truncated. Publish the packer's own footprint
             // beside it, so a boot names what is still required instead of only
             // the limit it crossed.
             publish_mesh_budget_refusal(&mesh_source, pixel_source.as_deref());
-            Err(PipelineError::Translation(what.to_string()))
+            Err(PipelineError::Translation(reason))
         }
         Err(_) => Ok(None),
     }

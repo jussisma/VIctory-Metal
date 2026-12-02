@@ -21,11 +21,8 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use victory_pipeline::{Cache, Converter};
-use victory_shader::emit::{
-    HostShader, PositionRow, PositionSource, StaticSampler, StatsSource, StatsUnavailable,
-    TranslatedShader, TranslationStats, UserData, ZeroStubClass, ZeroStubCounts,
-};
-use victory_shader::{FourCC, HwStage, RootType, UsedResource};
+use victory_shader::emit::TranslatedShader;
+use victory_shader::{FourCC, HwStage, UsedResource};
 
 /// A cached translation: the host shader, the clip position's provenance the
 /// same lowering produced beside it (ADR-111) and the translation's own
@@ -339,11 +336,53 @@ pub(crate) fn host_shader_with_used(
 /// A translation beside the console resources its program declares.
 type Made = Result<(CachedShader, Vec<UsedResource>), String>;
 
+/// Where a cold translation was made (Cycle 61): on the native ARM64 host over
+/// the IPC channel, or in the guest (`offload=host|local` on the
+/// `shader translated` line, so a boot log proves which path ran).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum Offload {
+    /// No translation was made: the entry came from the cache.
+    #[default]
+    None,
+    /// The host made it (`victory_gpu::native_metal::shader_translate`).
+    Host,
+    /// The guest made it, as before Cycle 61 (no host, or the switch off).
+    Local,
+}
+
+impl Offload {
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Host => "host",
+            Self::Local => "local",
+        }
+    }
+
+    fn code(self) -> u8 {
+        match self {
+            Self::None => 0,
+            Self::Host => 1,
+            Self::Local => 2,
+        }
+    }
+
+    fn from_code(code: u8) -> Self {
+        match code {
+            1 => Self::Host,
+            2 => Self::Local,
+            _ => Self::None,
+        }
+    }
+}
+
 /// Where a translation's wall time went, in microseconds, for the appended
-/// `shader translated` fields (Cycle 59). A cache hit records no translation
-/// and no write.
+/// `shader translated` fields (Cycle 59). A cache hit records no translation,
+/// no write and no offload (`offload=none`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct TranslationTimings {
+    /// Which side made the translation (`offload=host|local|none`).
+    pub(crate) offload: Offload,
     /// The parse, decode, lowering and emission (`emit`'s stages).
     pub(crate) translate_us: u64,
     /// Encoding and publishing the entry into the shader cache (a miss only).
@@ -356,10 +395,28 @@ pub(crate) struct TranslationTimings {
 fn translate_probed(container: &[u8], used: bool) -> (Made, CacheProbe, TranslationTimings) {
     let options = runtime_options();
     let translate_us = AtomicU64::new(0);
+    let offload = std::sync::atomic::AtomicU8::new(Offload::None.code());
     let translate = |c: &[u8]| {
         let started = Instant::now();
-        let made =
-            crate::pipeline::translate_with_used(c, options).map_err(|e| e.to_string());
+        // Cycle 61: a cold translation is made on the native ARM64 host when
+        // the guest is connected to it, and in the guest otherwise. Both sides
+        // call `victory_shader::translate::with_used`, so the artifact, the
+        // used list and the cache entry are the same bytes either way; only
+        // the process that spends the CPU differs.
+        let made = match crate::native_metal::shader_translate::translate_standalone(c, options) {
+            crate::native_metal::shader_translate::HostTranslation::Done { shader, used } => {
+                offload.store(Offload::Host.code(), Ordering::Relaxed);
+                Ok((shader, used))
+            }
+            crate::native_metal::shader_translate::HostTranslation::Refused(reason) => {
+                offload.store(Offload::Host.code(), Ordering::Relaxed);
+                Err(reason)
+            }
+            crate::native_metal::shader_translate::HostTranslation::Unavailable(_) => {
+                offload.store(Offload::Local.code(), Ordering::Relaxed);
+                crate::pipeline::translate_with_used(c, options).map_err(|e| e.to_string())
+            }
+        };
         let us: u64 = started
             .elapsed()
             .as_micros()
@@ -377,6 +434,7 @@ fn translate_probed(container: &[u8], used: bool) -> (Made, CacheProbe, Translat
         crate::pipeline::census::remember_translation(shader);
     }
     let timings = TranslationTimings {
+        offload: Offload::from_code(offload.load(Ordering::Relaxed)),
         translate_us: translate_us.load(Ordering::Relaxed),
         cache_write_us,
     };
@@ -549,118 +607,20 @@ fn used_on_hit(container: &[u8], used: bool) -> Result<Vec<UsedResource>, String
     }
 }
 
-const MAGIC: &[u8; 4] = b"VSH3";
-/// A container that does not translate: the reason follows.
-const REFUSED: &[u8; 4] = b"VSHE";
-const STAGES: [HwStage; 8] = [
-    HwStage::Ls,
-    HwStage::Hs,
-    HwStage::Es,
-    HwStage::Gs,
-    HwStage::Vs,
-    HwStage::Ps,
-    HwStage::Ms,
-    HwStage::Cs,
-];
-
-fn root_code(r: RootType) -> u32 {
-    match r {
-        RootType::Constants => 0,
-        RootType::Descriptor => 1,
-        RootType::Table => 2,
-        RootType::ImmediateSampler => 3,
-        RootType::ResourceHeap => 4,
-        RootType::SamplerHeap => 5,
-        RootType::Other(x) => 6 + x,
-    }
-}
-
-fn root_type(code: u32) -> RootType {
-    match code {
-        0 => RootType::Constants,
-        1 => RootType::Descriptor,
-        2 => RootType::Table,
-        3 => RootType::ImmediateSampler,
-        4 => RootType::ResourceHeap,
-        5 => RootType::SamplerHeap,
-        x => RootType::Other(x - 6),
-    }
-}
-
-/// The stage tags [`TranslationStats::stage`] uses, in [`STAGES`]' order: the
-/// same eight stages, so one index names either.
-const STATS_STAGES: [&str; 8] = ["ls", "hs", "es", "gs", "vs", "ps", "ms", "cs"];
-
-/// The zero-stub classes in the order their record codes use: the same four
-/// [`ZeroStubCounts`] fields, in [`ZeroStubClass::ALL`]'s order.
-const ZERO_STUB_CLASSES: [ZeroStubClass; 4] = [
-    ZeroStubClass::UserData,
-    ZeroStubClass::Descriptor,
-    ZeroStubClass::TitleMemory,
-    ZeroStubClass::ConstantTable,
-];
-
-/// The bounded reason vocabulary a zero stub states (keep in step with
-/// `stats::zero_stub` and `stats::user_data_stub` in `victory-shader`). The
-/// entry stores the reason's text; a reason outside this table is not turned
-/// into a fabricated `&'static str` — the exact class count is kept and only
-/// the reason text is left unstated.
-const ZERO_STUB_REASONS: [&str; 5] = [
-    "no_layout",
-    "untracked",
-    "heap_dword",
-    "uncovered_dword",
-    "root_descriptor",
-];
-
-/// Marks the trailing zero-stub class section (task C37): the counts by class
-/// and the bounded reasons. A version 3 entry ends before it and decodes with
-/// its total and no class, never a guessed one.
-const ZERO_STUB_MAGIC: &[u8; 4] = b"ZSC1";
-
-/// Every [`StatsUnavailable`] class, so the entry can carry one by index.
-const UNAVAILABLE: [StatsUnavailable; 5] = [
-    StatsUnavailable::NotAContainer,
-    StatsUnavailable::NotAVertexProgram,
-    StatsUnavailable::NoProgram,
-    StatsUnavailable::TranslationFailed,
-    StatsUnavailable::Undecodable,
-];
-
-/// The seam a row came from, as one word: `0` container, `1` program, `2` emit,
-/// `3 + n` the word probe at offset `n`.
-fn source_code(source: StatsSource) -> u32 {
-    match source {
-        StatsSource::Container => 0,
-        StatsSource::Program => 1,
-        StatsSource::Emit => 2,
-        StatsSource::ProgramAt(skipped) => 3 + skipped as u32,
-    }
-}
-
-fn source_from(code: u32) -> Option<StatsSource> {
-    Some(match code {
-        0 => StatsSource::Container,
-        1 => StatsSource::Program,
-        2 => StatsSource::Emit,
-        // The probe is bounded to eight words; anything past it is damage.
-        3..=11 => StatsSource::ProgramAt(code as usize - 3),
-        _ => return None,
-    })
-}
-
-/// Little-endian words and length-prefixed lists; a refusal is its
-/// reason's text.
+/// The entry's encoding is [`victory_shader::record`]'s: the same bytes a
+/// native ARM64 host sends back over the IPC channel (`victory_metal::
+/// shader_translate`), so a translation made on the host and one made here are
+/// one entry, and this file holds no second field list to keep in step.
 fn encode(translation: &Result<CachedShader, String>) -> Vec<u8> {
-    encode_record(translation.as_ref().map_err(|e| e.as_str()), true)
+    victory_shader::record::encode(translation.as_ref().map_err(|e| e.as_str()))
 }
 
 /// A conversion's made artifact and the used-resource list beside it: the
 /// entry stores only the artifact, so the list is not part of the key.
 fn encode_made(made: &Made) -> Vec<u8> {
     match made {
-        Ok((shader, _)) => encode_record(Ok(shader), true),
-        Err(reason) => encode_record(Err(reason.as_str()), true),
+        Ok((shader, _)) => victory_shader::record::encode_shader(shader),
+        Err(reason) => victory_shader::record::encode_refusal(reason),
     }
 }
 
@@ -668,436 +628,21 @@ fn encode_made(made: &Made) -> Vec<u8> {
 /// Test-only, so the decode of an entry written before task C37 is exercised.
 #[cfg(test)]
 fn encode_version_3(translation: &Result<CachedShader, String>) -> Vec<u8> {
-    encode_record(translation.as_ref().map_err(|e| e.as_str()), false)
-}
-
-fn encode_record(translation: Result<&CachedShader, &str>, classes: bool) -> Vec<u8> {
-    let shader = match translation {
-        Ok(shader) => shader,
-        Err(reason) => return [REFUSED.as_slice(), reason.as_bytes()].concat(),
-    };
-    let (s, row) = (&shader.host, shader.position_row);
-    // Every field by name: a field added to `HostShader` must be added here
-    // (and to `decode`).
-    let HostShader {
-        stage,
-        dxil,
-        user_data,
-        samplers,
-        static_samplers,
-        root_cbvs,
-        root_srvs,
-        root_uavs,
-        root_srv_bytes,
-        memory,
-        memory_writes,
-        view_addresses,
-        heap,
-        heap_writes,
-        view_marks,
-    } = s;
-    let mut out = MAGIC.to_vec();
-    let word = |out: &mut Vec<u8>, v: u32| out.extend(v.to_le_bytes());
-    let stage = STAGES.iter().position(|x| x == stage).unwrap_or(0) as u32;
-    word(&mut out, stage);
-    word(&mut out, dxil.len() as u32);
-    out.extend(dxil);
-    word(&mut out, user_data.len() as u32);
-    for u in user_data {
-        for v in [u.index, u32::from(u.slot), root_code(u.root), u.dword] {
-            word(&mut out, v);
-        }
-    }
-    word(&mut out, samplers.len() as u32);
-    for sampler in samplers {
-        for &v in sampler {
-            word(&mut out, v);
-        }
-    }
-    word(&mut out, static_samplers.len() as u32);
-    for t in static_samplers {
-        let [u, v, w] = t.address;
-        let words = [
-            t.filter,
-            u,
-            v,
-            w,
-            t.mip_lod_bias.to_bits(),
-            t.max_anisotropy,
-            t.comparison,
-            t.border,
-            t.min_lod.to_bits(),
-            t.max_lod.to_bits(),
-        ];
-        for v in words {
-            word(&mut out, v);
-        }
-    }
-    for slots in [root_cbvs, root_srvs, root_uavs] {
-        word(&mut out, slots.len() as u32);
-        out.extend(slots);
-    }
-    word(&mut out, root_srv_bytes.len() as u32);
-    for &(slot, end) in root_srv_bytes {
-        word(&mut out, u32::from(slot));
-        word(&mut out, end);
-    }
-    // Cycle 60: the table entries the code reads travel with the artifact, so
-    // a hit binds every entry a miss does.
-    word(&mut out, shader.table_reads.len() as u32);
-    for &(slot, dword) in &shader.table_reads {
-        word(&mut out, u32::from(slot));
-        word(&mut out, dword);
-    }
-    word(
-        &mut out,
-        u32::from(*memory)
-            | u32::from(*memory_writes) << 1
-            | u32::from(*view_addresses) << 2
-            | u32::from(*heap) << 3
-            | u32::from(*heap_writes) << 4
-            | u32::from(*view_marks) << 5,
-    );
-    // ADR-111: the clip position's provenance travels with the translation, so
-    // a cache hit publishes the same row a miss does. One presence byte, then
-    // four channel tags and the fill-one mask: enum tags only.
-    out.push(u8::from(row.is_some()));
-    for tag in row.map_or([0u8; 4], |row| row.sources.map(PositionSource::code)) {
-        out.push(tag);
-    }
-    out.push(row.map_or(0, |row| row.fill_one));
-    out.push(u8::from(row.is_some_and(|row| row.reads_vertex_id)));
-    out.push(u8::from(row.is_some_and(|row| row.reads_stage_in)));
-    // Task C32: the translation's own numbers and the seam that produced them.
-    // Every field a published row states travels, so a hit states the row a
-    // miss does; the mnemonic breakdown (bounded to eight classes, printed by
-    // no row) is a census aid computed on a fresh translation only.
-    out.extend(source_code(shader.source).to_le_bytes());
-    match &shader.stats {
-        Ok(stats) => {
-            out.push(1);
-            let stage = stats
-                .stage
-                .and_then(|name| STATS_STAGES.iter().position(|&s| s == name))
-                .map_or(u32::MAX, |index| index as u32);
-            word(&mut out, stage);
-            for count in [
-                stats.instruction_count,
-                stats.unimplemented_op_count,
-                stats.zero_stub_reads,
-                stats.exp_pos0_count,
-                stats.exp_mrt0_count,
-                stats.reads_texture_count,
-                stats.reads_interp_count,
-                stats.reads_smem_count,
-            ] {
-                word(&mut out, count as u32);
-            }
-            out.push(
-                u8::from(stats.exp_pos0_compr)
-                    | u8::from(stats.exp_mrt0_compr) << 1
-                    | u8::from(stats.exp_pos0_done) << 2,
-            );
-            out.push(stats.exp_pos0_en_mask);
-            out.push(stats.exp_mrt0_en_mask);
-            word(&mut out, stats.reads_sgpr_mask);
-            out.push(stats.vertex_id_vgpr.unwrap_or(0xFF));
-            out.push(stats.instance_id_vgpr.unwrap_or(0xFF));
-            match &stats.clip_eval {
-                Some(eval) => {
-                    out.push(1);
-                    for position in eval {
-                        for value in position {
-                            word(&mut out, value.to_bits());
-                        }
-                    }
-                }
-                None => out.push(0),
-            }
-            match &stats.clip_eval_blocker {
-                Some(why) => {
-                    word(&mut out, why.len() as u32);
-                    out.extend_from_slice(why.as_bytes());
-                }
-                None => word(&mut out, 0),
-            }
-            // Task C37: the zero-stub breakdown the row prints travels with
-            // the entry, so a hit names the class a fresh translation named.
-            // The totals above are the exact sum of these counts; a reason is
-            // its bounded text.
-            if classes {
-                out.extend_from_slice(ZERO_STUB_MAGIC);
-                let counts = stats.zero_stub_classes;
-                for count in [
-                    counts.user_data,
-                    counts.descriptor,
-                    counts.title_memory,
-                    counts.constant_table,
-                ] {
-                    word(&mut out, count as u32);
-                }
-                word(&mut out, stats.zero_stub_reasons.len() as u32);
-                for (class, reason, count) in &stats.zero_stub_reasons {
-                    let class = ZERO_STUB_CLASSES
-                        .iter()
-                        .position(|known| known == class)
-                        .map_or(0xff, |index| index as u8);
-                    out.push(class);
-                    word(&mut out, reason.len() as u32);
-                    out.extend_from_slice(reason.as_bytes());
-                    word(&mut out, *count as u32);
-                }
-            }
-        }
-        Err(why) => {
-            out.push(0);
-            // Fail closed: a class not in the table is written as `0xff`,
-            // which `decode` rejects rather than reading as another class.
-            let class = UNAVAILABLE
-                .iter()
-                .position(|c| c == why)
-                .map_or(0xff, |index| index as u8);
-            out.push(class);
-        }
-    }
-    out
+    victory_shader::record::encode_record(translation.as_ref().map_err(|e| e.as_str()), false)
 }
 
 fn decode(bytes: &[u8]) -> Option<Result<CachedShader, String>> {
-    struct Reader<'a>(&'a [u8]);
-    impl<'a> Reader<'a> {
-        fn take(&mut self, n: usize) -> Option<&'a [u8]> {
-            let (head, rest) = self.0.split_at_checked(n)?;
-            self.0 = rest;
-            Some(head)
-        }
-        fn word(&mut self) -> Option<u32> {
-            Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
-        }
-        fn list(&mut self) -> Option<Vec<u8>> {
-            let n = self.word()? as usize;
-            Some(self.take(n)?.to_vec())
-        }
-    }
-    if let Some(reason) = bytes.strip_prefix(REFUSED) {
-        return Some(Err(String::from_utf8(reason.to_vec()).ok()?));
-    }
-    let mut r = Reader(bytes);
-    if r.take(4)? != MAGIC {
-        return None;
-    }
-    let stage = *STAGES.get(r.word()? as usize)?;
-    let dxil = r.list()?;
-    let n = r.word()? as usize;
-    let mut user_data = Vec::with_capacity(n.min(256));
-    for _ in 0..n {
-        user_data.push(UserData {
-            index: r.word()?,
-            slot: u8::try_from(r.word()?).ok()?,
-            root: root_type(r.word()?),
-            dword: r.word()?,
-        });
-    }
-    let n = r.word()? as usize;
-    let mut samplers = Vec::with_capacity(n.min(256));
-    for _ in 0..n {
-        samplers.push([r.word()?, r.word()?, r.word()?, r.word()?]);
-    }
-    let n = r.word()? as usize;
-    let mut static_samplers = Vec::with_capacity(n.min(256));
-    for _ in 0..n {
-        static_samplers.push(StaticSampler {
-            filter: r.word()?,
-            address: [r.word()?, r.word()?, r.word()?],
-            mip_lod_bias: f32::from_bits(r.word()?),
-            max_anisotropy: r.word()?,
-            comparison: r.word()?,
-            border: r.word()?,
-            min_lod: f32::from_bits(r.word()?),
-            max_lod: f32::from_bits(r.word()?),
-        });
-    }
-    let root_cbvs = r.list()?;
-    let root_srvs = r.list()?;
-    let root_uavs = r.list()?;
-    let n = r.word()? as usize;
-    let mut root_srv_bytes = Vec::with_capacity(n.min(256));
-    for _ in 0..n {
-        root_srv_bytes.push((u8::try_from(r.word()?).ok()?, r.word()?));
-    }
-    let n = r.word()? as usize;
-    let mut table_reads = Vec::with_capacity(n.min(256));
-    for _ in 0..n {
-        table_reads.push((u8::try_from(r.word()?).ok()?, r.word()?));
-    }
-    let memory = r.word()?;
-    // ADR-111: the record the encoder appends. A miss always writes it, so a
-    // well-formed entry that stops here predates it and is re-translated
-    // rather than read without its row.
-    let present = *r.take(1)?.first()?;
-    let mut sources = [PositionSource::Program; 4];
-    for source in &mut sources {
-        *source = PositionSource::from_code(*r.take(1)?.first()?)?;
-    }
-    let fill_one = *r.take(1)?.first()?;
-    let reads_vertex_id = *r.take(1)?.first()? != 0;
-    let reads_stage_in = *r.take(1)?.first()? != 0;
-    let row = (present != 0).then_some(PositionRow {
-        sources,
-        fill_one,
-        reads_vertex_id,
-        reads_stage_in,
-    });
-    // Task C32: the seam and the numbers, in the order `encode` writes them.
-    let source = source_from(r.word()?)?;
-    let stats = match *r.take(1)?.first()? {
-        0 => {
-            let class = *UNAVAILABLE.get(usize::from(*r.take(1)?.first()?))?;
-            Err(class)
-        }
-        1 => {
-            let stage = match r.word()? {
-                u32::MAX => None,
-                index => Some(*STATS_STAGES.get(index as usize)?),
-            };
-            let mut counts = [0u32; 8];
-            for count in &mut counts {
-                *count = r.word()?;
-            }
-            let [
-                instruction_count,
-                unimplemented_op_count,
-                zero_stub_reads,
-                exp_pos0_count,
-                exp_mrt0_count,
-                reads_texture_count,
-                reads_interp_count,
-                reads_smem_count,
-            ] = counts.map(|n| n as usize);
-            let flags = *r.take(1)?.first()?;
-            let exp_pos0_en_mask = *r.take(1)?.first()?;
-            let exp_mrt0_en_mask = *r.take(1)?.first()?;
-            let reads_sgpr_mask = r.word()?;
-            let vgpr = |byte: u8| (byte != 0xFF).then_some(byte);
-            let vertex_id_vgpr = vgpr(*r.take(1)?.first()?);
-            let instance_id_vgpr = vgpr(*r.take(1)?.first()?);
-            let clip_eval = match *r.take(1)?.first()? {
-                0 => None,
-                _ => {
-                    let mut eval = [[0f32; 4]; 3];
-                    for position in &mut eval {
-                        for value in position {
-                            *value = f32::from_bits(r.word()?);
-                        }
-                    }
-                    Some(eval)
-                }
-            };
-            let len = r.word()? as usize;
-            let clip_eval_blocker = match len {
-                0 => None,
-                len => Some(String::from_utf8(r.take(len)?.to_vec()).ok()?),
-            };
-            // Task C37: the trailing zero-stub breakdown. A version 3 entry
-            // ends here: it recorded the total only, so its classes stay
-            // unstated (`zclass=unknown`) rather than fabricated. Any other
-            // trailing bytes must be this section; a damaged or unknown one
-            // is refused and the container translated again.
-            let (zero_stub_classes, zero_stub_reasons) = if r.0.is_empty() {
-                (ZeroStubCounts::default(), Vec::new())
-            } else {
-                if r.take(4)? != ZERO_STUB_MAGIC {
-                    return None;
-                }
-                let mut counts = [0u32; 4];
-                for count in &mut counts {
-                    *count = r.word()?;
-                }
-                let [user_data, descriptor, title_memory, constant_table] =
-                    counts.map(|n| n as usize);
-                let n = r.word()? as usize;
-                let mut reasons = Vec::with_capacity(n.min(256));
-                for _ in 0..n {
-                    let class = *ZERO_STUB_CLASSES
-                        .get(usize::from(*r.take(1)?.first()?))?;
-                    let len = r.word()? as usize;
-                    let text = std::str::from_utf8(r.take(len)?).ok()?;
-                    let count = r.word()? as usize;
-                    // A reason the translator no longer states leaves the
-                    // class count exact and the reason unstated; it is never
-                    // mapped to a different reason.
-                    if let Some(reason) = ZERO_STUB_REASONS.iter().find(|known| **known == text) {
-                        reasons.push((class, *reason, count));
-                    }
-                }
-                (
-                    ZeroStubCounts {
-                        user_data,
-                        descriptor,
-                        title_memory,
-                        constant_table,
-                    },
-                    reasons,
-                )
-            };
-            Ok(TranslationStats {
-                stage,
-                instruction_count,
-                unimplemented_op_count,
-                // Not stored: no row prints the classes, and the encoder is
-                // the only producer of entries.
-                unimplemented_mnemonics: Vec::new(),
-                zero_stub_reads,
-                exp_pos0_count,
-                exp_pos0_compr: flags & 1 != 0,
-                exp_pos0_en_mask,
-                exp_pos0_done: flags & 4 != 0,
-                exp_mrt0_count,
-                exp_mrt0_compr: flags & 2 != 0,
-                exp_mrt0_en_mask,
-                reads_texture_count,
-                reads_interp_count,
-                reads_smem_count,
-                vertex_id_vgpr,
-                instance_id_vgpr,
-                reads_sgpr_mask,
-                clip_eval,
-                clip_eval_blocker,
-                zero_stub_classes,
-                zero_stub_reasons,
-            })
-        }
-        _ => return None,
-    };
-    let host = HostShader {
-        stage,
-        dxil,
-        user_data,
-        samplers,
-        static_samplers,
-        root_cbvs,
-        root_srvs,
-        root_uavs,
-        root_srv_bytes,
-        memory: memory & 1 != 0,
-        memory_writes: memory & 2 != 0,
-        view_addresses: memory & 4 != 0,
-        heap: memory & 8 != 0,
-        heap_writes: memory & 16 != 0,
-        view_marks: memory & 32 != 0,
-    };
-    r.0.is_empty().then_some(Ok(TranslatedShader {
-        host,
-        position_row: row,
-        source,
-        stats,
-        table_reads,
-    }))
+    victory_shader::record::decode(bytes)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use victory_shader::RootType;
+    use victory_shader::emit::{
+        HostShader, PositionRow, PositionSource, StaticSampler, StatsSource, StatsUnavailable,
+        TranslationStats, UserData, ZeroStubClass, ZeroStubCounts,
+    };
 
     /// The rounds are on wherever the locks are, `VICTORY_ATOMIC_LOCK_ROUNDS=0`
     /// turns them off, and without the locks there are none (#240).

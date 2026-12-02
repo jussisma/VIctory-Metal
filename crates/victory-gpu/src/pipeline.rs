@@ -507,6 +507,7 @@ impl Shader {
                             samplers = t.host.samplers.len(),
                             cached = probe.is_hit(),
                             cache_probe = probe.name(),
+                            offload = cost.offload.name(),
                             ms,
                             user_ms,
                             kernel_ms,
@@ -541,6 +542,7 @@ impl Shader {
                         error = %e,
                         cached = probe.is_hit(),
                         cache_probe = probe.name(),
+                        offload = cost.offload.name(),
                         ms,
                         user_ms,
                         kernel_ms,
@@ -610,6 +612,8 @@ struct TranslationCost {
     translate_ms: u64,
     cache_write_ms: u64,
     resources_ms: u64,
+    /// Which process made the translation (Cycle 61): `host` or `local`.
+    offload: crate::shader_cache::Offload,
 }
 
 /// The translation, and whether it came from the cache.
@@ -635,6 +639,7 @@ fn translate(
         cache_write_ms: timings.cache_write_us / 1_000,
         resources_ms: resources.elapsed().as_millis() as u64,
         spill_ms: 0,
+        offload: timings.offload,
     };
     (done, probe, cost)
 }
@@ -642,15 +647,13 @@ fn translate(
 /// One translation and the console resources its program declares, from one
 /// parse of `container` and one decode of its program.
 ///
-/// This runs the same stages as `victory_shader::emit::translate_shader`
-/// ([`victory_shader::emit`]'s private `prepare`, then its emitter) so the
-/// used-resource list comes out of the parse the translation already made.
-/// `with_resources` used to parse the container and run `native_programs` a
-/// second time only for that list (Cycle 59). The stages are kept in step
-/// with the emitter by
-/// `c59_cold_translation::one_parse_and_one_decode_carry_the_used_resources`,
-/// which holds both entry points equal on a translating and on a refusing
-/// container. Not Windows-only, so its tests run here.
+/// The stages are [`victory_shader::translate::with_used`]'s: the native ARM64
+/// host makes a translation with the same function
+/// (`victory_metal::shader_translate`), so a translation offloaded to the host
+/// and one made here are one implementation and one set of bytes. The
+/// one-parse/one-decode guard lives beside it
+/// (`one_parse_and_one_decode_carry_the_used_resources`). Not Windows-only, so
+/// its tests run here.
 #[cfg(any(windows, test))]
 pub(crate) fn translate_with_used(
     container: &[u8],
@@ -659,74 +662,14 @@ pub(crate) fn translate_with_used(
     (victory_shader::emit::TranslatedShader, Vec<victory_shader::UsedResource>),
     victory_shader::ShaderError,
 > {
-    use victory_shader::{FourCC, HwStage, emit};
-    let c = parse_container(container)?;
-    let dxil = c
-        .part(FourCC::DXIL)
-        .or(c.part(FourCC::ACCC))
-        .ok_or(victory_shader::ShaderError::Malformed("no DXIL part"))?;
-    let native = decode_programs(dxil.data)?
-        .into_iter()
-        .find(|p| {
-            matches!(
-                p.stage,
-                HwStage::Vs | HwStage::Ps | HwStage::Cs | HwStage::Ms | HwStage::As
-            )
-        })
-        .ok_or(victory_shader::ShaderError::Unsupported {
-            offset: 0,
-            what: "a container without a vertex, pixel, compute, mesh or amplification program",
-        })?;
-    // Structurisation first: tracing per-lane descriptors needs it (its
-    // failure is reported after the earlier stages').
-    let (p, st) = victory_shader::range::build(
-        &native.patched_code(),
-        native.wave64,
-        native.vgprs,
-    )?;
-    let res = victory_shader::resource::track(&p, &native.layout, native.stage, st.as_ref().ok())?;
-    let io = victory_shader::io::raise(&p, &native)?;
-    let st = st?;
-    let translated = emit::emit_shader(&c, &native, &p, &st, &io, &res, options)?;
-    Ok((translated, native.used))
+    victory_shader::translate::with_used(container, options)
 }
-
-/// [`victory_shader::Container::parse`], counted in test builds so
-/// `one_parse_and_one_decode_carry_the_used_resources` can hold the cold path
-/// to one parse.
-#[cfg(any(windows, test))]
-fn parse_container(
-    container: &[u8],
-) -> Result<victory_shader::Container<'_>, victory_shader::ShaderError> {
-    #[cfg(test)]
-    PARSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    victory_shader::Container::parse(container)
-}
-
-/// [`victory_shader::native_programs`], counted in test builds.
-#[cfg(any(windows, test))]
-fn decode_programs(
-    part: &[u8],
-) -> Result<Vec<victory_shader::NativeProgram>, victory_shader::ShaderError> {
-    #[cfg(test)]
-    DECODES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    victory_shader::native_programs(part)
-}
-
-#[cfg(test)]
-static PARSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-#[cfg(test)]
-static DECODES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Container parses and program decodes since the start of the process, for
 /// the cold-path test: a translation must do one of each.
 #[cfg(test)]
 pub(crate) fn translation_parses() -> (u64, u64) {
-    use std::sync::atomic::Ordering;
-    (
-        PARSES.load(Ordering::Relaxed),
-        DECODES.load(Ordering::Relaxed),
-    )
+    victory_shader::translate::counts()
 }
 
 /// The table entries a translated stage reads, `(slot, dword)`: the ranges
@@ -891,11 +834,31 @@ pub(crate) fn translate_linked(
             .clone()
     });
     let options = crate::shader_cache::runtime_options();
-    let result = match victory_shader::emit::translate_linked(
+    // Cycle 61: the pair is re-lowered on the native ARM64 host when the guest
+    // is connected to it (the same `victory_shader::emit::translate_linked`,
+    // reached over the IPC channel). `Ok(None)` is "no host translated it":
+    // the guest does, exactly as before.
+    let linked: Result<
+        (
+            victory_shader::emit::HostShader,
+            Option<victory_shader::emit::HostShader>,
+        ),
+        String,
+    > = match crate::native_metal::shader_translate::translate_linked(
         &mesh_bytes,
         pixel_bytes.as_deref(),
         options,
     ) {
+        Ok(Some(pair)) => Ok(pair),
+        Ok(None) => victory_shader::emit::translate_linked(
+            &mesh_bytes,
+            pixel_bytes.as_deref(),
+            options,
+        )
+        .map_err(|error| error.to_string()),
+        Err(reason) => Err(reason),
+    };
+    let result = match linked {
         Ok((ms_host, ps_host)) => {
             let ms_bytes = victory_shader::emit::mesh_outputs(&ms_host.dxil).map(|o| o.bytes());
             let ms_used = ms.translated()?.used.clone();
@@ -3204,6 +3167,124 @@ mod tests {
                 UNTRANSLATED_COMPUTE,
                 "c54dxil: the pipeline's named refusal, never a stub upload"
             );
+        }
+    }
+
+    /// Cycle 61: the host translation and the in-guest translation are one
+    /// implementation and one set of bytes.
+    ///
+    /// This is the differential half of the offload: the *host* path is driven
+    /// exactly as the IPC handler drives it (request frame → `handle_request`
+    /// → reply frame → `decode_reply`), and its result is compared with a
+    /// direct call of the function the guest's fallback uses. The DXIL, the
+    /// user-data entries, the samplers, the table entries the code reads, the
+    /// used-resource list and therefore the `VSH3` cache entry must all be
+    /// identical: a difference here is a difference in what the host and the
+    /// guest run, not a wire disagreement.
+    mod c61_host_offload {
+        use super::c54_compute_dxil::{console_compute, synced_lds, wine_options};
+        use victory_metal::shader_translate::{self, Reply};
+
+        /// The host side of one standalone translation, as the IPC handler
+        /// makes it.
+        fn host_translation(
+            container: &[u8],
+            options: victory_shader::emit::Options,
+        ) -> Reply {
+            let request = shader_translate::encode_standalone_request(container, &options)
+                .expect("the container fits one request");
+            let reply = shader_translate::handle_request(&request);
+            shader_translate::decode_reply(&reply).expect("the host's reply decodes")
+        }
+
+        #[test]
+        fn a_translation_is_byte_identical_on_the_host_and_in_the_guest() {
+            let container = console_compute(&synced_lds());
+            let options = wine_options();
+            let Reply::Standalone(host) = host_translation(&container, options) else {
+                panic!("the fixture translates on the host");
+            };
+            let (local, local_used) = super::super::translate_with_used(&container, options)
+                .expect("the fixture translates in the guest");
+
+            // The artifact, field by field: the bytes the pipeline registers.
+            assert!(!host.shader.host.dxil.is_empty(), "a real module travels");
+            assert_eq!(host.shader.host.dxil, local.host.dxil, "DXIL");
+            assert_eq!(host.shader.host.stage, local.host.stage, "stage");
+            assert_eq!(
+                host.shader.host.user_data, local.host.user_data,
+                "user data"
+            );
+            assert_eq!(host.shader.host.samplers, local.host.samplers, "samplers");
+            assert_eq!(
+                host.shader.host.static_samplers, local.host.static_samplers,
+                "static samplers"
+            );
+            assert_eq!(host.shader.table_reads, local.table_reads, "table reads");
+            assert_eq!(host.used, local_used, "used resources");
+            // The whole record: what the shader cache writes and what the
+            // pipeline census publishes.
+            assert_eq!(host.shader, local, "the translation's record");
+            assert_eq!(
+                victory_shader::record::encode_shader(&host.shader),
+                victory_shader::record::encode_shader(&local),
+                "the VSH3 entry is the same bytes either way"
+            );
+        }
+
+        #[test]
+        fn a_refusal_is_the_same_text_on_the_host_and_in_the_guest() {
+            let container = console_compute(&super::c54_compute_dxil::divergent_lds());
+            let options = wine_options();
+            let Reply::Refused(reason) = host_translation(&container, options) else {
+                panic!("the fixture is refused by the translator");
+            };
+            let local = super::super::translate_with_used(&container, options)
+                .expect_err("the fixture is refused locally too");
+            assert_eq!(reason, local.to_string());
+            // A refusal crosses as the same cache entry: its own text.
+            assert_eq!(
+                victory_shader::record::encode_refusal(&reason),
+                victory_shader::record::encode_refusal(&local.to_string())
+            );
+        }
+
+        /// The linked (mesh/pixel) path is the same translation on both sides:
+        /// the stage's record bytes, which are what the pipeline registers.
+        #[test]
+        fn a_linked_translation_is_the_same_on_the_host_and_in_the_guest() {
+            let mesh = console_compute(&synced_lds());
+            let options = wine_options();
+            let request = shader_translate::encode_linked_request(&mesh, None, &options)
+                .expect("the container fits one request");
+            let reply = shader_translate::handle_request(&request);
+            let host = shader_translate::decode_reply(&reply).expect("the host's reply decodes");
+            let local = victory_shader::emit::translate_linked(&mesh, None, options);
+            match (host, local) {
+                (
+                    Reply::Linked {
+                        mesh: host_mesh,
+                        pixel: host_pixel,
+                    },
+                    Ok((local_mesh, local_pixel)),
+                ) => {
+                    assert_eq!(
+                        victory_shader::record::encode_host(&host_mesh),
+                        victory_shader::record::encode_host(&local_mesh),
+                        "the mesh stage's bytes"
+                    );
+                    assert_eq!(host_pixel.is_some(), local_pixel.is_some(), "a pixel stage");
+                    if let (Some(host), Some(local)) = (host_pixel, local_pixel) {
+                        assert_eq!(
+                            victory_shader::record::encode_host(&host),
+                            victory_shader::record::encode_host(&local),
+                            "the pixel stage's bytes"
+                        );
+                    }
+                }
+                (Reply::Refused(host), Err(local)) => assert_eq!(host, local.to_string()),
+                (host, local) => panic!("the two sides disagree: {host:?} vs {local:?}"),
+            }
         }
     }
 

@@ -198,15 +198,17 @@ const GRAPHICS_PIPELINE_FILE: &str = "victory-metal-host.graphics.id";
 /// Per-read/per-write timeout of one authenticated session. A guest that stops
 /// talking cannot pin the daemon forever.
 const SESSION_IO_TIMEOUT: Duration = Duration::from_secs(30);
-/// Bounded concurrent sessions (ADR-041).
+/// Bounded concurrent sessions (ADR-041, Cycle 61).
 ///
-/// One render peer, five first-bind sockets and six prewarm workers (Cycle 52).
-/// The guest's socket count is `victory_gpu::native_metal::client::PIPELINE_SOCKETS`
-/// (`FIRST_BIND_SOCKETS + PREWARM_WORKERS`); the host cannot name that constant,
-/// so the number is asserted here and must be raised with it.
-const MAX_CONCURRENT_SESSIONS: usize = 12;
-/// The guest's 11 pipeline sockets plus the render session.
-const _: () = assert!(MAX_CONCURRENT_SESSIONS >= 1 + 5 + 6);
+/// One render peer, five first-bind sockets and six prewarm workers (Cycle 52),
+/// then eight shader-translation connections (Cycle 61). The guest's socket
+/// counts are `victory_gpu::native_metal::client::{PIPELINE_SOCKETS,
+/// SHADER_TRANSLATE_SOCKETS}`; the host cannot name those constants, so the
+/// numbers are asserted here and must be raised with them.
+const MAX_CONCURRENT_SESSIONS: usize = 20;
+/// The guest's 11 pipeline sockets, its 8 translation connections and the
+/// render session.
+const _: () = assert!(MAX_CONCURRENT_SESSIONS >= 1 + 5 + 6 + 8);
 
 #[cfg(not(target_os = "macos"))]
 fn main() -> ExitCode {

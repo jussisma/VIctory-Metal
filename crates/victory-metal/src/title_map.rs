@@ -489,6 +489,8 @@ mod tests {
             crate::ipc_host::KIND_TEXTURE_REG,
             crate::ipc_host::KIND_SURFACE_REG,
             crate::ipc_host::KIND_SAMPLER_REG,
+            crate::ipc_host::KIND_SHADER_TRANSLATE,
+            crate::ipc_host::KIND_SHADER_TRANSLATE_REPLY,
         ];
         assert!(!existing.contains(&KIND_TITLE_MAP));
         let submission = crate::wire::Submission {

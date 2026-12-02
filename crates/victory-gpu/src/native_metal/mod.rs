@@ -21,6 +21,7 @@ pub mod producer;
 pub mod pso;
 pub mod queue;
 pub mod sampler;
+pub mod shader_translate;
 pub mod state;
 pub mod table_cache;
 pub mod telemetry;

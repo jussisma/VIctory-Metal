@@ -33,8 +33,17 @@
 //! | 8 | guest to host | `texture registration` (below) |
 //! | 9 | guest to host | `surface registration` (below) |
 //! | 10 | guest to host | `sampler registration` (below) |
+//! | 12 | guest to host | one shader-translation request ([`crate::shader_translate`]) |
 //! | 128 | host to guest | one byte: 0 = accepted, 1 = rejected |
 //! | 129 | host to guest | one byte status, then `pipeline_id: u64 LE` on success |
+//! | 130 | host to guest | one shader-translation reply ([`crate::shader_translate`]) |
+//!
+//! A kind 12 frame turns the connection into a translation session: the frame
+//! that carried it and every later kind 12 frame on the same connection are
+//! answered from [`crate::shader_translate`]'s own loop, on that connection's
+//! thread, with no device work and no shared lock. The guest opens several such
+//! connections so shaders translate concurrently on the ARM64 cores, while the
+//! render session keeps its own connection and its own thread.
 //!
 //! # Sampler registration
 //!
@@ -306,6 +315,16 @@ pub const KIND_TEXTURE_REG: u8 = 8;
 pub const KIND_SURFACE_REG: u8 = 9;
 /// Frame kind for reduced `MTLSamplerState` registration.
 pub const KIND_SAMPLER_REG: u8 = 10;
+/// Frame kind for one host-side shader translation (Cycle 61).
+///
+/// The payload is [`crate::shader_translate`]'s request frame: a console
+/// container and the translation options. The answer is a
+/// [`KIND_SHADER_TRANSLATE_REPLY`] frame, and a refusal leaves the session open
+/// (a container that does not translate is a cacheable answer, not a protocol
+/// failure).
+pub use crate::shader_translate::{
+    KIND_SHADER_TRANSLATE, KIND_SHADER_TRANSLATE_REPLY, MAX_SHADER_TRANSLATE_LEN,
+};
 /// Frame kind carrying one chunk of the guest's title-memory VA map (ADR-055).
 pub const KIND_TITLE_MAP: u8 = crate::title_map::KIND_TITLE_MAP;
 /// Exact length of a texture registration payload.
@@ -505,7 +524,7 @@ impl HostSecret {
 
     /// Compares without an early exit so a timing side channel cannot walk the
     /// secret one byte at a time.
-    fn matches(&self, candidate: &[u8]) -> bool {
+    pub(crate) fn matches(&self, candidate: &[u8]) -> bool {
         if candidate.len() != SECRET_LEN {
             return false;
         }
@@ -1354,6 +1373,9 @@ pub struct SessionSummary {
     pub allocations: usize,
     /// Sum of logical allocation lengths in bytes.
     pub bytes_mapped: u64,
+    /// Host-side shader translations answered on this session's connection
+    /// (Cycle 61). A translation connection answers only these.
+    pub shader_translations: u64,
 }
 
 /// Live counters of one session, readable after `serve_once` returns in either
@@ -2280,6 +2302,8 @@ pub struct IpcHost<E: BatchExecutor> {
     surfaces: BTreeMap<u64, u64>,
     last_allocation_id: u64,
     last_pipeline_ticket: u64,
+    /// Host-side shader translations answered on this session (Cycle 61).
+    shader_translations: u64,
     /// Next wire handle for a content-hashed version 2 or version 3 pipeline
     /// (graphics, mesh and compute). The v1 compute request keeps using the
     /// executor's own `load_pipeline` id space.
@@ -2452,6 +2476,7 @@ impl<E: BatchExecutor> IpcHost<E> {
             surfaces: BTreeMap::new(),
             last_allocation_id: 0,
             last_pipeline_ticket: 0,
+            shader_translations: 0,
             next_content_pipeline: Arc::new(AtomicU64::new(1)),
             last_pipeline_rejection: None,
             fence_page: None,
@@ -3086,6 +3111,21 @@ impl<E: BatchExecutor> IpcHost<E> {
                         crate::pipeline_timing::Scope::new(crate::pipeline_timing::Bucket::Reply);
                     write_frame(&mut stream, KIND_PIPELINE_REPLY, &reply)?;
                 }
+                KIND_SHADER_TRANSLATE => {
+                    // A dedicated translation connection (Cycle 61): the frame
+                    // that opened it and every later one are answered by the
+                    // shader service's own loop, on this connection's thread.
+                    // Nothing here touches the device, so a translation never
+                    // queues behind a submission or a present.
+                    let answered = serve_translate_frames(
+                        &mut stream,
+                        Some(&payload),
+                        self.io_timeout,
+                        &mut keep_running,
+                    )?;
+                    self.shader_translations = self.shader_translations.saturating_add(answered);
+                    break;
+                }
                 _ => {
                     return Err(HostError::Protocol(
                         "unexpected frame kind after authentication",
@@ -3102,6 +3142,7 @@ impl<E: BatchExecutor> IpcHost<E> {
                 .values()
                 .map(|allocation| allocation.byte_len)
                 .sum(),
+            shader_translations: self.shader_translations,
         })
     }
 
@@ -6621,13 +6662,22 @@ fn read_frame(stream: &mut TcpStream) -> Result<Option<(u8, Vec<u8>)>, HostError
     read_payload(stream, header).map(Some)
 }
 
-fn read_payload(stream: &mut TcpStream, header: [u8; ENVELOPE_LEN]) -> Result<(u8, Vec<u8>), HostError> {
+/// The largest payload the transport accepts for one frame kind.
+fn payload_limit(kind: u8) -> u32 {
+    match kind {
+        KIND_SUBMISSION_V3 | KIND_SUBMISSION_ASYNC => MAX_PAYLOAD_LEN_V3,
+        // A translation carries a whole console container in and its translated
+        // module out, which the 64 KiB render-frame bound cannot hold.
+        KIND_SHADER_TRANSLATE | KIND_SHADER_TRANSLATE_REPLY => {
+            MAX_SHADER_TRANSLATE_LEN as u32
+        }
+        _ => MAX_PAYLOAD_LEN,
+    }
+}
+
+pub(crate) fn read_payload(stream: &mut TcpStream, header: [u8; ENVELOPE_LEN]) -> Result<(u8, Vec<u8>), HostError> {
     let len = u32::from_le_bytes([header[1], header[2], header[3], header[4]]);
-    let limit = if header[0] == KIND_SUBMISSION_V3 || header[0] == KIND_SUBMISSION_ASYNC {
-        MAX_PAYLOAD_LEN_V3
-    } else {
-        MAX_PAYLOAD_LEN
-    };
+    let limit = payload_limit(header[0]);
     if len > limit {
         return Err(HostError::Protocol(
             "frame payload exceeds the maximum for its kind",
@@ -6638,7 +6688,7 @@ fn read_payload(stream: &mut TcpStream, header: [u8; ENVELOPE_LEN]) -> Result<(u
     Ok((header[0], payload))
 }
 
-fn read_header(stream: &mut TcpStream) -> Result<Option<[u8; ENVELOPE_LEN]>, HostError> {
+pub(crate) fn read_header(stream: &mut TcpStream) -> Result<Option<[u8; ENVELOPE_LEN]>, HostError> {
     let mut header = [0u8; ENVELOPE_LEN];
     let mut filled = 0usize;
     while filled < ENVELOPE_LEN {
@@ -6658,12 +6708,12 @@ fn read_header(stream: &mut TcpStream) -> Result<Option<[u8; ENVELOPE_LEN]>, Hos
 }
 
 /// Writes one exact envelope and payload, then flushes.
-fn write_frame(stream: &mut impl Write, kind: u8, payload: &[u8]) -> Result<(), HostError> {
+pub(crate) fn write_frame(stream: &mut impl Write, kind: u8, payload: &[u8]) -> Result<(), HostError> {
     let len = u32::try_from(payload.len())
         .map_err(|_| HostError::Protocol("frame payload does not fit u32"))?;
-    if len > MAX_PAYLOAD_LEN {
+    if len > payload_limit(kind) {
         return Err(HostError::Protocol(
-            "frame payload exceeds the 65536-byte maximum",
+            "frame payload exceeds the maximum for its kind",
         ));
     }
     let mut header = [0u8; ENVELOPE_LEN];
@@ -6673,6 +6723,79 @@ fn write_frame(stream: &mut impl Write, kind: u8, payload: &[u8]) -> Result<(), 
     stream.write_all(payload)?;
     stream.flush()?;
     Ok(())
+}
+
+/// Serves kind 12 frames on an authenticated stream: `first` (the frame that
+/// opened the connection, if the caller already read one), then every frame
+/// until the peer closes or `keep_running` answers false.
+///
+/// Each request is translated on this thread by
+/// [`crate::shader_translate::handle_request`], so the concurrency of the
+/// service is the number of connections the guest opens — the render session
+/// and its submissions are on their own connection, and a translation never
+/// queues behind them. Returns how many translations were answered.
+pub fn serve_translate_frames(
+    stream: &mut TcpStream,
+    first: Option<&[u8]>,
+    io_timeout: Duration,
+    mut keep_running: impl FnMut() -> bool,
+) -> Result<u64, HostError> {
+    let mut answered = 0u64;
+    stream.set_read_timeout(Some(io_timeout))?;
+    if let Some(payload) = first {
+        answered += answer_translation(stream, payload)?;
+    }
+    while keep_running() {
+        let Some(header) = read_header(stream)? else {
+            break;
+        };
+        let (kind, payload) = read_payload(stream, header)?;
+        if kind != KIND_SHADER_TRANSLATE {
+            return Err(HostError::Protocol(
+                "a shader-translation session carries only its own frame kind",
+            ));
+        }
+        answered += answer_translation(stream, &payload)?;
+    }
+    Ok(answered)
+}
+
+fn answer_translation(stream: &mut TcpStream, payload: &[u8]) -> Result<u64, HostError> {
+    let started = std::time::Instant::now();
+    let reply = crate::shader_translate::handle_request(payload);
+    write_frame(stream, KIND_SHADER_TRANSLATE_REPLY, &reply)?;
+    tracing::debug!(
+        ms = started.elapsed().as_millis() as u64,
+        reply = reply.len(),
+        "shader translated offload=host"
+    );
+    Ok(1)
+}
+
+/// Serves one whole shader-translation session on `stream`: the authentication
+/// frame, then kind 12 frames (see [`serve_translate_frames`]).
+///
+/// The frame envelope and the loop are this module's, so a dedicated
+/// translation connection speaks exactly what a render session speaks and the
+/// guest needs no second transport. No device, window or session allocation is
+/// touched: a translation connection costs one thread.
+pub fn serve_shader_session(stream: TcpStream, secret: &HostSecret) -> Result<u64, HostError> {
+    let mut stream = stream;
+    stream.set_nodelay(true)?;
+    stream.set_read_timeout(Some(DEFAULT_IO_TIMEOUT))?;
+    stream.set_write_timeout(Some(DEFAULT_IO_TIMEOUT))?;
+    let Some(header) = read_header(&mut stream)? else {
+        return Err(HostError::Protocol(
+            "connection closed before authentication",
+        ));
+    };
+    let (kind, payload) = read_payload(&mut stream, header)?;
+    if kind != KIND_AUTH || payload.len() != SECRET_LEN || !secret.matches(&payload) {
+        let _ = write_frame(&mut stream, KIND_ACK, &[1]);
+        return Err(HostError::Unauthenticated);
+    }
+    write_frame(&mut stream, KIND_ACK, &[0])?;
+    serve_translate_frames(&mut stream, None, DEFAULT_IO_TIMEOUT, || true)
 }
 
 /// Guest-side fire-and-forget transport for the loopback host session.
@@ -6827,6 +6950,124 @@ mod tests {
     const ALLOCATION_ID: u64 = 1;
     const BYTES: usize = 65_536;
     const PIPELINE_ID: u64 = 7;
+
+    /// One transport envelope on a test peer.
+    fn send(stream: &mut TcpStream, kind: u8, payload: &[u8]) {
+        use std::io::Write as _;
+        let mut frame = vec![kind];
+        frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        frame.extend_from_slice(payload);
+        stream.write_all(&frame).expect("a complete frame");
+        stream.flush().expect("flushed");
+    }
+
+    /// One transport envelope from a test peer, through the host's own reader.
+    fn receive(stream: &mut TcpStream) -> (u8, Vec<u8>) {
+        let header = read_header(stream).expect("an envelope").expect("a frame");
+        read_payload(stream, header).expect("a payload")
+    }
+
+    /// Cycle 61: a translation session answers kind 12 frames on one
+    /// authenticated connection and stays open across refusals, so a container
+    /// that does not translate does not cost the guest its connection.
+    #[test]
+    fn a_translation_session_answers_its_own_kind_and_keeps_the_session() {
+        let secret = HostSecret::new([7u8; SECRET_LEN]);
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let address = listener.local_addr().expect("address");
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept");
+            serve_shader_session(stream, &secret)
+        });
+        let mut stream = TcpStream::connect(address).expect("connect");
+        send(&mut stream, KIND_AUTH, &[7u8; SECRET_LEN]);
+        assert_eq!(receive(&mut stream), (KIND_ACK, vec![0]));
+
+        let options = victory_shader::emit::Options::default();
+        let request = crate::shader_translate::encode_standalone_request(
+            b"not a console container",
+            &options,
+        )
+        .expect("encodes");
+        for _ in 0..2 {
+            send(&mut stream, KIND_SHADER_TRANSLATE, &request);
+            let (kind, reply) = receive(&mut stream);
+            assert_eq!(kind, KIND_SHADER_TRANSLATE_REPLY);
+            assert!(matches!(
+                crate::shader_translate::decode_reply(&reply),
+                Ok(crate::shader_translate::Reply::Refused(_))
+            ));
+        }
+        drop(stream);
+        assert_eq!(server.join().expect("the session thread").expect("served"), 2);
+    }
+
+    /// The secret is still the only way in: a translation connection with the
+    /// wrong secret is refused before any frame is translated.
+    #[test]
+    fn a_translation_session_without_the_secret_is_refused() {
+        let secret = HostSecret::new([7u8; SECRET_LEN]);
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let address = listener.local_addr().expect("address");
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept");
+            serve_shader_session(stream, &secret)
+        });
+        let mut stream = TcpStream::connect(address).expect("connect");
+        send(&mut stream, KIND_AUTH, &[9u8; SECRET_LEN]);
+        assert_eq!(receive(&mut stream), (KIND_ACK, vec![1]));
+        assert!(server.join().expect("the session thread").is_err());
+    }
+
+    /// The production wiring: a kind 12 frame on an ordinary authenticated
+    /// session is served by the same loop and counted in the session summary,
+    /// and the connection then carries only translations.
+    #[test]
+    fn a_session_serves_a_kind_12_translation_and_reports_it() {
+        let dir = TestDir::new();
+        let server = start(host(&dir, StubExecutor::new(4096)));
+        let mut client = connect(&server);
+        authenticate(&mut client);
+        let request = crate::shader_translate::encode_standalone_request(
+            b"not a console container",
+            &victory_shader::emit::Options::default(),
+        )
+        .expect("encodes");
+        write_frame(&mut client, KIND_SHADER_TRANSLATE, &request).expect("send translation");
+        let (kind, reply) = read_frame(&mut client)
+            .expect("read translation reply")
+            .expect("translation reply frame");
+        assert_eq!(kind, KIND_SHADER_TRANSLATE_REPLY);
+        assert!(matches!(
+            crate::shader_translate::decode_reply(&reply),
+            Ok(crate::shader_translate::Reply::Refused(_))
+        ));
+        drop(client);
+        let (result, _host) = server.handle.join().expect("the session thread");
+        assert_eq!(result.expect("a clean session").shader_translations, 1);
+    }
+
+    /// A translation session is not a submission channel: any other kind closes
+    /// it rather than being decoded out of place.
+    #[test]
+    fn a_foreign_kind_closes_a_translation_session() {
+        let secret = HostSecret::new([7u8; SECRET_LEN]);
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let address = listener.local_addr().expect("address");
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept");
+            serve_shader_session(stream, &secret)
+        });
+        let mut stream = TcpStream::connect(address).expect("connect");
+        send(&mut stream, KIND_AUTH, &[7u8; SECRET_LEN]);
+        assert_eq!(receive(&mut stream), (KIND_ACK, vec![0]));
+        send(&mut stream, KIND_REGISTER, &[0u8; REGISTER_PAYLOAD_LEN]);
+        drop(stream);
+        assert!(matches!(
+            server.join().expect("the session thread"),
+            Err(HostError::Protocol(_))
+        ));
+    }
 
     #[test]
     fn a_guest_vertex_layout_is_found_only_at_the_trailing_section() {
@@ -7922,6 +8163,7 @@ mod tests {
                 submissions: 1,
                 allocations: 1,
                 bytes_mapped: BYTES as u64,
+                shader_translations: 0,
             }
         );
         assert_eq!(host.executor.state().submissions, vec![request]);
@@ -8165,6 +8407,7 @@ mod tests {
                 submissions: 2,
                 allocations: 1,
                 bytes_mapped: BYTES as u64,
+                shader_translations: 0,
             }
         );
         assert_eq!(host.next_sequence, 3, "one sequence per submission");
@@ -8389,6 +8632,7 @@ mod tests {
                 submissions: 1,
                 allocations: 1,
                 bytes_mapped: BYTES as u64,
+                shader_translations: 0,
             }
         );
         assert_eq!(
@@ -8890,6 +9134,7 @@ mod tests {
                 submissions: 0,
                 allocations: 0,
                 bytes_mapped: 0,
+                shader_translations: 0,
             }
         );
     }
@@ -9292,6 +9537,7 @@ mod tests {
                 submissions: 2,
                 allocations: 1,
                 bytes_mapped: BYTES as u64,
+                shader_translations: 0,
             }
         );
         let state = host.executor.state();
