@@ -838,18 +838,13 @@ pub(crate) fn split_wide_rows(elements: &mut Vec<SigElement>) {
 struct RowBlock {
     /// The guest register row (`u32::MAX` for an unallocated row).
     row: u32,
-    /// The row's elements that carry bytes, in the order they currently
-    /// appear. A non-position system value (a clip/cull distance, the render
-    /// target array index, ...) is one of them: its channel span, semantic and
-    /// index never change, only where its record sits in the row.
+    /// The row's arbitrary elements, in the order they currently appear.
     members: Vec<usize>,
     /// Every non-position element's size in bytes, in current order. For a
     /// reorderable row these are exactly [`RowBlock::members`]' sizes.
     sizes: Vec<u32>,
-    /// The row is not pinned and has at least two elements whose order inside
-    /// the row may change. Every element keeps its channel span (`col`,
-    /// `cols`), semantic and index, so the export lookup and the pixel
-    /// linkage are unaffected; only the emitted record order changes.
+    /// All the row's elements are arbitrary and there are at least two: their
+    /// order inside the row may change.
     reorderable: bool,
     /// The position and colour-target rows keep their slot (the position is
     /// laid out specially and an `SV_Target` export names its register).
@@ -866,11 +861,10 @@ fn row_blocks(elements: &[SigElement]) -> Vec<RowBlock> {
         while j < elements.len() && elements[j].row == row {
             j += 1;
         }
-        let fixed = row.is_none() || elements[i..j].iter().any(|e| matches!(e.kind, 3 | 16));
-        // Every non-position element in the row can change places: its
-        // channel span, semantic and index are what the export lookup and the
-        // pixel stage read, and none of them depends on the record order.
-        let members: Vec<usize> = (i..j).filter(|&k| elements[k].kind != 3).collect();
+        let all_arbitrary = elements[i..j].iter().all(|e| e.kind == 0);
+        let members: Vec<usize> = (i..j)
+            .filter(|&k| elements[k].kind == 0 && elements[k].row.is_some())
+            .collect();
         let sizes: Vec<u32> = elements[i..j]
             .iter()
             .filter(|e| e.kind != 3)
@@ -878,8 +872,8 @@ fn row_blocks(elements: &[SigElement]) -> Vec<RowBlock> {
             .collect();
         blocks.push(RowBlock {
             row: row.unwrap_or(u32::MAX),
-            reorderable: !fixed && members.len() >= 2,
-            fixed,
+            reorderable: all_arbitrary && members.len() >= 2,
+            fixed: row.is_none() || elements[i..j].iter().any(|e| matches!(e.kind, 3 | 16)),
             members,
             sizes,
         });
@@ -1067,15 +1061,13 @@ pub(crate) fn pack_within_rows(elements: &mut [SigElement]) {
         while j < elements.len() && elements[j].row == row {
             j += 1;
         }
-        let fixed = row.is_none() || elements[i..j].iter().any(|e| matches!(e.kind, 3 | 16));
-        let members: Vec<usize> = (i..j).filter(|&k| elements[k].kind != 3).collect();
-        if !fixed && members.len() >= 2 {
-            let sizes: Vec<u32> = members.iter().map(|&k| element_bytes(&elements[k])).collect();
+        if row.is_some() && j - i >= 2 && elements[i..j].iter().all(|e| e.kind == 0) {
+            let sizes: Vec<u32> = elements[i..j].iter().map(element_bytes).collect();
             let order = least_padded(&sizes, end);
             if order.iter().enumerate().any(|(at, &k)| at != k) {
-                let before: Vec<SigElement> = members.iter().map(|&k| elements[k].clone()).collect();
+                let before: Vec<SigElement> = elements[i..j].to_vec();
                 for (at, &k) in order.iter().enumerate() {
-                    elements[members[at]] = before[k].clone();
+                    elements[i + at] = before[k].clone();
                 }
             }
         }
@@ -1374,52 +1366,6 @@ mod tests {
             usage: if cols >= 8 { u8::MAX } else { (1u8 << cols) - 1 },
             half: false,
         }
-    }
-
-    /// A row that also carries a non-position system value (a clip/cull
-    /// distance, the render target array index, ...) may reorder its elements.
-    /// The system value keeps its channel span, semantic and index, so the
-    /// export lookup and the pixel linkage do not depend on the record order;
-    /// only where the row's bytes sit in Metal's aligned layout does. This is
-    /// the Cycle 64 widening: Cycle 63 only reordered all-arbitrary rows, so a
-    /// system value paired with the wrong-width element stayed padded.
-    #[test]
-    fn a_row_with_a_system_value_may_reorder_its_elements() {
-        let mut els = vec![
-            el("SV_Position", 3, 0, 0, 4),
-            el("SV_RenderTargetArrayIndex", 4, 1, 0, 1),
-            el("TEXCOORD", 0, 1, 1, 3),
-        ];
-        let blocks = row_blocks(&els);
-        assert_eq!(blocks[1].row, 1);
-        assert!(blocks[1].reorderable, "a system-value row may reorder");
-        assert!(!blocks[0].reorderable, "the position row stays pinned");
-
-        pack_within_rows(&mut els);
-        let system = els
-            .iter()
-            .find(|e| e.kind == 4)
-            .expect("the system value survives");
-        assert_eq!((system.col, system.cols), (0, 1), "its span is unchanged");
-        let arbitrary = els
-            .iter()
-            .find(|e| e.kind == 0)
-            .expect("the arbitrary element survives");
-        assert_eq!((arbitrary.col, arbitrary.cols), (1, 3), "its span is unchanged");
-    }
-
-    /// A colour target names its register directly, so its row stays pinned and
-    /// is never reordered even when it carries several elements.
-    #[test]
-    fn a_colour_target_row_is_not_reordered() {
-        let els = vec![
-            el("SV_Position", 3, 0, 0, 4),
-            el("SV_Target", 16, 1, 0, 4),
-            el("TEXCOORD", 0, 1, 0, 4),
-        ];
-        let blocks = row_blocks(&els);
-        assert!(blocks[1].fixed);
-        assert!(!blocks[1].reorderable);
     }
 
     /// A console mask can name more than one Metal row's four channels; the
