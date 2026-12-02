@@ -71,7 +71,12 @@ find_tool() {
 DXC_DIR="${DXC_DIR:-$(dirname "$(find_tool toolchains/dxc/bin/x64/dxc.exe 2>/dev/null || echo /nonexistent/dxc.exe)")}"
 DXC_EXE="$DXC_DIR/dxc.exe"
 IRCONV="$ROOT/target/x86_64-apple-darwin/debug/victory-irconverter"
-HOST_BIN="$ROOT/target/aarch64-apple-darwin/debug/victory_metal_host"
+HOST_PROFILE="${VICTORY_HOST_PROFILE:-diag}"
+case "$HOST_PROFILE" in
+    dev|debug) HOST_PROFILE=dev; HOST_DIR=debug ;;
+    *) HOST_DIR="$HOST_PROFILE" ;;
+esac
+HOST_BIN="$ROOT/target/aarch64-apple-darwin/$HOST_DIR/victory_metal_host"
 CONV="${VICTORY_METAL_IRCONVERTER:-$HOME/Library/Caches/victory-macos/target/wine-cx/lib/external/D3DMetal.framework/Versions/A/Resources/libmetalirconverter.dylib}"
 
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/victory-live-gate.XXXXXXXX")"
@@ -140,7 +145,7 @@ fi
 
 # --- Build the ARM64 daemon and the x86_64 converter worker ----------------
 echo "Building the ARM64 victory-metal-host daemon..."
-victory_hygiene_run cargo build --locked --quiet -p victory-metal --target aarch64-apple-darwin --bin victory_metal_host \
+victory_hygiene_run cargo build --locked --quiet --profile "$HOST_PROFILE" -p victory-metal --target aarch64-apple-darwin --bin victory_metal_host \
     || fail_setup "the ARM64 host daemon did not build"
 [ -x "$HOST_BIN" ] || fail_setup "missing $HOST_BIN"
 echo "Building the x86_64 victory-irconverter worker..."

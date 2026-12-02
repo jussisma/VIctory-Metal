@@ -79,7 +79,12 @@ GUEST_EXE="$WORK/aaa-guest.exe"
 TELEMETRY="$WORK/telemetry.json"
 FRAMES_CSV="$SHARE/frames.v1.csv"
 GUEST_REPORT="$SHARE/guest.v1.txt"
-HOST_BIN="$ROOT/target/aarch64-apple-darwin/debug/victory_metal_host"
+HOST_PROFILE="${VICTORY_HOST_PROFILE:-diag}"
+case "$HOST_PROFILE" in
+    dev|debug) HOST_PROFILE=dev; HOST_DIR=debug ;;
+    *) HOST_DIR="$HOST_PROFILE" ;;
+esac
+HOST_BIN="$ROOT/target/aarch64-apple-darwin/$HOST_DIR/victory_metal_host"
 HOST_PID=""
 GUEST_PID=""
 PORT=""
@@ -131,7 +136,7 @@ command -v "$MINGW_CC" >/dev/null 2>&1 || fail_setup "missing $MINGW_CC"
 
 # --- Build the ARM64 daemon and the Win64 guest ----------------------------
 echo "Building the ARM64 victory-metal-host daemon..."
-victory_hygiene_run cargo build --locked --quiet -p victory-metal --target aarch64-apple-darwin --bin victory_metal_host \
+victory_hygiene_run cargo build --locked --quiet --profile "$HOST_PROFILE" -p victory-metal --target aarch64-apple-darwin --bin victory_metal_host \
     || fail_setup "the ARM64 host daemon did not build"
 [ -x "$HOST_BIN" ] || fail_setup "missing $HOST_BIN"
 

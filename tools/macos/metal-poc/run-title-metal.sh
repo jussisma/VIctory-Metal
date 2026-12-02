@@ -842,11 +842,16 @@ case "$TARGET_DIR" in
     /*) ;;
     *) TARGET_DIR="$ROOT/$TARGET_DIR" ;;
 esac
-HOST_BIN="$TARGET_DIR/aarch64-apple-darwin/debug/victory_metal_host"
+HOST_PROFILE="${VICTORY_HOST_PROFILE:-diag}"
+case "$HOST_PROFILE" in
+    dev|debug) HOST_PROFILE=dev; HOST_DIR=debug ;;
+    *) HOST_DIR="$HOST_PROFILE" ;;
+esac
+HOST_BIN="$TARGET_DIR/aarch64-apple-darwin/$HOST_DIR/victory_metal_host"
 
 if [ "$BACKEND" = metal ] && [ ! -x "$HOST_BIN" ]; then
-    echo "run-title-metal.sh: building the ARM64 victory_metal_host (missing $HOST_BIN)..."
-    if ! victory_hygiene_run cargo build --locked -p victory-metal --target aarch64-apple-darwin --bin victory_metal_host; then
+    echo "run-title-metal.sh: building the ARM64 victory_metal_host (missing $HOST_BIN, profile $HOST_PROFILE)..."
+    if ! victory_hygiene_run cargo build --locked --profile "$HOST_PROFILE" -p victory-metal --target aarch64-apple-darwin --bin victory_metal_host; then
         fail_setup "the ARM64 host daemon did not build"
     fi
 fi

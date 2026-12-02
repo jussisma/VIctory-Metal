@@ -86,11 +86,11 @@ pass() {
 TARGET="$BASE/target"
 export CARGO_TARGET_DIR="$TARGET"
 mkdir -p "$TARGET/x86_64-pc-windows-gnullvm/diag" \
-    "$TARGET/aarch64-apple-darwin/debug" \
+    "$TARGET/aarch64-apple-darwin/diag" \
     "$TARGET/x86_64-apple-darwin/debug"
 for stub_bin in \
     "$TARGET/x86_64-pc-windows-gnullvm/diag/victory.exe" \
-    "$TARGET/aarch64-apple-darwin/debug/victory_metal_host" \
+    "$TARGET/aarch64-apple-darwin/diag/victory_metal_host" \
     "$TARGET/x86_64-apple-darwin/debug/victory-irconverter"; do
     printf '#!/bin/sh\nexit 0\n' >"$stub_bin"
     chmod +x "$stub_bin"
@@ -421,7 +421,7 @@ printf '#!/bin/sh\nexit 0\n' >"$WORKER_STUB"
 chmod +x "$WORKER_STUB"
 : >"$CONV_STUB"
 
-cat >"$TARGET/aarch64-apple-darwin/debug/victory_metal_host" <<EOS
+cat >"$TARGET/aarch64-apple-darwin/diag/victory_metal_host" <<EOS
 #!/bin/sh
 # Recording stand-in for victory_metal_host: captures the ADR-038 converter
 # environment, writes minimal clean telemetry and reports ready.
@@ -444,7 +444,7 @@ fi
 echo 'victory-metal-host: ready port=1'
 exit 0
 EOS
-chmod +x "$TARGET/aarch64-apple-darwin/debug/victory_metal_host"
+chmod +x "$TARGET/aarch64-apple-darwin/diag/victory_metal_host"
 
 cat >"$BASE/wine-record-env.sh" <<EOS
 #!/bin/sh

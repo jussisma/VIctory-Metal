@@ -102,7 +102,20 @@ case "$TARGET_DIR" in
     *) TARGET_DIR="$ROOT/$TARGET_DIR" ;;
 esac
 APP="$TARGET_DIR/x86_64-pc-windows-gnullvm/diag/victory.exe"
-HOST_BIN="$TARGET_DIR/aarch64-apple-darwin/debug/victory_metal_host"
+# Cycle 61: the ARM64 host runs the host-side pipeline path itself -- the
+# victory-shader container translation, the pipeline registry and the Metal
+# object creation. An unoptimized `dev` build makes the container translator
+# 10-20x slower on the same silicon, which turns a heavy bind into a 3 s stall
+# and trips the title watchdog, so the host is built with the optimized `diag`
+# profile (`opt-level` 3, thin LTO) unless the caller asks otherwise.
+# `VICTORY_HOST_PROFILE=dev` keeps the fast-to-build debug binary available.
+HOST_PROFILE="${VICTORY_HOST_PROFILE:-diag}"
+case "$HOST_PROFILE" in
+    dev|debug) HOST_PROFILE=dev; HOST_DIR=debug ;;
+    *) HOST_DIR="$HOST_PROFILE" ;;
+esac
+export VICTORY_HOST_PROFILE="$HOST_PROFILE"
+HOST_BIN="$TARGET_DIR/aarch64-apple-darwin/$HOST_DIR/victory_metal_host"
 IRCONV_BIN="$TARGET_DIR/x86_64-apple-darwin/debug/victory-irconverter"
 # The x86_64 converter and its library are macOS build artifacts, not title
 # content. The ARM64 host owns the Rosetta pool (ADR-038), so pass both paths
@@ -597,8 +610,8 @@ prepare_builds() {
         cargo build --locked --profile diag --target x86_64-pc-windows-gnullvm \
         -p victory --features diagnostics || exit 3
     build_one "ARM64 victory_metal_host" "$HOST_BIN" \
-        cargo build --locked -p victory-metal --target aarch64-apple-darwin \
-        --bin victory_metal_host || exit 3
+        cargo build --locked --profile "$HOST_PROFILE" -p victory-metal \
+        --target aarch64-apple-darwin --bin victory_metal_host || exit 3
     build_one "x86_64 victory-irconverter" "$IRCONV_BIN" \
         cargo build --locked -p victory-metal --target x86_64-apple-darwin \
         --bin victory-irconverter || exit 3
