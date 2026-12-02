@@ -1628,11 +1628,55 @@ fn last_registered_allocation() -> u64 {
 /// so it does not need the endpoint environment once the session is live.
 #[cfg(any(windows, test, target_os = "macos"))]
 fn session_allocation_registered(allocation_id: u64) -> bool {
+    #[cfg(target_os = "macos")]
+    if let Some(registered) = bench_registered(allocation_id) {
+        // Benchmark seam: an aarch64 test has no transport, so this stands in
+        // for the live client's per-session registration set (a lock plus a
+        // hash lookup on Windows). Production builds do not compile this.
+        return registered;
+    }
     let queue = native_queue();
     queue
         .sink()
         .client()
         .is_some_and(|client| client.allocation_registered(allocation_id))
+}
+
+/// Bench seam (aarch64 macOS builds only): ids a synthetic session has
+/// registered.
+#[cfg(target_os = "macos")]
+thread_local! {
+    static BENCH_REGISTERED: std::cell::RefCell<Option<std::collections::HashSet<u64>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The benchmark's answer for `allocation_id`, or `None` when no synthetic
+/// session is installed (the live client then answers).
+#[cfg(target_os = "macos")]
+fn bench_registered(allocation_id: u64) -> Option<bool> {
+    BENCH_REGISTERED.with(|ids| {
+        ids.borrow()
+            .as_ref()
+            .map(|ids| ids.contains(&allocation_id))
+    })
+}
+
+/// Install the benchmark's synthetic session registrations (macOS tests).
+///
+/// This exists so the aarch64 cost harness can measure the guest wrapper
+/// without a live transport: `register_allocation_entry` then takes its
+/// already-registered early return, exactly as it does for a live session.
+#[cfg(target_os = "macos")]
+pub fn bench_install_registered(ids: impl IntoIterator<Item = u64>) {
+    BENCH_REGISTERED.with(|registered| {
+        *registered.borrow_mut() = Some(ids.into_iter().collect());
+    });
+}
+
+/// Remove the benchmark's synthetic session registrations (macOS tests).
+#[cfg(target_os = "macos")]
+pub fn bench_clear_registered() {
+    BENCH_REGISTERED.with(|registered| *registered.borrow_mut() = None);
 }
 
 /// The named error for an id whose share file the scan did not find.
@@ -1712,6 +1756,21 @@ pub struct GuestWindow {
     pub offset: u64,
     /// The operation's exact byte length.
     pub length: u64,
+}
+
+#[cfg(any(windows, test, target_os = "macos"))]
+impl GuestWindow {
+    /// A zero window, for a caller's fixed-size output array.
+    pub const EMPTY: Self = Self {
+        range: GuestRange {
+            allocation_id: 0,
+            generation: 0,
+            byte_offset: 0,
+            size: 0,
+        },
+        offset: 0,
+        length: 0,
+    };
 }
 
 /// The exact in-allocation byte offset of `address` inside `range`.
@@ -2011,6 +2070,202 @@ fn resolve_guest_buffer(
         })?;
     checked_guest_range(&range)?;
     Ok(range)
+}
+
+/// Slots in the per-thread guest-window cache.
+///
+/// The live stream rebinds a small working set of argument, count and
+/// descriptor buffers; a direct-mapped table this size removes the resolver
+/// call from every repeat while staying bounded (no per-op allocation).
+#[cfg(any(windows, test, target_os = "macos"))]
+const WINDOW_CACHE_SLOTS: usize = 512;
+
+/// One cached resolution: the page-aligned window key (`page`, `pages`) and the
+/// share range it resolved to.
+#[cfg(any(windows, test, target_os = "macos"))]
+#[derive(Clone, Copy)]
+struct WindowCacheEntry {
+    page: u64,
+    pages: u64,
+    range: GuestRange,
+}
+
+#[cfg(any(windows, test, target_os = "macos"))]
+thread_local! {
+    /// The per-thread window cache and the resolver generation it was built
+    /// under. A changed resolver (or a remapped title page, which bumps the
+    /// same generation) clears it.
+    static WINDOW_CACHE: std::cell::RefCell<Option<(u64, Box<[Option<WindowCacheEntry>]>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The window key of `[address, address + len)`: its first page and how many
+/// pages it spans. Two calls with the same key name the same backing window,
+/// whatever the in-page byte or the exact length.
+#[cfg(any(windows, test, target_os = "macos"))]
+#[inline]
+fn window_key(address: u64, len: u64) -> (u64, u64) {
+    let page = address / crate::native_metal::bindings::PAGE;
+    let within = address % crate::native_metal::bindings::PAGE;
+    let pages = within
+        .saturating_add(len)
+        .div_ceil(crate::native_metal::bindings::PAGE)
+        .max(1);
+    (page, pages)
+}
+
+/// Resolves one window, reusing a cached resolution for the same page span.
+///
+/// A refusal is never cached: a range that names no backing stays a named
+/// error on every call. A hit costs one hash of the key and a compare.
+#[cfg(any(windows, test, target_os = "macos"))]
+pub fn resolve_guest_window_cached(
+    resolver: &dyn GuestRangeResolver,
+    address: u64,
+    len: u64,
+) -> Result<GuestWindow, BufferRegistrationError> {
+    if address == 0 || len == 0 {
+        // Keep the same named refusals as the uncached path.
+        return resolve_guest_window(resolver, address, len);
+    }
+    let (page, pages) = window_key(address, len);
+    let generation = crate::native_metal::bindings::resolver_generation();
+    let index = (page.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ pages.rotate_left(29))
+        as usize
+        % WINDOW_CACHE_SLOTS;
+    let hit = WINDOW_CACHE.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let (cached_generation, entries) = slot
+            .get_or_insert_with(|| {
+                (
+                    generation,
+                    vec![None; WINDOW_CACHE_SLOTS].into_boxed_slice(),
+                )
+            });
+        if *cached_generation != generation {
+            *cached_generation = generation;
+            entries.fill(None);
+        }
+        entries[index]
+            .filter(|entry| entry.page == page && entry.pages == pages)
+            .map(|entry| entry.range)
+    });
+    let range = match hit {
+        Some(range) => range,
+        None => {
+            let range = resolve_guest_buffer(resolver, address, len)?;
+            WINDOW_CACHE.with(|cell| {
+                if let Some((_, entries)) = cell.borrow_mut().as_mut() {
+                    entries[index] = Some(WindowCacheEntry {
+                        page,
+                        pages,
+                        range,
+                    });
+                }
+            });
+            range
+        }
+    };
+    let offset = window_offset(&range, address).ok_or(BufferRegistrationError::InvalidBinding {
+        address,
+        len,
+        reason: "the guest window offset overflows",
+    })?;
+    Ok(GuestWindow {
+        range,
+        offset,
+        length: len,
+    })
+}
+
+/// Slots in the per-thread allocation-registration cache (a power of two).
+#[cfg(any(windows, test, target_os = "macos"))]
+const REGISTERED_CACHE_SLOTS: usize = 1024;
+
+#[cfg(any(windows, test, target_os = "macos"))]
+thread_local! {
+    /// Allocation ids [`register_allocation_cached`] already registered,
+    /// direct-mapped: slot `id & (SLOTS - 1)` holds the last accepted id that
+    /// hashed there (0 means empty; ids are never zero).
+    ///
+    /// A hit is equivalent to [`register_allocation_entry`]'s own
+    /// `session_allocation_registered` early return: the host's registry only
+    /// grows, so an id once accepted stays accepted. A different id that maps
+    /// to the same slot is a miss and re-registers (idempotent); a refusal is
+    /// never cached.
+    static REGISTERED_CACHE: std::cell::RefCell<[u64; REGISTERED_CACHE_SLOTS]> =
+        const { std::cell::RefCell::new([0; REGISTERED_CACHE_SLOTS]) };
+}
+
+/// Makes sure the host has `allocation_id`, without the client round trip on a
+/// repeat.
+///
+/// The first registration of an id goes through
+/// [`register_allocation_entry`] unchanged (ordering, share-directory discovery
+/// and named refusals are all its own). Later calls are one thread-local array
+/// read and compare, with no hash and no allocation.
+#[cfg(any(windows, test, target_os = "macos"))]
+pub fn register_allocation_cached(
+    allocation_id: u64,
+) -> Result<(), BufferRegistrationError> {
+    if allocation_id == 0 {
+        return register_allocation_entry(allocation_id);
+    }
+    let slot = (allocation_id as usize) & (REGISTERED_CACHE_SLOTS - 1);
+    let known = REGISTERED_CACHE.with(|cache| cache.borrow()[slot] == allocation_id);
+    if known {
+        return Ok(());
+    }
+    register_allocation_entry(allocation_id)?;
+    REGISTERED_CACHE.with(|cache| cache.borrow_mut()[slot] = allocation_id);
+    Ok(())
+}
+
+/// Resolves and registers up to `out.len()` guest windows, without allocating.
+///
+/// [`register_guest_windows`]'s contract, but the caller supplies the output
+/// buffer and the pass runs through [`resolve_guest_window_cached`] and
+/// [`register_allocation_cached`]. Registration still happens ascending by
+/// allocation id: a new allocation must reach the host before a command names
+/// it. Returns how many windows were written.
+#[cfg(any(windows, test, target_os = "macos"))]
+pub fn register_guest_windows_into(
+    resolver: &dyn GuestRangeResolver,
+    ranges: &[(u64, u64)],
+    out: &mut [GuestWindow],
+) -> Result<usize, BufferRegistrationError> {
+    if ranges.is_empty() {
+        return Ok(0);
+    }
+    if ranges.len() > out.len() {
+        return Err(BufferRegistrationError::InvalidBinding {
+            address: 0,
+            len: 0,
+            reason: "the caller's window buffer is too small",
+        });
+    }
+    for (index, &(address, len)) in ranges.iter().enumerate() {
+        out[index] = resolve_guest_window_cached(resolver, address, len)?;
+    }
+    // Ascending by allocation id, in a fixed small order array: the caller
+    // never passes more windows than the wire binds (two for indirect).
+    let mut order = [0usize; 4];
+    let count = ranges.len();
+    debug_assert!(count <= order.len(), "callers pass at most four windows");
+    for (index, slot) in order.iter_mut().enumerate().take(count) {
+        *slot = index;
+    }
+    for i in 1..count {
+        let mut j = i;
+        while j > 0 && out[order[j - 1]].range.allocation_id > out[order[j]].range.allocation_id {
+            order.swap(j - 1, j);
+            j -= 1;
+        }
+    }
+    for &index in order.iter().take(count) {
+        register_allocation_cached(out[index].range.allocation_id)?;
+    }
+    Ok(count)
 }
 
 /// Rejects a range no kind 2 registration can name.

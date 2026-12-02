@@ -126,7 +126,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use crate::native_metal::bindings::{
-    ConstantsSlot, RootArgument, RootArgumentError, RootArgumentKind, MAX_ROOT_ARGUMENTS,
+    ConstantsSlot, DescriptorEntry, RootArgument, RootArgumentError, RootArgumentKind,
+    MAX_ROOT_ARGUMENTS,
 };
 use victory_metal::wire::{
     BufferBinding, Dispatch3d, DispatchMesh, ListIdentity, Reply, ReplyStatus, ResourceBarrier,
@@ -1893,6 +1894,18 @@ pub struct MetalProducer {
     packed_constants: [Option<PackedConstants>; 2],
     /// Bumped by every mutation that can change a packed constants block.
     packed_constants_epoch: [u64; 2],
+    /// Bumped by every mutation that can create a translated-table request
+    /// (a stage's user data, a root table bind, a table's own entries).
+    ///
+    /// `Graph == 0`, `Compute == 1`. The list wrappers publish a stage's
+    /// translated table entries only when this differs from
+    /// [`Self::translated_tables_published`]: the common operation pays one
+    /// integer compare instead of a producer lock, a `BTreeMap` build and a
+    /// `Vec` allocation in `translated_table_requests`.
+    translated_table_epoch: [u64; 2],
+    /// The epoch last published, per stage. See
+    /// [`Self::translated_table_epoch`].
+    translated_tables_published: [u64; 2],
     /// Debug builds only: force the general (pre-Cycle-65) constants encoder.
     ///
     /// The 25,000-op stream identity test sets this on a second producer so it
@@ -1947,6 +1960,8 @@ impl MetalProducer {
             part: 0,
             packed_constants: [None, None],
             packed_constants_epoch: [0, 0],
+            translated_table_epoch: [0, 0],
+            translated_tables_published: [0, 0],
             #[cfg(debug_assertions)]
             reference_constants: false,
         })
@@ -2440,6 +2455,7 @@ impl MetalProducer {
             }
             RootSignatureStage::Compute => self.compute.stage_user_data = Some(stages),
         }
+        self.note_translated_tables_changed(domain);
     }
 
     #[cfg(any(windows, test))]
@@ -2470,6 +2486,7 @@ impl MetalProducer {
         );
         self.translated_table_entries_mut(domain)
             .retain(|(root, _), _| *root != slot);
+        self.note_translated_tables_changed(domain);
     }
 
     #[cfg(windows)]
@@ -2483,8 +2500,45 @@ impl MetalProducer {
         }
     }
 
+    /// The index [`Self::translated_table_epoch`] keeps a stage at.
+    const fn translated_epoch_index(domain: RootSignatureStage) -> usize {
+        match domain {
+            RootSignatureStage::Graphics => 0,
+            RootSignatureStage::Compute => 1,
+        }
+    }
+
+    /// Bumps the translated-table epoch of `domain`.
+    ///
+    /// Called by every mutation whose result `translated_table_requests` can
+    /// newly report. Publishing entries (the `extra` map) never bumps it: a
+    /// publish only removes requests, so an unchanged epoch means nothing new
+    /// to publish.
+    #[inline]
+    fn note_translated_tables_changed(&mut self, domain: RootSignatureStage) {
+        self.translated_table_epoch[Self::translated_epoch_index(domain)] += 1;
+    }
+
+    /// Whether `domain` has changed since its translated-table entries were
+    /// last published.
+    ///
+    /// One compare, no allocation, no lock: the wrapper's fast-path gate.
+    #[inline]
+    pub(crate) fn translated_tables_pending(&self, domain: RootSignatureStage) -> bool {
+        let index = Self::translated_epoch_index(domain);
+        self.translated_table_epoch[index] != self.translated_tables_published[index]
+    }
+
+    /// Records that `domain`'s translated-table entries are published up to its
+    /// current epoch.
+    #[inline]
+    pub(crate) fn note_translated_tables_published(&mut self, domain: RootSignatureStage) {
+        let index = Self::translated_epoch_index(domain);
+        self.translated_tables_published[index] = self.translated_table_epoch[index];
+    }
+
     /// Live descriptors beyond the first typed run, at offsets read by the active stages.
-    #[cfg(windows)]
+    #[cfg(any(windows, test, target_os = "macos"))]
     pub(crate) fn translated_table_requests(
         &self,
         domain: RootSignatureStage,
@@ -4225,6 +4279,7 @@ impl MetalProducer {
         self.compute
             .tables
             .insert((table.set, table.base_register), table);
+        self.note_translated_tables_changed(RootSignatureStage::Compute);
         Ok(())
     }
 
@@ -4332,6 +4387,7 @@ impl MetalProducer {
         let key = (table.set, table.base_register);
         self.graphics.tables.insert(key, table);
         self.dirty.tables.insert(key);
+        self.note_translated_tables_changed(RootSignatureStage::Graphics);
         Ok(())
     }
 
@@ -6152,6 +6208,45 @@ pub struct RecordedSubmission {
 ///
 /// `list.rs` creates one when `VICTORY_BACKEND=metal`; `Close` flushes into
 /// [`pending`](Self::take) and `Reset` starts the next generation. The
+/// How many root-table slots a list remembers for the repeated-bind fast path.
+pub(crate) const MAX_REMEMBERED_TABLE_SLOTS: usize = 64;
+
+/// The last descriptor table a list recorded, for the repeated-bind fast path.
+///
+/// A title rebinds the same root table on every draw: `Set*RootDescriptorTable`
+/// carries the same handle, slot, kind and enumerated entries thousands of
+/// times. The first bind resolves and pins the table (and the list keeps its
+/// pins until the queue retires the recording); a repeat with identical inputs
+/// and an unchanged resolver generation reuses the resolved wire table and only
+/// re-records the command, exactly as the base path recorded the same bytes.
+#[derive(Clone, Debug)]
+pub(crate) struct LastTableBind {
+    pub handle: u64,
+    pub slot: u16,
+    pub kind: DescriptorKind,
+    pub entries: Vec<DescriptorEntry>,
+    pub table: DescriptorTableV3,
+    pub resolver_generation: u64,
+}
+
+impl LastTableBind {
+    /// Whether this memo answers `handle`/`slot`/`kind` with `entries`.
+    #[inline]
+    pub fn matches(
+        &self,
+        handle: u64,
+        slot: u16,
+        kind: DescriptorKind,
+        entries: &[DescriptorEntry],
+    ) -> bool {
+        self.handle == handle
+            && self.slot == slot
+            && self.kind == kind
+            && self.entries == entries
+            && self.resolver_generation == crate::native_metal::bindings::resolver_generation()
+    }
+}
+
 /// queue/bridge task drains the pending submissions; this crate never opens
 /// a socket.
 #[derive(Debug)]
@@ -6172,6 +6267,9 @@ pub struct MetalList {
     named: BTreeSet<(&'static str, usize)>,
     /// The first dropped operation, for the per-close log line.
     first_drop: Option<&'static str>,
+    /// The last recorded descriptor table per stage (`Graphics == 0`,
+    /// `Compute == 1`) and root slot, for the repeated-bind fast path.
+    last_table_binds: [Vec<LastTableBind>; 2],
 }
 
 impl MetalList {
@@ -6188,7 +6286,36 @@ impl MetalList {
             dropped_kinds: [0; command_drop_census::KINDS],
             named: BTreeSet::new(),
             first_drop: None,
+            last_table_binds: [Vec::new(), Vec::new()],
         })
+    }
+
+    /// The last recorded descriptor table of `stage` (`0` graphics, `1`
+    /// compute) bound to root `slot`, if any.
+    #[inline]
+    pub(crate) fn last_table_bind(&self, stage: usize, slot: u16) -> Option<&LastTableBind> {
+        self.last_table_binds
+            .get(stage)?
+            .iter()
+            .find(|bind| bind.slot == slot)
+    }
+
+    /// Remembers the descriptor table a bind just recorded, per root slot.
+    ///
+    /// A title binds one table per root slot in a stable sequence, so keying
+    /// by slot makes the repeated bind of a draw hit. The list keeps at most
+    /// [`MAX_REMEMBERED_TABLE_SLOTS`] slots; a title with more falls back to
+    /// the descriptor-table cache for the rest.
+    #[inline]
+    pub(crate) fn set_last_table_bind(&mut self, stage: usize, bind: LastTableBind) {
+        let Some(binds) = self.last_table_binds.get_mut(stage) else {
+            return;
+        };
+        if let Some(existing) = binds.iter_mut().find(|known| known.slot == bind.slot) {
+            *existing = bind;
+        } else if binds.len() < MAX_REMEMBERED_TABLE_SLOTS {
+            binds.push(bind);
+        }
     }
 
     /// The producer calls record into.
@@ -6327,6 +6454,7 @@ impl MetalList {
         }
         self.pending.clear();
         self.failed = None;
+        self.last_table_binds = [Vec::new(), Vec::new()];
         let generation = self.generation.wrapping_add(1).max(1);
         self.generation = generation;
         self.producer = MetalProducer::new(self.list_id, generation)?;

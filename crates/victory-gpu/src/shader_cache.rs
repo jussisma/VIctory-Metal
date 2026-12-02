@@ -774,6 +774,10 @@ mod tests {
         }
     }
 
+    /// The marker `victory-shader`'s record encoder writes before the zero-stub
+    /// class section (its `record::ZERO_STUB_MAGIC`, private to that crate).
+    const ZERO_STUB_MAGIC: &[u8; 4] = b"ZSC1";
+
     /// The offset of the trailing class section in an encoded record.
     fn class_section_at(bytes: &[u8]) -> usize {
         bytes

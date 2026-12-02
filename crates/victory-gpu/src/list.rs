@@ -146,6 +146,19 @@ struct List {
     /// counted here, cleared by `Reset` and `Close`.
     #[cfg(windows)]
     metal_uploads: std::sync::atomic::AtomicU32,
+    /// Whether a stage's translated-table entries may have to be published
+    /// before the next command that can read them (`Graphics == 0`,
+    /// `Compute == 1`).
+    ///
+    /// Set by every call that can create a request (a stage's user data, a
+    /// root table bind) and cleared by a publish that ran to completion. It is
+    /// an atomic, so the draw, indirect and dispatch entries can skip
+    /// `publish_translated_table_entries` — a list lock, a `BTreeMap` build and
+    /// a `Vec` allocation — with one relaxed load when nothing changed. This is
+    /// the common case: a title binds a pipeline's tables once and then issues
+    /// thousands of draws and dispatches.
+    #[cfg(windows)]
+    translated_dirty: [std::sync::atomic::AtomicBool; 2],
 }
 const _: () = assert!(offset_of!(List, put) == 0x18);
 const _: () = assert!(offset_of!(List, pipeline_shadow) + 32 == 0x560);
@@ -236,17 +249,73 @@ pub(crate) fn with_metal(
         &mut crate::native_metal::producer::MetalProducer,
     ) -> Result<(), crate::native_metal::producer::ProducerError>,
 ) -> MetalRun {
-    if crate::backend::GpuBackend::from_env() != crate::backend::GpuBackend::Metal || this.is_null()
-    {
+    with_metal_core(this, |list| f(list.producer_mut()))
+}
+
+/// [`with_metal`] with the whole list record, for a call that also has to note
+/// a refusal the operation itself did not produce (a translated-table publish
+/// that failed before the command).
+///
+/// The list lock is taken exactly once. A closure that returns `Err` is noted
+/// here, at the point the refusal happens, so the opcode and the operation are
+/// still in the telemetry when the list records thousands of later calls.
+/// Diagnostics-only list-lock attribution.
+///
+/// The live Cycle 65 boot spent 0.12-0.36 ms in each list sub-bucket while the
+/// same operation costs hundreds of nanoseconds on native aarch64. A per-list
+/// mutex shared by the title's threads is one way that gap appears: the time
+/// attributed to one op can be another thread's hold. This separates the two
+/// so the next boot can name it instead of guessing.
+#[cfg(all(windows, feature = "diagnostics"))]
+mod lock_attribution {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    pub(super) static WAITS: AtomicU64 = AtomicU64::new(0);
+    pub(super) static WAIT_NS: AtomicU64 = AtomicU64::new(0);
+    pub(super) static HOLD_NS: AtomicU64 = AtomicU64::new(0);
+    /// One bounded log line every this many recorded operations.
+    const LOG_EVERY: u64 = 250_000;
+
+    /// Records one acquisition: time blocked on the lock, time holding it.
+    pub(super) fn note(wait_ns: u64, hold_ns: u64) {
+        WAIT_NS.fetch_add(wait_ns, Ordering::Relaxed);
+        HOLD_NS.fetch_add(hold_ns, Ordering::Relaxed);
+        let count = WAITS.fetch_add(1, Ordering::Relaxed) + 1;
+        if count % LOG_EVERY == 0 {
+            let waits = count;
+            let wait = WAIT_NS.load(Ordering::Relaxed) as f64 / waits as f64 / 1000.0;
+            let hold = HOLD_NS.load(Ordering::Relaxed) as f64 / waits as f64 / 1000.0;
+            tracing::info!(
+                ops = waits,
+                mean_wait_us = format!("{wait:.3}"),
+                mean_hold_us = format!("{hold:.3}"),
+                "c66 list lock attribution"
+            );
+        }
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn with_metal_core(
+    this: This,
+    f: impl FnOnce(&mut crate::native_metal::producer::MetalList) -> Result<(), crate::native_metal::producer::ProducerError>,
+) -> MetalRun {
+    // `from_env` is cached once per process in `backend.rs` (a `OnceLock`), so
+    // this is one load, never a getenv/parse on the record path.
+    if !crate::backend::metal_selected() || this.is_null() {
         return MetalRun::NotRun;
     }
     // SAFETY: the title passes one of our lists.
     let list = unsafe { &*this.cast::<List>() };
+    #[cfg(all(windows, feature = "diagnostics"))]
+    let entered = std::time::Instant::now();
     let mut metal = list.metal.lock().unwrap_or_else(|e| e.into_inner());
+    #[cfg(all(windows, feature = "diagnostics"))]
+    let locked = std::time::Instant::now();
     let Some(metal) = metal.as_mut() else {
         return MetalRun::NotRun;
     };
-    match f(metal.producer_mut()) {
+    let outcome = match f(metal) {
         Ok(()) => MetalRun::Forwarded,
         Err(error) => {
             // Record the refusal where it happens: `Close` returns the
@@ -259,7 +328,16 @@ pub(crate) fn with_metal(
             metal.note_error(error);
             MetalRun::Refused
         }
+    };
+    #[cfg(all(windows, feature = "diagnostics"))]
+    {
+        let done = std::time::Instant::now();
+        lock_attribution::note(
+            (locked - entered).as_nanos() as u64,
+            (done - locked).as_nanos() as u64,
+        );
     }
+    outcome
 }
 
 /// Whether `this` is a list the native backend records.
@@ -268,7 +346,68 @@ pub(crate) fn with_metal(
 /// and register before handing work to the producer.
 #[cfg(windows)]
 fn metal_list(this: This) -> bool {
-    crate::backend::GpuBackend::from_env() == crate::backend::GpuBackend::Metal && !this.is_null()
+    crate::backend::metal_selected() && !this.is_null()
+}
+
+/// The translated-table stage index (`Graphics == 0`, `Compute == 1`).
+#[cfg(windows)]
+#[inline]
+fn translated_stage(domain: crate::native_metal::producer::RootSignatureStage) -> usize {
+    match domain {
+        crate::native_metal::producer::RootSignatureStage::Graphics => 0,
+        crate::native_metal::producer::RootSignatureStage::Compute => 1,
+    }
+}
+
+/// Marks `domain`'s translated-table entries as possibly needing a publish.
+///
+/// Called by every path that changes `translated_table_requests`' inputs. One
+/// relaxed store; no lock (a list records from one thread at a time).
+#[cfg(windows)]
+#[inline]
+pub(crate) fn note_translated_dirty(
+    this: This,
+    domain: crate::native_metal::producer::RootSignatureStage,
+) {
+    if this.is_null() {
+        return;
+    }
+    // SAFETY: the title passes one of our lists.
+    let list = unsafe { &*this.cast::<List>() };
+    list.translated_dirty[translated_stage(domain)]
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether `domain`'s translated-table entries may need a publish.
+#[cfg(windows)]
+#[inline]
+pub(crate) fn translated_dirty(
+    this: This,
+    domain: crate::native_metal::producer::RootSignatureStage,
+) -> bool {
+    if this.is_null() {
+        return false;
+    }
+    // SAFETY: the title passes one of our lists.
+    let list = unsafe { &*this.cast::<List>() };
+    list.translated_dirty[translated_stage(domain)]
+        .load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Marks `domain`'s translated-table entries published.
+#[cfg(windows)]
+#[inline]
+fn clear_translated_dirty(
+    this: This,
+    domain: crate::native_metal::producer::RootSignatureStage,
+) {
+    if this.is_null() {
+        return;
+    }
+    // SAFETY: the title passes one of our lists.
+    let list = unsafe { &*this.cast::<List>() };
+    list.translated_dirty[translated_stage(domain)]
+        .store(false, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// CPU-written texture uploads one list submission carries at most
@@ -294,7 +433,7 @@ fn metal_uploads(this: This) -> &'static std::sync::atomic::AtomicU32 {
 /// bind can retry it once the cause (a missing resolver, a full host
 /// registry) is gone. A texture with no pending write costs one map lookup.
 #[cfg(windows)]
-fn flush_dirty_texture_uploads(
+pub(crate) fn flush_dirty_texture_uploads(
     producer: &mut crate::native_metal::producer::MetalProducer,
     handles: &[u64],
     recorded: &std::sync::atomic::AtomicU32,
@@ -327,6 +466,64 @@ fn flush_dirty_texture_uploads(
             }
         }
     }
+}
+
+/// Texture handles in a descriptor table, inline for the common small table.
+///
+/// A table of buffer descriptors (the dominant shape) has no texture, so this
+/// never allocates on the common bind; the heap form is only for a table with
+/// more than [`SMALL_TEXTURE_HANDLES`] distinct textures.
+#[cfg(windows)]
+pub(crate) enum TextureHandles {
+    Inline([u64; SMALL_TEXTURE_HANDLES], usize),
+    Heap(Vec<u64>),
+}
+
+#[cfg(windows)]
+impl TextureHandles {
+    pub(crate) fn as_slice(&self) -> &[u64] {
+        match self {
+            Self::Inline(handles, count) => &handles[..*count],
+            Self::Heap(handles) => handles,
+        }
+    }
+}
+
+/// Distinct textures kept in the inline buffer before the heap form is used.
+#[cfg(windows)]
+const SMALL_TEXTURE_HANDLES: usize = 8;
+
+/// [`table_texture_handles`] without a `Vec` for a table that fits inline.
+#[cfg(windows)]
+pub(crate) fn table_texture_handles_small(
+    table: &victory_metal::wire_v3::DescriptorTableV3,
+) -> TextureHandles {
+    use victory_metal::wire_v3::DescriptorTableEntryV3;
+
+    let textures = table
+        .bindings
+        .iter()
+        .filter(|entry| matches!(entry, DescriptorTableEntryV3::Texture(_)))
+        .count();
+    if textures > SMALL_TEXTURE_HANDLES {
+        return TextureHandles::Heap(table_texture_handles(table));
+    }
+    let mut handles = [0u64; SMALL_TEXTURE_HANDLES];
+    let mut count = 0;
+    for entry in &table.bindings {
+        let DescriptorTableEntryV3::Texture(handle) = entry else {
+            continue;
+        };
+        // Insertion into a tiny sorted set: a repeat is skipped, so the
+        // result matches `table_texture_handles`' sort+dedup.
+        let at = handles[..count].partition_point(|known| *known < *handle);
+        if handles.get(at).copied() != Some(*handle) || at == count {
+            handles.copy_within(at..count, at + 1);
+            handles[at] = *handle;
+            count += 1;
+        }
+    }
+    TextureHandles::Inline(handles, count)
 }
 
 /// The distinct registered texture handles of one descriptor table, in a
@@ -2847,28 +3044,60 @@ fn buffer_entry(
 }
 
 /// Publishes the live descriptors a stage reads beyond a table's first typed run.
+///
+/// The fast gate: one relaxed load of the list's dirty flag. Only a call that
+/// changed a stage's user data, root table or table entries can create a
+/// request, so the common draw/dispatch/indirect op never takes the producer
+/// lock or builds `translated_table_requests`' `BTreeMap` here.
 #[cfg(windows)]
 fn publish_translated_table_entries(
     this: This,
+    domain: crate::native_metal::producer::RootSignatureStage,
+) {
+    if !translated_dirty(this, domain) {
+        return;
+    }
+    crate::native_metal::bindings::with_cached_resolver(|resolver| {
+        let Some(resolver) = resolver else {
+            return;
+        };
+        let uploads = (!this.is_null()).then(|| metal_uploads(this));
+        with_metal_core(this, |list| {
+            // Publish failures do not refuse the command: the publish body
+            // notes them on the list and leaves the stage dirty for the next
+            // operation, exactly as the per-call path did.
+            publish_translated_tables_locked(list, this, &**resolver, uploads, domain);
+            Ok(())
+        });
+    });
+}
+
+/// Publishes one stage's translated-table entries with the list lock already
+/// held.
+///
+/// Returns nothing: a failed entry is noted on the list and leaves the stage
+/// dirty so a later operation retries it. The shared body of the draw-path
+/// gate above and the three fast list cores.
+#[cfg(windows)]
+pub(crate) fn publish_translated_tables_locked(
+    list: &mut crate::native_metal::producer::MetalList,
+    this: This,
+    resolver: &dyn crate::native_metal::bindings::GuestRangeResolver,
+    uploads: Option<&std::sync::atomic::AtomicU32>,
     domain: crate::native_metal::producer::RootSignatureStage,
 ) {
     use crate::native_metal::bindings::{self, DescriptorEntry, DescriptorSlot};
     use crate::native_metal::queue;
     use victory_metal::wire_v3::DescriptorKind;
 
-    let mut requests = Vec::new();
-    with_metal(this, |producer| {
-        requests = producer.translated_table_requests(domain);
-        Ok(())
-    });
+    let requests = list.producer_mut().translated_table_requests(domain);
     if requests.is_empty() {
+        list.producer_mut().note_translated_tables_published(domain);
+        clear_translated_dirty(this, domain);
         return;
     }
-    let Some(resolver) = bindings::resolver() else {
-        return;
-    };
-    let upload_slot = metal_uploads(this);
-    let heaps = active_descriptor_heaps(this);
+    let upload_slot = uploads;
+    let heaps = list.producer().descriptor_heaps().copied();
     for (root, index, handle) in requests {
         let bound = heaps.as_ref()
             .and_then(|heaps| bindings::heap_for_handle(heaps, handle))
@@ -2979,19 +3208,23 @@ fn publish_translated_table_entries(
             }
             DescriptorSlot::Empty
             | DescriptorSlot::Unresolvable("a raw RDNA 2 buffer descriptor is empty") => {
-                with_metal(this, |producer| {
-                    producer.record_translated_table_entry(domain, root, index, None);
-                    Ok(())
-                });
+                list.producer_mut()
+                    .record_translated_table_entry(domain, root, index, None);
                 continue;
             }
             DescriptorSlot::Unresolvable(why) => {
-                refuse_unresolved(this, "a translated table entry could not be resolved", why);
+                tracing::warn!(
+                    error = %why,
+                    "a translated table entry could not be resolved"
+                );
+                list.note_error(crate::native_metal::producer::ProducerError::unresolved(
+                    "a translated table entry could not be resolved",
+                ));
                 return;
             }
         };
         let resolved = match bindings::descriptor_table_typed(
-            &*resolver,
+            resolver,
             handle,
             root,
             root,
@@ -3000,11 +3233,13 @@ fn publish_translated_table_entries(
         ) {
             Ok(resolved) => resolved,
             Err(error) => {
-                refuse_unresolved(
-                    this,
-                    "a translated table entry could not be resolved",
-                    error,
+                tracing::warn!(
+                    %error,
+                    "a translated table entry could not be resolved"
                 );
+                list.note_error(crate::native_metal::producer::ProducerError::unresolved(
+                    "a translated table entry could not be resolved",
+                ));
                 return;
             }
         };
@@ -3014,38 +3249,41 @@ fn publish_translated_table_entries(
             queue::texture_registered,
             queue::sampler_registered,
         ) {
-            bindings::retire_all(&*resolver, &tokens);
-            refuse_unregistered(
-                this,
-                "a translated table names an unregistered resource",
-                error,
+            bindings::retire_all(resolver, &tokens);
+            tracing::warn!(
+                %error,
+                "a translated table names an unregistered resource"
             );
+            list.note_error(crate::native_metal::producer::ProducerError::unregistered(
+                "a translated table names an unregistered resource",
+            ));
             return;
         }
         if let Some(buffer) = table.bindings[0].as_buffer()
-            && let Err(error) = queue::register_allocation_entry(buffer.allocation_id)
+            && let Err(error) = queue::register_allocation_cached(buffer.allocation_id)
         {
-            bindings::retire_all(&*resolver, &tokens);
-            refuse_unregistered(
-                this,
-                "a translated table names an unregistered allocation",
-                error,
+            bindings::retire_all(resolver, &tokens);
+            tracing::warn!(
+                %error,
+                "a translated table names an unregistered allocation"
             );
+            crate::native_metal::telemetry::note_registration_failure();
+            list.note_error(crate::native_metal::producer::ProducerError::unregistered(
+                "a translated table names an unregistered allocation",
+            ));
             return;
         }
 
         let texture_handles = table_texture_handles(&table);
-        let result = with_metal(this, |producer| {
-            flush_dirty_texture_uploads(producer, &texture_handles, upload_slot);
-            producer.record_translated_table_entry(domain, root, index, Some(table));
-            Ok(())
-        });
-        if matches!(result, MetalRun::Forwarded) {
-            retain_on_list(this, &tokens);
-        } else {
-            bindings::retire_all(&*resolver, &tokens);
+        if let Some(upload_slot) = upload_slot {
+            flush_dirty_texture_uploads(list.producer_mut(), &texture_handles, upload_slot);
         }
+        list.producer_mut()
+            .record_translated_table_entry(domain, root, index, Some(table));
+        retain_on_list(this, &tokens);
     }
+    list.producer_mut().note_translated_tables_published(domain);
+    clear_translated_dirty(this, domain);
 }
 
 /// Resolves and records a graphics descriptor table, pinning every referenced
@@ -3085,15 +3323,28 @@ fn bind_graphics_descriptor_table(this: This, slot: u32, handle: u64) {
         );
         return;
     }
-    let Some(resolver) = bindings::resolver() else {
-        crate::native_metal::telemetry::note_graphics_root_argument_dropped();
-        refuse_binding(
-            this,
-            "a descriptor table needs the guest range resolver",
-            "VICTORY_BACKEND=metal without the xmem share resolver",
-        );
-        return;
-    };
+    bindings::with_cached_resolver(|resolver| {
+        let Some(resolver) = resolver else {
+            crate::native_metal::telemetry::note_graphics_root_argument_dropped();
+            refuse_binding(
+                this,
+                "a descriptor table needs the guest range resolver",
+                "VICTORY_BACKEND=metal without the xmem share resolver",
+            );
+            return;
+        };
+        bind_graphics_descriptor_table_resolved(this, slot, handle, resolver);
+    });
+}
+
+/// [`bind_graphics_descriptor_table`] with the resolver already in hand.
+#[cfg(windows)]
+fn bind_graphics_descriptor_table_resolved(
+    this: This,
+    slot: u16,
+    handle: u64,
+    resolver: &std::sync::Arc<dyn crate::native_metal::bindings::GuestRangeResolver>,
+) {
     let heaps = active_descriptor_heaps(this);
     let run = match {
         let _enumerate =
@@ -3163,99 +3414,54 @@ fn bind_graphics_descriptor_table(this: This, slot: u32, handle: u64) {
             }
         }
     }
-    let binding = match {
-        let _resolve = crate::guest_timing::guard(crate::guest_timing::Bucket::DescResolve);
-        // A repeated bind of an unchanged table is a cache hit: no seam
-        // `resolve`/`retain`, only the lease this list must keep until the
-        // queue retires it (the Cycle 47 descriptor-table cache).
-        crate::native_metal::table_cache::bind_table(
-            &resolver,
-            handle,
-            slot,
-            slot,
-            run.kind,
-            &run.entries,
-            heaps,
-        )
-    } {
-        Ok(binding) => binding,
-        Err(error) => {
-            crate::native_metal::telemetry::note_graphics_root_argument_dropped();
-            refuse_binding(this, "a descriptor table could not be resolved", error);
-            return;
-        }
+    let site = crate::native_metal::list_fast::RecordSite {
+        handle: this as usize,
+        uploads: (!this.is_null()).then(|| metal_uploads(this)),
     };
-    let table = binding.table();
-    let _register = crate::guest_timing::guard(crate::guest_timing::Bucket::DescRegister);
-    if let Err(error) = bindings::require_registered_handles(
-        table,
-        crate::native_metal::queue::texture_registered,
-        crate::native_metal::queue::sampler_registered,
-    ) {
-        crate::native_metal::telemetry::note_graphics_root_argument_dropped();
-        binding.release();
-        refuse_binding(
-            this,
-            "a descriptor table names a handle this session did not register",
-            error,
-        );
-        return;
-    }
-    for entry in &table.bindings {
-        let Some(descriptor) = entry.as_buffer() else {
-            continue;
-        };
-        if let Err(error) =
-            crate::native_metal::queue::register_allocation_entry(descriptor.allocation_id)
-        {
-            crate::native_metal::telemetry::note_graphics_root_argument_dropped();
-            binding.release();
-            refuse_unregistered(
-                this,
-                "a descriptor table's allocation is not registered with the host",
-                error,
-            );
-            return;
-        }
-    }
-    let space = if table.kind == victory_metal::wire_v3::DescriptorKind::Sampler {
-        victory_shader::emit::SAMPLER_SPACE as u16
-    } else {
-        victory_shader::emit::ROOT_CBV_SPACE as u16
-    };
-    let texture_handles = table_texture_handles(table);
-    let upload_slot = (!this.is_null()).then(|| metal_uploads(this));
-    let mut recorded = None;
+    let mut pinned = None;
     let _bind = crate::guest_timing::guard(crate::guest_timing::Bucket::DescBind);
-    let (table, pins) = binding.into_parts();
-    with_metal(this, |producer| {
-        if let Some(slot) = upload_slot {
-            flush_dirty_texture_uploads(producer, &texture_handles, slot);
+    let run_outcome = with_metal_core(this, |list| {
+        match crate::native_metal::list_fast::record_bind_descriptor_table(
+            list,
+            resolver,
+            slot,
+            handle,
+            &run,
+            heaps,
+            site,
+            crate::native_metal::list_fast::DescriptorStage::Graphics,
+            false,
+        ) {
+            Ok(pins) => {
+                pinned = Some(pins);
+                Ok(())
+            }
+            Err(error) => Err(error),
         }
-        let result = producer.set_graphics_descriptor_table_at(table, space);
-        if result.is_ok() {
-            producer.record_user_data_table(
-                crate::native_metal::producer::RootSignatureStage::Graphics,
-                slot,
-                handle,
-                run.outcome.null_leading(),
-            );
-        }
-        recorded = Some(result.is_ok());
-        result
     });
-    match recorded {
-        Some(true) => {
+    match run_outcome {
+        MetalRun::Forwarded => {
             crate::native_metal::telemetry::note_graphics_root_argument_recorded();
             let _retain = crate::guest_timing::guard(crate::guest_timing::Bucket::DescRetain);
-            let retained = pins.into_retained();
-            retain_on_list(this, &retained);
+            if let Some(crate::native_metal::list_fast::DescriptorPins::Held(pins)) = pinned.take()
+            {
+                let retained = pins.into_retained();
+                retain_on_list(this, &retained);
+            }
         }
-        Some(false) => {
+        MetalRun::Refused => {
             crate::native_metal::telemetry::note_graphics_root_argument_dropped();
-            pins.release();
+            if let Some(crate::native_metal::list_fast::DescriptorPins::Held(pins)) = pinned.take()
+            {
+                pins.release();
+            }
         }
-        None => pins.release(),
+        MetalRun::NotRun => {
+            if let Some(crate::native_metal::list_fast::DescriptorPins::Held(pins)) = pinned.take()
+            {
+                pins.release();
+            }
+        }
     }
 }
 
@@ -3273,7 +3479,7 @@ fn bind_graphics_descriptor_table(this: This, slot: u32, handle: u64) {
 /// opcode histogram with [`victory_metal::wire_v3::OP_DESCRIPTOR_TABLE`].
 #[cfg(windows)]
 fn bind_compute_descriptor_table(this: This, slot: u32, handle: u64) {
-    use crate::native_metal::{bindings, queue};
+    use crate::native_metal::bindings;
     let Ok(slot) = u16::try_from(slot) else {
         with_metal(this, |p| {
             p.refuse(
@@ -3292,14 +3498,27 @@ fn bind_compute_descriptor_table(this: This, slot: u32, handle: u64) {
         });
         return;
     }
-    let Some(resolver) = bindings::resolver() else {
-        refuse_unresolved(
-            this,
-            "a compute descriptor table needs the guest range resolver",
-            "VICTORY_BACKEND=metal without the xmem share resolver",
-        );
-        return;
-    };
+    bindings::with_cached_resolver(|resolver| {
+        let Some(resolver) = resolver else {
+            refuse_unresolved(
+                this,
+                "a compute descriptor table needs the guest range resolver",
+                "VICTORY_BACKEND=metal without the xmem share resolver",
+            );
+            return;
+        };
+        bind_compute_descriptor_table_resolved(this, slot, handle, resolver);
+    });
+}
+
+/// [`bind_compute_descriptor_table`] with the resolver already in hand.
+#[cfg(windows)]
+fn bind_compute_descriptor_table_resolved(
+    this: This,
+    slot: u16,
+    handle: u64,
+    resolver: &std::sync::Arc<dyn crate::native_metal::bindings::GuestRangeResolver>,
+) {
     let heaps = active_descriptor_heaps(this);
     let run = match enumerate_table_run(handle, "compute", heaps) {
         Ok(run) => run,
@@ -3314,85 +3533,46 @@ fn bind_compute_descriptor_table(this: This, slot: u32, handle: u64) {
             return;
         }
     };
-    // A repeated bind of an unchanged table is a cache hit: no seam
-    // `resolve`/`retain`, only the lease the list keeps until the queue retires
-    // it (the Cycle 47 descriptor-table cache).
-    let binding = match crate::native_metal::table_cache::bind_table(
-        &resolver,
-        handle,
-        slot,
-        slot,
-        run.kind,
-        &run.entries,
-        heaps,
-    ) {
-        Ok(binding) => binding,
-        Err(error) => {
-            refuse_unresolved(this, "a compute descriptor table could not be resolved", error);
-            return;
-        }
+    let site = crate::native_metal::list_fast::RecordSite {
+        handle: this as usize,
+        uploads: (!this.is_null()).then(|| metal_uploads(this)),
     };
-    let table = binding.table();
-    if let Err(error) = bindings::require_registered_handles(
-        table,
-        queue::texture_registered,
-        queue::sampler_registered,
-    ) {
-        binding.release();
-        refuse_unregistered(
-            this,
-            "a compute descriptor table names a handle this session did not register",
-            error,
-        );
-        return;
-    }
-    for entry in &table.bindings {
-        let Some(descriptor) = entry.as_buffer() else {
-            continue;
-        };
-        if let Err(error) = queue::register_allocation_entry(descriptor.allocation_id) {
-            binding.release();
-            refuse_unregistered(
-                this,
-                "a compute descriptor table's allocation is not registered with the host",
-                error,
-            );
-            return;
-        }
-    }
-    let space = if table.kind == victory_metal::wire_v3::DescriptorKind::Sampler {
-        victory_shader::emit::SAMPLER_SPACE as u16
-    } else {
-        victory_shader::emit::ROOT_CBV_SPACE as u16
-    };
-    let texture_handles = table_texture_handles(table);
-    let upload_slot = (!this.is_null()).then(|| metal_uploads(this));
-    let mut recorded = None;
+    let mut pinned = None;
     let _bind = crate::guest_timing::guard(crate::guest_timing::Bucket::DescBind);
-    let (table, pins) = binding.into_parts();
-    with_metal(this, |producer| {
-        if let Some(slot) = upload_slot {
-            flush_dirty_texture_uploads(producer, &texture_handles, slot);
+    let run_outcome = with_metal_core(this, |list| {
+        match crate::native_metal::list_fast::record_bind_descriptor_table(
+            list,
+            resolver,
+            slot,
+            handle,
+            &run,
+            heaps,
+            site,
+            crate::native_metal::list_fast::DescriptorStage::Compute,
+            false,
+        ) {
+            Ok(pins) => {
+                pinned = Some(pins);
+                Ok(())
+            }
+            Err(error) => Err(error),
         }
-        let result = producer.set_compute_descriptor_table_at(table, space);
-        if result.is_ok() {
-            producer.record_user_data_table(
-                crate::native_metal::producer::RootSignatureStage::Compute,
-                slot,
-                handle,
-                run.outcome.null_leading(),
-            );
-        }
-        recorded = Some(result.is_ok());
-        result
     });
-    match recorded {
-        Some(true) => {
+    match run_outcome {
+        MetalRun::Forwarded => {
             let _retain = crate::guest_timing::guard(crate::guest_timing::Bucket::DescRetain);
-            let retained = pins.into_retained();
-            retain_on_list(this, &retained);
+            if let Some(crate::native_metal::list_fast::DescriptorPins::Held(pins)) = pinned.take()
+            {
+                let retained = pins.into_retained();
+                retain_on_list(this, &retained);
+            }
         }
-        _ => pins.release(),
+        MetalRun::Refused | MetalRun::NotRun => {
+            if let Some(crate::native_metal::list_fast::DescriptorPins::Held(pins)) = pinned.take()
+            {
+                pins.release();
+            }
+        }
     }
 }
 
@@ -3814,6 +3994,8 @@ fn new_list(
         last_pipeline: Default::default(),
         #[cfg(windows)]
         metal_uploads: Default::default(),
+        #[cfg(windows)]
+        translated_dirty: Default::default(),
     });
     let hr = object::hand_out(LIST, list, iid, &LIST_IIDS, out);
     if hr == S_OK {
@@ -5563,6 +5745,10 @@ fn set_native_pipeline(list: This, pipeline: This) {
                     );
                     producer.set_compute_pipeline(pipeline.id)
                 });
+                note_translated_dirty(
+                    list,
+                    crate::native_metal::producer::RootSignatureStage::Compute,
+                );
             }
             Err(refusal) => {
                 // A PSO with no stage is counted as graphics by the census;
@@ -5610,6 +5796,10 @@ fn set_native_pipeline(list: This, pipeline: This) {
                     producer.set_pipeline(id)
                 }
             });
+            note_translated_dirty(
+                list,
+                crate::native_metal::producer::RootSignatureStage::Graphics,
+            );
         }
         Err(refusal) => {
             tracing::warn!(
@@ -6529,11 +6719,26 @@ mod state {
                 super::census::Method::Dispatch,
                 [u64::from(x), u64::from(y), u64::from(z), 0],
             );
-            super::publish_translated_table_entries(
-                this,
-                crate::native_metal::producer::RootSignatureStage::Compute,
-            );
-            match with_metal(this, |p| p.dispatch(x, y, z)) {
+            let site = crate::native_metal::list_fast::RecordSite {
+                handle: this as usize,
+                uploads: (!this.is_null()).then(|| super::metal_uploads(this)),
+            };
+            // One list lock: the core publishes the compute stage only when
+            // the list says it is dirty, then records the dispatch.
+            let run = super::with_metal_core(this, |list| {
+                crate::native_metal::bindings::with_cached_resolver(|resolver| {
+                    crate::native_metal::list_fast::record_dispatch(
+                        list,
+                        resolver.map(|resolver| &**resolver),
+                        x,
+                        y,
+                        z,
+                        site,
+                        false,
+                    )
+                })
+            });
+            match run {
                 MetalRun::Forwarded => entry.forwarded(),
                 MetalRun::Refused => entry.refused(),
                 MetalRun::NotRun => {}
@@ -6754,9 +6959,7 @@ extern "system" fn execute_indirect(
     let _class = record_class(crate::guest_timing::Bucket::ListIndirect);
     count_draw();
     #[cfg(windows)]
-    if crate::backend::GpuBackend::from_env() == crate::backend::GpuBackend::Metal {
-        use crate::native_metal::producer::{ProducerError, ResourceId};
-        use victory_metal::wire_v3::{IndirectArguments, IndirectCountBuffer};
+    if crate::backend::metal_selected() {
         let entry = census::enter(
             census::Method::ExecuteIndirect,
             [
@@ -6766,138 +6969,48 @@ extern "system" fn execute_indirect(
                 u64::from(!count.is_null()),
             ],
         );
-        if let Some((_, [[kind, ..]])) = crate::signature::layout(signature) {
-            let domain = if matches!(*kind, 2 | 105) {
-                crate::native_metal::producer::RootSignatureStage::Compute
-            } else {
-                crate::native_metal::producer::RootSignatureStage::Graphics
-            };
-            publish_translated_table_entries(this, domain);
-        }
-        match with_metal(this, |producer| {
-            if max == 0 {
-                // D3D12 executes nothing; no wire command is needed.
-                return Ok(());
-            }
-            let Some((stride, args)) = crate::signature::layout(signature) else {
-                census::signature_miss(census::SIG_MISS_NO_LAYOUT);
-                return producer.refuse("ExecuteIndirect: signature is not one of ours", None);
-            };
-            // A signature that also changes root arguments or geometry is
-            // not expressible: the wire command carries only the argument
-            // range.
-            let [[kind, ..]] = args else {
-                census::signature_miss(census::SIG_MISS_MULTI_ARGUMENT);
-                return producer.refuse(
-                    "ExecuteIndirect: a multi-argument signature",
-                    Some(victory_metal::wire_v3::OP_EXECUTE_INDIRECT_DRAW),
-                );
-            };
-            let Some((address, size)) = crate::resource::buffer_bytes(arguments) else {
-                return producer.refuse(
-                    "ExecuteIndirect: arguments are not a buffer",
-                    Some(victory_metal::wire_v3::OP_EXECUTE_INDIRECT_DRAW),
-                );
-            };
-            // The command reads exactly `max * stride` argument bytes at
-            // `offset`: resolve that subrange, never the whole argument
-            // resource. A large multi-chunk allocation whose page table has a
-            // gap outside the touched bytes still resolves, and the wire keeps
-            // the exact in-allocation offset of the first argument record.
-            let Some(argument_region) =
-                crate::native_metal::queue::indirect_argument_region(
-                    address as u64,
-                    size,
-                    offset,
-                    max,
-                    stride,
-                )
-            else {
-                return producer.refuse(
-                    "ExecuteIndirect: argument range outside its buffer",
-                    Some(victory_metal::wire_v3::OP_EXECUTE_INDIRECT_DRAW),
-                );
-            };
-            let count_binding = if count.is_null() {
+        // Everything the title's handles name is read once, before the list
+        // lock; the core below is the target-independent recording body.
+        let layout = crate::signature::layout(signature);
+        let plan = crate::native_metal::list_fast::IndirectPlan {
+            layout: layout.map(|(stride, args)| crate::native_metal::list_fast::IndirectLayout {
+                kind: args.first().map_or(0, |argument| argument[0]),
+                stride,
+                multi_argument: args.len() != 1,
+            }),
+            arguments: crate::resource::buffer_bytes(arguments)
+                .map(|(address, size)| (address as u64, size)),
+            offset,
+            max,
+            count_present: !count.is_null(),
+            count: if count.is_null() {
                 None
             } else {
-                let Some((counter, count_size)) = crate::resource::buffer_bytes(count) else {
-                    return producer.refuse(
-                        "ExecuteIndirect: count is not a buffer",
-                        Some(victory_metal::wire_v3::OP_EXECUTE_INDIRECT_DRAW),
-                    );
-                };
-                let Some(count_region) = crate::native_metal::queue::indirect_count_region(
-                    counter as u64,
-                    count_size,
-                    count_offset,
-                ) else {
-                    return producer.refuse(
-                        "ExecuteIndirect: count outside its buffer",
-                        Some(victory_metal::wire_v3::OP_EXECUTE_INDIRECT_DRAW),
-                    );
-                };
-                Some(count_region)
-            };
-            // The argument subrange (and the optional 4-byte count subrange)
-            // are guest buffers: resolve and register both, ascending by
-            // allocation id, before the indirect command names them. The wire
-            // carries share allocations, never guest addresses, and the
-            // argument range is exactly the records the operation reads.
-            let mut subranges = vec![argument_region];
-            if let Some(count_region) = count_binding {
-                subranges.push(count_region);
-            }
-            let mut windows = crate::native_metal::queue::register_guest_windows(&subranges)
-                .map_err(|error| {
-                    registration_refusal(
+                crate::resource::buffer_bytes(count)
+                    .map(|(address, size)| (address as u64, size, count_offset))
+            },
+        };
+        let site = crate::native_metal::list_fast::RecordSite {
+            handle: this as usize,
+            uploads: (!this.is_null()).then(|| metal_uploads(this)),
+        };
+        let run = with_metal_core(this, |list| {
+            crate::native_metal::bindings::with_cached_resolver(|resolver| {
+                let Some(resolver) = resolver else {
+                    return Err(crate::native_metal::producer::ProducerError::unresolved(
                         "ExecuteIndirect: a buffer is not registered with the host",
-                        error,
-                    )
-                })?;
-            let count = match count_binding {
-                None => None,
-                Some(_) => {
-                    let counter_window = windows.pop().expect("the count window was resolved");
-                    let counter = ResourceId::from_range(&counter_window.range)?;
-                    Some(IndirectCountBuffer {
-                        allocation_id: counter.allocation_id,
-                        generation: counter.generation,
-                        offset: counter_window.offset,
-                    })
-                }
-            };
-            let argument_window = &windows[0];
-            let allocation = ResourceId::from_range(&argument_window.range)?;
-            let arguments = IndirectArguments {
-                allocation_id: allocation.allocation_id,
-                generation: allocation.generation,
-                offset: argument_window.offset,
-                max_count: max,
-                count,
-            };
-            // D3D12 indirect argument types: draw 0, indexed draw 1,
-            // dispatch 2, mesh dispatch 9; 105 is the console's single-pass
-            // dispatch, whose record is the three group counts.
-            match *kind {
-                0 => producer.execute_indirect_draw(arguments),
-                1 => producer.execute_indirect_draw_indexed(arguments),
-                2 | 105 => producer.execute_indirect_dispatch(arguments),
-                9 => {
-                    let Some(pipeline) = producer.mesh_pipeline() else {
-                        return Err(ProducerError::MissingPipeline { stage: "mesh" });
-                    };
-                    producer.execute_indirect_dispatch_mesh(pipeline, arguments)
-                }
-                _ => {
-                    census::signature_miss(*kind);
-                    Err(ProducerError::unsupported_opcode(
-                        "ExecuteIndirect: argument type has no native command",
-                        victory_metal::wire_v3::OP_EXECUTE_INDIRECT_DRAW,
-                    ))
-                }
-            }
-        }) {
+                    ));
+                };
+                crate::native_metal::list_fast::record_execute_indirect(
+                    list,
+                    &**resolver,
+                    &plan,
+                    site,
+                    false,
+                )
+            })
+        });
+        match run {
             // A maximum count of zero is D3D12's defined "execute nothing":
             // the producer correctly records no command, so it is neither a
             // forwarded command nor a drop.

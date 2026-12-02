@@ -198,6 +198,20 @@ pub struct GuestMapping {
 static RESOLVER: LazyLock<RwLock<Option<Arc<dyn GuestRangeResolver>>>> =
     LazyLock::new(|| RwLock::new(None));
 
+/// Incremented whenever the installed resolver changes.
+///
+/// The per-thread fast-path cache below compares this once per call instead of
+/// taking [`RESOLVER`]'s read lock and cloning the `Arc` (two costs the guest
+/// paid on every indirect, descriptor and dispatch operation). A change of
+/// resolver invalidates every thread's cached handle.
+static RESOLVER_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    /// The installed resolver and the generation it was read at.
+    static CACHED_RESOLVER: std::cell::RefCell<Option<(u64, Option<Arc<dyn GuestRangeResolver>>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// Installs the process-wide resolver (the HLE installs it under
 /// `VICTORY_BACKEND=metal`).
 ///
@@ -211,18 +225,68 @@ where
 
 /// Installs an already shared resolver.
 pub fn set_resolver_arc(resolver: Arc<dyn GuestRangeResolver>) -> Option<Arc<dyn GuestRangeResolver>> {
-    RESOLVER
+    let replaced = RESOLVER
         .write()
         .unwrap_or_else(|e| e.into_inner())
-        .replace(resolver)
+        .replace(resolver);
+    RESOLVER_GENERATION.fetch_add(1, Ordering::Release);
+    replaced
 }
 
 /// Removes the process-wide resolver, if one was installed.
 pub fn clear_resolver() -> Option<Arc<dyn GuestRangeResolver>> {
-    RESOLVER
+    let removed = RESOLVER
         .write()
         .unwrap_or_else(|e| e.into_inner())
-        .take()
+        .take();
+    RESOLVER_GENERATION.fetch_add(1, Ordering::Release);
+    removed
+}
+
+/// The generation of the installed resolver (see [`RESOLVER_GENERATION`]).
+///
+/// A caller caching a resolution compares this to the generation its entries
+/// were built under. It changes when the resolver is replaced or cleared, and
+/// when a title page is remapped ([`invalidate_resolver_cache`]).
+#[inline]
+pub fn resolver_generation() -> u64 {
+    RESOLVER_GENERATION.load(Ordering::Acquire)
+}
+
+/// Invalidates every cached guest resolution.
+///
+/// Called when the address relation the resolver reports can have changed:
+/// the resolver was replaced, or a title page was remapped or aliased. Cheap:
+/// one relaxed atomic increment, no lock.
+pub fn invalidate_resolver_cache() {
+    RESOLVER_GENERATION.fetch_add(1, Ordering::Release);
+}
+
+/// The installed resolver without taking the read lock or cloning the `Arc`
+/// on the steady-state path.
+///
+/// The first call on each thread (and every call after the installed resolver
+/// changes) reads [`RESOLVER`] once and keeps the `Arc` for the thread; later
+/// calls cost one relaxed atomic load and a thread-local borrow. The closure
+/// receives the cached handle, so no `Arc` is cloned per operation. Holding a
+/// second `Arc` for the thread is harmless: it keeps the resolver alive, which
+/// the process installs for its lifetime anyway.
+#[inline]
+pub fn with_cached_resolver<R>(f: impl FnOnce(Option<&Arc<dyn GuestRangeResolver>>) -> R) -> R {
+    let generation = RESOLVER_GENERATION.load(Ordering::Acquire);
+    CACHED_RESOLVER.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let fresh = matches!(slot.as_ref(), Some((cached, _)) if *cached == generation);
+        if !fresh {
+            let installed = RESOLVER
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            *slot = Some((generation, installed));
+        }
+        let (_, resolver) = slot.as_ref().expect("just filled");
+        f(resolver.as_ref())
+    })
 }
 
 /// The installed resolver, if any.

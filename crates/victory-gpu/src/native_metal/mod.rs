@@ -16,6 +16,8 @@ pub mod bindings;
 pub mod client;
 pub mod copy;
 pub mod fence_page_guest;
+/// The target-independent record cores of the three hot list operations.
+pub mod list_fast;
 pub mod present;
 pub mod producer;
 pub mod pso;
