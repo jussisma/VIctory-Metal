@@ -3348,6 +3348,116 @@ pub(crate) fn texture_copy_registration(
     Some(registration_from_desc(base, &desc, 0))
 }
 
+/// The live texture objects at guest `address`, as the kind-8 registrations a
+/// whole-heap raw image descriptor would send for each.
+///
+/// [`TEXTURES_AT`] holds every live texture object by the guest memory it
+/// starts at, and its entry is removed when the object drops, so a match is a
+/// live object. A resource whose description cannot be a kind-8 request is not
+/// silently omitted: when no representable object remains the first refusal
+/// reason is returned, and the caller keeps the slot unresolved with it. Empty
+/// means no live texture starts at exactly `address`; a descriptor naming a
+/// subresource offset rather than a base is such a case and is never
+/// registered under another object's identity.
+#[cfg(windows)]
+pub(crate) fn texture_objects_at(
+    address: u64,
+) -> Result<Vec<crate::native_metal::bindings::RawTextureObject>, &'static str> {
+    let map = TEXTURES_AT.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(objects) = map.get(&address) else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    let mut refused = None;
+    for &object in objects {
+        let this = object as This;
+        if this.is_null() {
+            continue;
+        }
+        let Some((base, desc)) = texture_memory(this) else {
+            continue;
+        };
+        if base as u64 != address {
+            continue;
+        }
+        // A GPU-write object was registered at creation; a sampled object was
+        // not. The usage code follows the object's own flags, so a retry sends
+        // the same code the creation path would have sent.
+        let usage = if desc.flags & TARGET_TEXTURE_FLAGS != 0 {
+            target_texture_usage(desc.flags)
+        } else {
+            0
+        };
+        match registration_from_desc(address, &desc, usage) {
+            Ok(registration) => out.push(crate::native_metal::bindings::RawTextureObject {
+                address,
+                dimension: registration.dimension,
+                format: registration.format,
+                usage: registration.usage,
+                sample_count: registration.sample_count,
+                width: registration.width,
+                height: registration.height,
+                depth: registration.depth,
+                mip_levels: registration.mip_levels,
+                array_layers: registration.array_layers,
+            }),
+            Err(reason) => {
+                refused.get_or_insert(reason);
+            }
+        }
+    }
+    if out.is_empty()
+        && let Some(reason) = refused
+    {
+        return Err(reason);
+    }
+    Ok(out)
+}
+
+/// Sends the kind-8 registration for one live raw texture object.
+///
+/// The object came from [`texture_objects_at`], so it carries the live
+/// resource's own description; this path never invents a format, dimension or
+/// usage. A host refusal is logged and returned by name, never replaced by a
+/// default texture.
+#[cfg(windows)]
+pub(crate) fn register_raw_texture(
+    object: &crate::native_metal::bindings::RawTextureObject,
+) -> Result<bool, &'static str> {
+    let registration = TextureTableRegistration {
+        handle: object.address,
+        dimension: object.dimension,
+        format: object.format,
+        usage: object.usage,
+        sample_count: object.sample_count,
+        width: object.width,
+        height: object.height,
+        depth: object.depth,
+        mip_levels: object.mip_levels,
+        array_layers: object.array_layers,
+    };
+    match registration.send() {
+        Ok((accepted, reason)) => {
+            if !accepted && let Some(reason) = reason {
+                tracing::info!(
+                    address = format_args!("{:#x}", object.address),
+                    reason = %reason,
+                    "raw texture registration refused"
+                );
+            }
+            Ok(accepted)
+        }
+        Err(error) => {
+            tracing::info!(
+                address = format_args!("{:#x}", object.address),
+                %error,
+                "raw texture registration transport failed"
+            );
+            Err("no live host session for the raw texture registration")
+        }
+    }
+}
+
 /// The kind 8 parameters for a texture of `desc` at guest `handle`.
 ///
 /// `handle` is the texture's guest memory base, the identity the host's

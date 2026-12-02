@@ -197,30 +197,89 @@ fn capture(reference: DescriptorHeapRefV3) -> Option<Changes> {
     drop(snapshot);
     drop(heaps);
     let resolver = bindings::resolver();
+    let report = initial && slot_report_enabled();
     let mut unresolved = 0usize;
+    let mut census: BTreeMap<&'static str, usize> = BTreeMap::new();
+    let mut evidence: Vec<SlotEvidence> = Vec::new();
     let mut resolved_records = HashMap::new();
     let entries: Vec<_> = changed
         .into_iter()
         .map(|(index, words)| {
             let tagged = words[0] == VIEW_TAG;
-            let empty = slot_is_null(sampler, words);
-            let entry = if empty {
-                None
-            } else if let Some(entry) = resolved_records.get(&words) {
-                *entry
-            } else {
-                // A heap can contain thousands of copies of one hardware
-                // descriptor. Resolve its backing once for this snapshot.
-                let entry = resolve_slot(sampler, words, resolver.as_deref());
-                if resolved_records.len() < 4096 {
-                    resolved_records.insert(words, entry);
+            if slot_is_null(sampler, words) {
+                return (index, None, tagged);
+            }
+            // A heap can contain thousands of copies of one hardware
+            // descriptor. Resolve its backing once for this snapshot.
+            let outcome = match resolved_records.get(&words) {
+                Some(&outcome) => outcome,
+                None => {
+                    let outcome = resolve_slot(sampler, words, resolver.as_deref());
+                    if resolved_records.len() < 4096 {
+                        resolved_records.insert(words, outcome);
+                    }
+                    outcome
                 }
-                entry
             };
-            unresolved += usize::from(entry.is_none() && !empty);
-            (index, entry, tagged)
+            match outcome {
+                Ok(entry) => (index, Some(entry), tagged),
+                Err(reason) => {
+                    unresolved += 1;
+                    if report {
+                        *census.entry(reason).or_default() += 1;
+                        evidence.push(SlotEvidence::new(index, reason, &words, sampler));
+                    }
+                    (index, None, tagged)
+                }
+            }
         })
         .collect();
+    if report {
+        tracing::info!(
+            total = evidence.len(),
+            classes = census.len(),
+            "whole heap unresolved slot report"
+        );
+        // One line per distinct reason is the census a live boot needs; the
+        // per-slot lines that follow are capped so a huge heap cannot flood
+        // the log, and they carry descriptor words, not title bytes.
+        for (reason, count) in &census {
+            tracing::info!(reason, count, "whole heap unresolved class");
+        }
+        const MAX_REPORTED_SLOTS: usize = 32;
+        for slot in evidence.iter().take(MAX_REPORTED_SLOTS) {
+            let (image_type, image_format, image_width, image_height, image_mips) =
+                slot.image.map_or((0, 0, 0, 0, 0), |image| {
+                    (
+                        image.image_type,
+                        image.format,
+                        image.width,
+                        image.height,
+                        image.mip_levels,
+                    )
+                });
+            tracing::info!(
+                index = slot.index,
+                class = slot.class,
+                reason = slot.reason,
+                words = ?slot.words,
+                address = format_args!("{:#x}", slot.address),
+                image_type,
+                image_format,
+                image_width,
+                image_height,
+                image_mips,
+                "whole heap unresolved slot"
+            );
+        }
+        if evidence.len() > MAX_REPORTED_SLOTS {
+            tracing::info!(
+                reported = MAX_REPORTED_SLOTS,
+                total = evidence.len(),
+                "whole heap unresolved slots truncated"
+            );
+        }
+    }
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     let heap = tracked(reference, &heaps)?;
     let mut snapshot = heap
@@ -286,15 +345,74 @@ fn slot_is_null(sampler: bool, words: [u32; 8]) -> bool {
     (words[0] == 0 && words[1] & high_bits == 0) || (!image && words[2] == 0)
 }
 
+/// Whether the first whole-heap snapshot should record per-slot evidence.
+///
+/// Off by default: the evidence walks every unresolved slot once and writes
+/// bounded lines. A live boot opts in with `VICTORY_METAL_HEAP_SLOT_REPORT`.
+fn slot_report_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_METAL_HEAP_SLOT_REPORT")
+            .is_some_and(|value| !value.is_empty() && value != "0")
+    })
+}
+
+/// The bounded per-slot evidence for one unresolved whole-heap slot: the
+/// kind, the eight descriptor words, the decoded image fields and the
+/// resolver's own refusal reason. No title bytes, strings or paths.
+struct SlotEvidence {
+    index: u32,
+    reason: &'static str,
+    class: &'static str,
+    words: [u32; 8],
+    image: Option<bindings::RawImageDescriptor>,
+    address: u64,
+}
+
+impl SlotEvidence {
+    fn new(index: u32, reason: &'static str, words: &[u32; 8], sampler: bool) -> Self {
+        let image = bindings::rdna2_image_descriptor(words);
+        let class = if words[0] == VIEW_TAG {
+            "tagged-view"
+        } else if sampler {
+            "sampler-record"
+        } else if image.is_some() {
+            "raw-image"
+        } else {
+            "raw-buffer"
+        };
+        let address = if words[0] == VIEW_TAG || sampler {
+            0
+        } else {
+            image.map_or_else(
+                || u64::from(words[0]) | (u64::from(words[1] & 0xFFFF) << 32),
+                |image| image.address,
+            )
+        };
+        Self {
+            index,
+            reason,
+            class,
+            words: *words,
+            image,
+            address,
+        }
+    }
+}
+
+/// Resolves one live-view tag, raw buffer or raw texture descriptor.
+///
+/// `Err` is the resolver's own bounded refusal reason: the slot stays
+/// unresolved and is counted, never replaced by a placeholder.
 fn resolve_slot(
     sampler: bool,
     words: [u32; 8],
     resolver: Option<&dyn bindings::GuestRangeResolver>,
-) -> Option<(DescriptorTableEntryV3, u32)> {
+) -> Result<(DescriptorTableEntryV3, u32), &'static str> {
     let mut stride = 0;
     let tagged = words[0] == VIEW_TAG;
     let slot = if tagged {
-        let view = view_at(words[1], words[2])?;
+        let view = view_at(words[1], words[2]).ok_or("a tagged view is stale or released")?;
         if !sampler {
             stride = super::host::view_stride(&view) | super::host::view_kind(&view);
         }
@@ -307,15 +425,17 @@ fn resolve_slot(
                     .cast::<[u32; 13]>()
                     .read_unaligned()
             };
-            let handle = crate::list::sampler_entry(&words).ok()?;
-            return Some((DescriptorTableEntryV3::Sampler(handle), 0));
+            let handle = crate::list::sampler_entry(&words)
+                .map_err(|_| "a console sampler has no host sampler entry")?;
+            return Ok((DescriptorTableEntryV3::Sampler(handle), 0));
         }
         crate::list::descriptor_view_slot(Some(view))
     } else if sampler {
         let raw = [words[0], words[1], words[2], words[3]];
-        let desc = bindings::rdna2_sampler_state(&raw).ok()?;
-        let handle = queue::register_sampler_state(&desc).ok()?;
-        return Some((DescriptorTableEntryV3::Sampler(handle), 0));
+        let desc = bindings::rdna2_sampler_state(&raw)?;
+        let handle = queue::register_sampler_state(&desc)
+            .map_err(|_| "a raw sampler has no host sampler state")?;
+        return Ok((DescriptorTableEntryV3::Sampler(handle), 0));
     } else {
         // A raw buffer view stores the hardware stride alongside BASE_ADDR.
         stride = ((words[1] >> 16) & 0x3fff).max(1);
@@ -323,7 +443,7 @@ fn resolve_slot(
     };
     match slot {
         DescriptorSlot::Live(_, binding) if !sampler => {
-            let resolver = resolver?;
+            let resolver = resolver.ok_or("no guest range resolver is installed")?;
             let length = binding.len.min(u64::from(u32::MAX));
             let window = queue::resolve_guest_window_cached(resolver, binding.address, length)
                 .ok()
@@ -333,16 +453,15 @@ fn resolve_slot(
                     }
                     // Hardware views may claim an unbounded interval. Use
                     // the same real-backed prefix policy as table bindings.
-                    let (range, length) = resolver.resolve_clamped(binding.address, length).ok()?;
+                    let (range, length) =
+                        resolver.resolve_clamped(binding.address, length).ok()?;
                     let offset = queue::window_offset(&range, binding.address)?;
-                    Some(queue::GuestWindow {
-                        range,
-                        offset,
-                        length,
-                    })
-                })?;
-            queue::register_allocation_cached(window.range.allocation_id).ok()?;
-            Some((
+                    Some(queue::GuestWindow { range, offset, length })
+                })
+                .ok_or("a raw buffer descriptor's range does not resolve")?;
+            queue::register_allocation_cached(window.range.allocation_id)
+                .map_err(|_| "a raw buffer descriptor's allocation is not registered")?;
+            Ok((
                 DescriptorTableEntryV3::Buffer(BufferBinding {
                     allocation_id: window.range.allocation_id,
                     generation: window.range.generation,
@@ -352,12 +471,66 @@ fn resolve_slot(
                 stride.max(1),
             ))
         }
-        DescriptorSlot::Texture(_, handle) if !sampler && queue::texture_registered(handle) => {
-            Some((DescriptorTableEntryV3::Texture(handle), 0))
+        DescriptorSlot::Texture(_, handle) if !sampler => {
+            if queue::texture_registered(handle) {
+                return Ok((DescriptorTableEntryV3::Texture(handle), 0));
+            }
+            if tagged {
+                return Err("a tagged texture view is not registered");
+            }
+            resolve_raw_texture(handle, &words)
         }
         DescriptorSlot::Sampler(handle) if sampler => {
-            Some((DescriptorTableEntryV3::Sampler(handle), 0))
+            Ok((DescriptorTableEntryV3::Sampler(handle), 0))
         }
-        _ => None,
+        DescriptorSlot::Empty => Err("a raw descriptor is empty"),
+        DescriptorSlot::Unresolvable(reason) => Err(reason),
+        _ => Err("a raw view descriptor is neither a texture nor a buffer"),
+    }
+}
+
+/// Resolves a raw image descriptor whose address the host does not know,
+/// registering the live guest object's own texture when one exists.
+///
+/// A registered handle takes the same one-boolean path it always did, so the
+/// clean-bind cost does not change. Only an unregistered raw image descriptor
+/// consults the resource registry; a slot whose object is absent stays
+/// unresolved with the reason, never a placeholder.
+fn resolve_raw_texture(
+    handle: u64,
+    words: &[u32; 8],
+) -> Result<(DescriptorTableEntryV3, u32), &'static str> {
+    let resolution = bindings::raw_texture_resolution(
+        words,
+        queue::texture_registered,
+        crate::resource::texture_objects_at,
+    );
+    match resolution {
+        bindings::RawTextureResolution::Registered(address) => {
+            Ok((DescriptorTableEntryV3::Texture(address), 0))
+        }
+        bindings::RawTextureResolution::NeedsRegistration(object) => {
+            match crate::resource::register_raw_texture(&object) {
+                Ok(true) => {}
+                Ok(false) => return Err("the host refused the raw texture registration"),
+                Err(reason) => return Err(reason),
+            }
+            if queue::texture_registered(object.address) {
+                return Ok((DescriptorTableEntryV3::Texture(object.address), 0));
+            }
+            Err("a raw texture registration is not live after the host accepted it")
+        }
+        bindings::RawTextureResolution::NoObject { .. }
+        | bindings::RawTextureResolution::Ambiguous { .. }
+        | bindings::RawTextureResolution::ObjectRefused(_)
+        | bindings::RawTextureResolution::NoMemory
+        | bindings::RawTextureResolution::NotAnImage => {
+            tracing::debug!(
+                handle = format_args!("{handle:#x}"),
+                reason = resolution.reason(),
+                "raw texture descriptor refused"
+            );
+            Err(resolution.reason())
+        }
     }
 }

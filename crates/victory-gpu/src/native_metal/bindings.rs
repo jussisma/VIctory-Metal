@@ -1355,6 +1355,168 @@ pub fn rdna2_view_descriptor_slot(words: &[u32; 8]) -> DescriptorSlot {
     )
 }
 
+/// The identity fields of a raw RDNA 2 image descriptor that a whole-heap
+/// slot can name. The format is the console's GFX10 code, never a DXGI number,
+/// and is reported as evidence only; a host registration takes its codes from
+/// the live resource's own description.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RawImageDescriptor {
+    /// Guest memory base in bytes (the image's `BASE_ADDRESS`).
+    pub address: u64,
+    /// GFX10 `TYPE` (`word 3 [31:28]`); 8..=15 for images.
+    pub image_type: u32,
+    /// GFX10 `FORMAT` (`word 1 [28:20]`).
+    pub format: u32,
+    /// Top-level width in texels.
+    pub width: u32,
+    /// Top-level height in texels.
+    pub height: u32,
+    /// Mip levels (`word 3 [19:16]` plus one).
+    pub mip_levels: u32,
+}
+
+/// Decodes the identity fields of a raw RDNA 2 image descriptor (ADR-064).
+///
+/// This is the inverse of the encoding the descriptor tests write: the base
+/// address is in 256-byte units, the format in `word 1 [28:20]`, the low two
+/// width bits in `word 1 [31:30]`, the rest of the width in `word 2 [11:0]`,
+/// the height in `word 2 [27:14]` and the mip count in `word 3 [19:16]`.
+/// `None` means the eight words are not an image descriptor (a buffer `V#`, a
+/// sampler record or a zeroed slot). This reads words only, never memory.
+pub fn rdna2_image_descriptor(words: &[u32; 8]) -> Option<RawImageDescriptor> {
+    // A tagged live-view record is not raw descriptor bytes. Its later words
+    // are whatever the slot held before the record, so never decode it as an
+    // image even when a stale word happens to look like one.
+    if words[0] == crate::descriptor::VIEW_TAG {
+        return None;
+    }
+    let image_type = words[3] >> 28;
+    if !(RDNA2_IMAGE_TYPE_FIRST..=RDNA2_IMAGE_TYPE_LAST).contains(&image_type) {
+        return None;
+    }
+    Some(RawImageDescriptor {
+        address: (u64::from(words[0]) | (u64::from(words[1] & 0xFF) << 32)) << 8,
+        image_type,
+        format: (words[1] >> 20) & 0x1FF,
+        width: (((words[1] >> 30) & 0x3) | ((words[2] & 0xFFF) << 2)) + 1,
+        height: ((words[2] >> 14) & 0x3FFF) + 1,
+        mip_levels: ((words[3] >> 16) & 0xF) + 1,
+    })
+}
+
+/// One live guest texture object at a raw image descriptor's address, reduced
+/// to the kind-8 registration fields the host keys a texture by.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RawTextureObject {
+    /// Guest memory base, the kind-8 handle.
+    pub address: u64,
+    /// Kind-8 dimension code.
+    pub dimension: u8,
+    /// Kind-8 format code.
+    pub format: u8,
+    /// Kind-8 usage code (`0` sampled, `1` colour, `2` depth, `3` storage).
+    pub usage: u8,
+    /// Sample count.
+    pub sample_count: u8,
+    /// Top-level width.
+    pub width: u32,
+    /// Top-level height.
+    pub height: u32,
+    /// Depth for a 3D texture, otherwise 1.
+    pub depth: u32,
+    /// Mip levels.
+    pub mip_levels: u16,
+    /// Array layers (1 for a 3D texture).
+    pub array_layers: u16,
+}
+
+/// What resolving one raw image descriptor in a whole-heap snapshot found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RawTextureResolution {
+    /// The host already knows this address; its texture can be sampled.
+    Registered(u64),
+    /// A live guest object exists but has no host registration yet. The
+    /// object carries the exact kind-8 request to send.
+    NeedsRegistration(RawTextureObject),
+    /// No live guest texture object starts at the descriptor's address.
+    NoObject {
+        /// The address the descriptor named.
+        address: u64,
+    },
+    /// The live objects at the address disagree about a kind-8 field, so a
+    /// registration would be a guess.
+    Ambiguous {
+        /// The address the descriptor named.
+        address: u64,
+        /// How many live objects were found there.
+        candidates: usize,
+    },
+    /// The live object exists but its description cannot be a kind-8 request.
+    ObjectRefused(&'static str),
+    /// The image descriptor names address zero.
+    NoMemory,
+    /// The words are not an image descriptor (a buffer, a sampler or a
+    /// tagged live-view record).
+    NotAnImage,
+}
+
+impl RawTextureResolution {
+    /// The bounded reason recorded for a slot that stays unresolved. A
+    /// resolution that did not resolve is never reported as resolved.
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::Registered(_) => "a raw image descriptor is already registered",
+            Self::NeedsRegistration(_) => "a raw image descriptor has a live object to register",
+            Self::NoObject { .. } => "a raw image descriptor names no live guest texture object",
+            Self::Ambiguous { .. } => "a raw image address has several disagreeing texture objects",
+            Self::ObjectRefused(reason) => reason,
+            Self::NoMemory => "a raw image descriptor names no memory",
+            Self::NotAnImage => "a raw descriptor is not an image",
+        }
+    }
+}
+
+/// Decides whether a raw image descriptor can resolve to a real registered
+/// texture (ADR-064 follow-up).
+///
+/// `registered` and `objects` are the live session's own answers, so the
+/// decision is pure and testable: an object that exists but was never
+/// registered becomes [`RawTextureResolution::NeedsRegistration`] and is
+/// registered from its own description; an address with no object stays
+/// [`RawTextureResolution::NoObject`] instead of becoming a placeholder; and
+/// several disagreeing objects are refused rather than one being chosen.
+pub fn raw_texture_resolution(
+    words: &[u32; 8],
+    registered: impl FnOnce(u64) -> bool,
+    objects: impl FnOnce(u64) -> Result<Vec<RawTextureObject>, &'static str>,
+) -> RawTextureResolution {
+    let Some(image) = rdna2_image_descriptor(words) else {
+        return RawTextureResolution::NotAnImage;
+    };
+    if image.address == 0 {
+        return RawTextureResolution::NoMemory;
+    }
+    if registered(image.address) {
+        return RawTextureResolution::Registered(image.address);
+    }
+    let candidates = match objects(image.address) {
+        Ok(candidates) => candidates,
+        Err(reason) => return RawTextureResolution::ObjectRefused(reason),
+    };
+    let Some(&first) = candidates.first() else {
+        return RawTextureResolution::NoObject {
+            address: image.address,
+        };
+    };
+    if candidates.iter().any(|object| *object != first) {
+        return RawTextureResolution::Ambiguous {
+            address: image.address,
+            candidates: candidates.len(),
+        };
+    }
+    RawTextureResolution::NeedsRegistration(first)
+}
+
 /// Maps one GFX10 sampler address code to `MTLSamplerAddressMode`.
 fn rdna2_address_mode(code: u32) -> Option<u32> {
     Some(match code {
