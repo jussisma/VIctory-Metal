@@ -54,7 +54,16 @@ pub const DEFAULT_WORKERS: usize = 6;
 /// How long a caller waits for one host translation before treating the host
 /// as unavailable (and translating locally). A translation is milliseconds; the
 /// bound only covers a wedged connection.
-const REPLY_TIMEOUT: Duration = Duration::from_secs(120);
+///
+/// It is also the kind 12 socket's own read/write bound
+/// (`client::ShaderChannel`), so the pool's bound and the transport's bound are
+/// one number: a host that is slow but alive is waited for, never converted
+/// into a duplicate in-guest translation. [`DEFAULT_IO_TIMEOUT`] stays the
+/// *control-plane* bound (one submission, one present, one pipeline exchange)
+/// and is not used for a translation frame.
+///
+/// [`DEFAULT_IO_TIMEOUT`]: crate::native_metal::client::DEFAULT_IO_TIMEOUT
+pub(crate) const REPLY_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// One cold translation, as it came out: made on the host, refused by the host,
 /// or not attempted because no host is reachable.

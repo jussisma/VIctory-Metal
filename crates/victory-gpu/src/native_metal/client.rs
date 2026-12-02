@@ -130,6 +130,11 @@ use victory_metal::wire_v3::PROTOCOL_VERSION_V3;
 use crate::native_metal::fence_page_guest::GuestFencePage;
 use crate::native_metal::queue::{NativeQueueError, V3Sink};
 use crate::native_metal::sampler::SamplerStateDesc;
+// One number bounds a host translation on both sides of the channel: the pool's
+// own wait (`REPLY_TIMEOUT`) and the kind 12 socket. Re-exported as a name so a
+// reader here sees *why* a translation frame gets its own bound; it is an alias,
+// not a second value that can drift.
+use crate::native_metal::shader_translate::REPLY_TIMEOUT as SHADER_TRANSLATE_TIMEOUT;
 
 /// Frame kind of the first, authentication frame (`ipc_host::KIND_AUTH`).
 pub const KIND_AUTH: u8 = 1;
@@ -2686,16 +2691,36 @@ impl PipelineChannel {
 struct ShaderChannel {
     endpoint: Endpoint,
     secret: Secret,
+    /// Bound of the control plane: connect and the authenticated hello.
     timeout: Duration,
+    /// Bound of one kind 12 translation exchange, which is bulk compute rather
+    /// than a control round trip. It is the pool's own
+    /// [`SHADER_TRANSLATE_TIMEOUT`], so the pool's wait never outlives (nor is
+    /// outlived by) the socket it sends on.
+    translation_timeout: Duration,
     streams: [Mutex<Option<TcpStream>>; SHADER_TRANSLATE_SOCKETS],
 }
 
 impl ShaderChannel {
+    /// The live channel: the control plane uses `timeout`, a translation its
+    /// own [`SHADER_TRANSLATE_TIMEOUT`].
     fn new(endpoint: Endpoint, secret: Secret, timeout: Duration) -> Self {
+        Self::with_translation_timeout(endpoint, secret, timeout, SHADER_TRANSLATE_TIMEOUT)
+    }
+
+    /// The same channel with an explicit translation bound, so a test observes
+    /// a wedged host in test time instead of after the production 120 s.
+    fn with_translation_timeout(
+        endpoint: Endpoint,
+        secret: Secret,
+        timeout: Duration,
+        translation_timeout: Duration,
+    ) -> Self {
         Self {
             endpoint,
             secret,
             timeout,
+            translation_timeout,
             streams: std::array::from_fn(|_| Mutex::new(None)),
         }
     }
@@ -2716,21 +2741,32 @@ impl ShaderChannel {
             *slot = Some(opened);
         }
         let stream = slot.as_mut().expect("the connection was just opened");
-        let result = write_frame(
-            stream,
-            KIND_SHADER_TRANSLATE,
-            payload,
-            "translate shader",
-            self.timeout,
-        )
-        .and_then(|()| {
-            read_frame(
-                stream,
-                "translate shader",
-                MAX_SHADER_TRANSLATE_LEN,
-                self.timeout,
-            )
-        });
+        // `authenticate` bounded this socket by the control-plane timeout. A
+        // translation is bulk compute, not a control round trip, so raise the
+        // socket's own bound: a host that is busy for longer than one control
+        // deadline still answers on this connection, and its translation is
+        // counted as `offload=host` instead of being repeated in the guest.
+        let result = stream
+            .set_read_timeout(Some(self.translation_timeout))
+            .and_then(|()| stream.set_write_timeout(Some(self.translation_timeout)))
+            .map_err(|source| io_error("configure the socket", self.translation_timeout, source))
+            .and_then(|()| {
+                write_frame(
+                    stream,
+                    KIND_SHADER_TRANSLATE,
+                    payload,
+                    "translate shader",
+                    self.translation_timeout,
+                )
+            })
+            .and_then(|()| {
+                read_frame(
+                    stream,
+                    "translate shader",
+                    MAX_SHADER_TRANSLATE_LEN,
+                    self.translation_timeout,
+                )
+            });
         match result {
             Ok((KIND_SHADER_TRANSLATE_REPLY, reply)) => Ok(reply),
             Ok((kind, _)) => Err(NativeQueueError::Transport(format!(
@@ -2794,13 +2830,32 @@ pub(crate) fn test_shader_session(
     endpoint: &str,
     secret: &[u8],
 ) -> Result<ShaderTranslateSession, TransportError> {
+    test_shader_session_with(endpoint, secret, Duration::from_secs(30), None)
+}
+
+/// [`test_shader_session`] with an explicit control-plane bound and, when
+/// `translation_timeout` is given, an explicit kind 12 bound.
+///
+/// `None` builds the channel with [`ShaderChannel::new`], the constructor the
+/// live guest session uses, so a test observes the production translation
+/// bound. `Some` shortens it, so a test observes a wedged host in test time
+/// rather than after the production 120 s.
+#[cfg(test)]
+pub(crate) fn test_shader_session_with(
+    endpoint: &str,
+    secret: &[u8],
+    timeout: Duration,
+    translation_timeout: Option<Duration>,
+) -> Result<ShaderTranslateSession, TransportError> {
     let endpoint = Endpoint::parse(endpoint)?;
     let secret = Secret::new(secret)?;
-    let channel = Arc::new(ShaderChannel::new(
-        endpoint,
-        Secret::new(secret.bytes())?,
-        Duration::from_secs(30),
-    ));
+    let secret = Secret::new(secret.bytes())?;
+    let channel = Arc::new(match translation_timeout {
+        None => ShaderChannel::new(endpoint, secret, timeout),
+        Some(translation_timeout) => {
+            ShaderChannel::with_translation_timeout(endpoint, secret, timeout, translation_timeout)
+        }
+    });
     // The handle is weak, like a live session's; the test keeps the channel
     // alive for the process so its connections outlive this call.
     let session = ShaderTranslateSession {
@@ -4723,5 +4778,87 @@ mod tests {
             "line breaks are escaped in the bounded preview: {text}"
         );
         drop(client);
+    }
+
+    /// A host that is slow but alive answers on the dedicated translation
+    /// connection.
+    ///
+    /// A kind 12 exchange is bulk compute, not a control round trip: the host
+    /// may be busy for longer than one submission's deadline (a boot that
+    /// compiles 17,005 pipelines at once delayed a real translation reply by
+    /// more than `DEFAULT_IO_TIMEOUT`). The socket must therefore be bounded by
+    /// the translation pool's own reply bound, so that reply is still counted
+    /// as a host translation instead of becoming a duplicate in-guest one.
+    #[test]
+    fn a_slow_but_alive_host_answers_a_translation() {
+        const IO_TIMEOUT: Duration = Duration::from_millis(100);
+        const HOST_DELAY: Duration = Duration::from_millis(500);
+        let reply = b"the host translated the container".to_vec();
+        let expected = reply.clone();
+        let host = TestHost::spawn(move |listener| {
+            let mut stream = accept_authenticated(&listener, &SECRET);
+            let (kind, _request) = TestHost::read_frame(&mut stream);
+            assert_eq!(kind, KIND_SHADER_TRANSLATE, "one kind 12 request");
+            // Longer than the control-plane bound, far shorter than the
+            // translation bound: exactly the shape of a busy host.
+            thread::sleep(HOST_DELAY);
+            TestHost::write_frame(&mut stream, KIND_SHADER_TRANSLATE_REPLY, &reply);
+        });
+
+        // The live constructor (`ShaderChannel::new`), with only the
+        // control-plane bound shortened so the test does not wait 10 s.
+        let session = test_shader_session_with(&host.endpoint(), &SECRET, IO_TIMEOUT, None)
+            .expect("a test translation handle");
+
+        let started = std::time::Instant::now();
+        let answer = session
+            .translate(0, b"a console container")
+            .expect("a slow host still answers a translation");
+        let elapsed = started.elapsed();
+        assert_eq!(answer, expected, "the host's own reply is surfaced");
+        assert!(
+            elapsed > IO_TIMEOUT,
+            "the reply outlived the control-plane bound by construction, so the kind 12 socket \
+             must not be bounded by it (elapsed {elapsed:?})"
+        );
+    }
+
+    /// The translation bound is a liveness bound, not an infinity: a host that
+    /// accepts a request and never answers still surfaces a transport error,
+    /// which is what lets the guest fall back instead of wedging a worker.
+    #[test]
+    fn a_silent_host_still_times_out_a_translation() {
+        const IO_TIMEOUT: Duration = Duration::from_millis(100);
+        const TRANSLATION_TIMEOUT: Duration = Duration::from_millis(150);
+        let host = TestHost::spawn(move |listener| {
+            let mut stream = accept_authenticated(&listener, &SECRET);
+            let (kind, _request) = TestHost::read_frame(&mut stream);
+            assert_eq!(kind, KIND_SHADER_TRANSLATE, "one kind 12 request");
+            // Longer than the test's translation bound, shorter than the test's
+            // own deadline: the client must give up on its own.
+            thread::sleep(Duration::from_millis(500));
+        });
+
+        let session = test_shader_session_with(
+            &host.endpoint(),
+            &SECRET,
+            IO_TIMEOUT,
+            Some(TRANSLATION_TIMEOUT),
+        )
+        .expect("a test translation handle");
+        let started = std::time::Instant::now();
+        let error = session
+            .translate(0, b"a console container")
+            .expect_err("a host that never answers is a transport error");
+        let elapsed = started.elapsed();
+        let text = error.to_string();
+        assert!(
+            text.contains("translate shader") && text.contains("150ms"),
+            "the bound that fired is the translation one: {text}"
+        );
+        assert!(
+            elapsed >= TRANSLATION_TIMEOUT,
+            "the client waited for the host before giving up (elapsed {elapsed:?})"
+        );
     }
 }
