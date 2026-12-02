@@ -318,6 +318,56 @@ pub const VIEW_DESCRIPTOR_INCREMENT: u64 = 32;
 /// heap (the sampler entry of the same per-heap increments).
 pub const SAMPLER_DESCRIPTOR_INCREMENT: u64 = 16;
 
+/// The identity words one bound descriptor heap carries on the wire.
+///
+/// `resolved` is the share range the [`GuestRangeResolver`] returned for the
+/// heap's first descriptor, or `None` when the descriptor memory is not
+/// host-visible (runtime-owned host memory, or committed title memory with no
+/// share file). A resolved range names a kind-2 allocation id and its
+/// allocation byte offset; the offset adds the guest address's in-page byte
+/// because the resolver returns a page-aligned window.
+///
+/// With no range the reference keeps the guest's *provisional* identity:
+/// `allocation_id = start` (a guest virtual address, never a kind-2 id),
+/// generation 1 and offset 0. The wire requires a nonzero handle, so the
+/// provisional form still encodes; the host names it `provisional_identity`
+/// instead of pretending it is a lookup miss. A guest virtual address and a
+/// kind-2 allocation id are different namespaces, so this function only ever
+/// equates them in the provisional case, and that case is never registered.
+#[cfg(any(windows, test, target_os = "macos"))]
+pub fn descriptor_heap_reference(
+    start: u64,
+    stride: u32,
+    count: u32,
+    resolved: Option<GuestRange>,
+) -> DescriptorHeapRefV3 {
+    let (allocation_id, generation, offset) = match resolved {
+        Some(range) if range.allocation_id != 0 && range.generation != 0 => (
+            range.allocation_id,
+            range.generation,
+            range
+                .byte_offset
+                .saturating_add(start & (PAGE - 1)),
+        ),
+        _ => (
+            // Never zero: a wire heap identity with allocation id 0 is a
+            // malformed record the host would refuse before this point.
+            start.max(1),
+            1,
+            0,
+        ),
+    };
+    DescriptorHeapRefV3 {
+        allocation_id,
+        generation,
+        offset,
+        gpu_base: start,
+        stride,
+        count,
+        active: true,
+    }
+}
+
 /// The guest stride of one descriptor of `kind`.
 ///
 /// `kind` must already be known: a field whose kind is not yet classified goes

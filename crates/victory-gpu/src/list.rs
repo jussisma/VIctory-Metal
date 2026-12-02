@@ -2381,8 +2381,7 @@ fn audit_table_first_slot(
 /// heap with no stride or count is a counted, named refusal.
 #[cfg(windows)]
 fn record_active_heaps(this: This, heaps: &[This]) {
-    use crate::native_metal::bindings::PAGE;
-    use victory_metal::wire_v3::{DescriptorHeapRefV3, DescriptorHeapsV3};
+    use victory_metal::wire_v3::DescriptorHeapsV3;
 
     let mut set = DescriptorHeapsV3::default();
     for &handle in heaps {
@@ -2424,31 +2423,23 @@ fn record_active_heaps(this: This, heaps: &[This]) {
             );
             continue;
         }
-        let mut allocation_id = start;
-        let mut generation = 1u32;
-        let mut offset = 0u64;
-        // The host names the heap by the identity its registry knows. When the
-        // descriptor memory is not in the share table, the guest's provisional
-        // identity (its own start, generation 1) is still a valid nonzero key.
-        if let Some(resolver) = crate::native_metal::bindings::resolver()
-            && let Ok(range) = resolver.resolve(start, 1)
-            && range.allocation_id != 0
-            && range.generation != 0
-        {
-            allocation_id = range.allocation_id;
-            generation = range.generation;
-            offset = range.byte_offset + (start & (PAGE - 1));
-            let _ = crate::native_metal::queue::register_resolved_range(&range);
+        let resolved = crate::native_metal::bindings::resolver()
+            .and_then(|resolver| resolver.resolve(start, 1).ok())
+            .filter(|range| range.allocation_id != 0 && range.generation != 0);
+        if resolved.is_none() {
+            note_heap_identity_refusal(this, start, stride, count, samplers);
         }
-        let reference = DescriptorHeapRefV3 {
-            allocation_id,
-            generation,
-            offset,
-            gpu_base: start,
+        let reference = crate::native_metal::bindings::descriptor_heap_reference(
+            start,
             stride,
             count,
-            active: true,
-        };
+            resolved,
+        );
+        if let Some(range) = resolved
+            && let Err(error) = crate::native_metal::queue::register_resolved_range(&range)
+        {
+            note_heap_registration_refusal(this, start, stride, count, samplers, &range, &error);
+        }
         if heap.samplers() {
             set.sampler = Some(reference);
         } else {
@@ -2456,6 +2447,97 @@ fn record_active_heaps(this: This, heaps: &[This]) {
         }
     }
     with_metal(this, |producer| producer.set_descriptor_heaps(set));
+}
+
+/// Bound on the identity lines a boot prints for a heap the share resolver
+/// could not prove.
+#[cfg(windows)]
+const HEAP_IDENTITY_LINES: u32 = 8;
+
+/// Counts one bound heap whose descriptor memory the share resolver could not
+/// prove, and prints its identity words for the first few.
+///
+/// This is the guest half of the whole-heap attribution: the host only sees the
+/// wire identity, so the guest must say whether the range resolved at all, why
+/// not, and whether any host-visible mapping contains the heap start. No
+/// descriptor byte and no title name is ever printed.
+#[cfg(windows)]
+fn note_heap_identity_refusal(this: This, start: u64, stride: u32, count: u32, samplers: bool) {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static LINES: AtomicU32 = AtomicU32::new(0);
+    if LINES.fetch_add(1, Ordering::Relaxed) >= HEAP_IDENTITY_LINES {
+        return;
+    }
+    let (mut list_id, mut list_generation) = (0u64, 0u32);
+    let _ = with_metal(this, |producer| {
+        let identity = producer.identity();
+        list_id = identity.list_id;
+        list_generation = identity.list_generation;
+        Ok(())
+    });
+    let kind = if samplers { "sampler" } else { "resource" };
+    let (reason, mappings, containing) = match crate::native_metal::bindings::resolver() {
+        None => ("no_resolver".to_owned(), 0usize, 0u64),
+        Some(resolver) => {
+            let reason = match resolver.resolve(start, 1) {
+                Err(error) => error.to_string(),
+                Ok(range) => format!(
+                    "resolved_but_zero_identity id={} generation={}",
+                    range.allocation_id, range.generation
+                ),
+            };
+            let mappings = resolver.mappings();
+            let containing = mappings
+                .iter()
+                .find(|mapping| {
+                    start >= mapping.guest_address
+                        && start < mapping.guest_address.saturating_add(mapping.length)
+                })
+                .map(|mapping| mapping.allocation_id)
+                .unwrap_or(0);
+            (reason, mappings.len(), containing)
+        }
+    };
+    eprintln!(
+        "victory-gpu: heap_identity kind={kind} start={start:#x} stride={stride} \
+         count={count} list={list_id} list_generation={list_generation} resolved=no \
+         reason={reason:?} mappings={mappings} containing_allocation={containing:#x} \
+         provisional=yes"
+    );
+}
+
+/// Counts one bound heap whose share allocation could not be registered with
+/// the host, with the same bounded identity words.
+#[cfg(windows)]
+fn note_heap_registration_refusal(
+    this: This,
+    start: u64,
+    stride: u32,
+    count: u32,
+    samplers: bool,
+    range: &crate::native_metal::bindings::GuestRange,
+    error: &crate::native_metal::queue::BufferRegistrationError,
+) {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static LINES: AtomicU32 = AtomicU32::new(0);
+    if LINES.fetch_add(1, Ordering::Relaxed) >= HEAP_IDENTITY_LINES {
+        return;
+    }
+    let (mut list_id, mut list_generation) = (0u64, 0u32);
+    let _ = with_metal(this, |producer| {
+        let identity = producer.identity();
+        list_id = identity.list_id;
+        list_generation = identity.list_generation;
+        Ok(())
+    });
+    let kind = if samplers { "sampler" } else { "resource" };
+    eprintln!(
+        "victory-gpu: heap_identity kind={kind} start={start:#x} stride={stride} \
+         count={count} list={list_id} list_generation={list_generation} resolved=yes \
+         allocation_id={:#x} generation={} offset={:#x} registration=refused \
+         reason={error:?} provisional=no",
+        range.allocation_id, range.generation, range.byte_offset
+    );
 }
 
 /// One descriptor slot as the guest's descriptor memory describes it.

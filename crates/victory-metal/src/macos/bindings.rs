@@ -1671,8 +1671,16 @@ pub const HEAP_KIND_RESOURCE: &str = "resource";
 pub const HEAP_KIND_SAMPLER: &str = "sampler";
 
 /// Bounded classes of an unresolved recorded heap.
-pub const HEAP_UNRESOLVED_CLASSES: [&str; 8] = [
+///
+/// `provisional_identity` is distinct from `no_allocation`: it names the
+/// guest's deliberate fallback identity for a heap whose descriptor memory the
+/// share resolver could not prove (`allocation_id = gpu_base`, generation 1,
+/// offset 0). Such an id can never be a kind-2 allocation id, so the host's
+/// registry can never contain it; keeping the two separate stops a guest-side
+/// sharing gap from reading like a host lookup bug.
+pub const HEAP_UNRESOLVED_CLASSES: [&str; 9] = [
     "no_allocation",
+    "provisional_identity",
     "not_shared",
     "bad_geometry",
     "over_cap",
@@ -1683,7 +1691,7 @@ pub const HEAP_UNRESOLVED_CLASSES: [&str; 8] = [
 ];
 
 const HEAP_KIND_COUNT: usize = 2;
-const HEAP_CLASS_COUNT: usize = 8;
+const HEAP_CLASS_COUNT: usize = 9;
 
 static HEAP_WHOLE_BOUND: [std::sync::atomic::AtomicU64; HEAP_KIND_COUNT] =
     [const { std::sync::atomic::AtomicU64::new(0) }; HEAP_KIND_COUNT];
@@ -1764,6 +1772,72 @@ pub fn note_heap_unresolved_count(kind: &str, class: &'static str, count: u64) {
 /// Counts the descriptor entries a whole-heap bind actually resolved.
 pub fn note_heap_bound_descriptors(count: u64) {
     HEAP_BOUND_DESCRIPTORS.fetch_add(count, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Identity words of one refused whole-heap conversion.
+///
+/// Emitted at most [`HEAP_REFUSAL_DETAIL_LINES`] times per process, so a title
+/// that retries the same unreadable heap every submission cannot grow the log.
+/// No payload byte and no guest name is ever carried: only geometry and the
+/// two identity words the wire carried.
+#[derive(Debug, Clone, Copy)]
+pub struct HeapRefusalDetail {
+    /// Heap kind (`resource` or `sampler`).
+    pub kind: &'static str,
+    /// Fixed refusal class, one of [`HEAP_UNRESOLVED_CLASSES`].
+    pub class: &'static str,
+    /// Wire `allocation_id`.
+    pub allocation_id: u64,
+    /// Wire `generation`.
+    pub generation: u32,
+    /// Wire `gpu_base` (the guest address of descriptor 0).
+    pub gpu_base: u64,
+    /// Wire `offset` (descriptor 0's byte offset in the allocation).
+    pub offset: u64,
+    /// Wire `stride`.
+    pub stride: u32,
+    /// Wire `count`.
+    pub count: u32,
+    /// Wire `active`.
+    pub active: bool,
+    /// Whether the host's allocation map held the exact `(id, generation)`.
+    pub allocation_matched: bool,
+}
+
+/// Bound on [`HeapRefusalDetail`] lines printed per process.
+pub const HEAP_REFUSAL_DETAIL_LINES: u64 = 8;
+
+/// Counts and prints one bounded whole-heap refusal detail.
+pub fn note_heap_refusal_detail(detail: HeapRefusalDetail) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NOTES: AtomicU64 = AtomicU64::new(0);
+    if NOTES.fetch_add(1, Ordering::Relaxed) >= HEAP_REFUSAL_DETAIL_LINES {
+        return;
+    }
+    let provisional = detail.allocation_id == detail.gpu_base
+        && detail.generation == 1
+        && detail.offset == 0;
+    // The host registry is keyed by kind-2 allocation id and carries no guest
+    // virtual base, so it cannot answer "does [base, base+len) contain
+    // gpu_base" itself. `provisional_identity` is the host-visible signature of
+    // the guest's fallback (`allocation_id = gpu_base`), which proves the two
+    // address spaces disagree; the guest-side line carries the mapping search.
+    eprintln!(
+        "victory-metal-host: heap_refusal kind={} class={} allocation_id={:#x} \
+         generation={} gpu_base={:#x} offset={:#x} stride={} count={} active={} \
+         allocation_matched={} provisional_identity={} guest_base_in_host_registry=unknown",
+        detail.kind,
+        detail.class,
+        detail.allocation_id,
+        detail.generation,
+        detail.gpu_base,
+        detail.offset,
+        detail.stride,
+        detail.count,
+        detail.active,
+        detail.allocation_matched,
+        provisional,
+    );
 }
 
 /// Bounded census of whole/empty/unresolved heap binds.

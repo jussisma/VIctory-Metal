@@ -9705,12 +9705,21 @@ const RDNA2_VIEW_DESCRIPTOR_BYTES: usize = 32;
 const RDNA2_SAMPLER_DESCRIPTOR_BYTES: usize = 16;
 /// Tag the guest runtime writes into a slot it owns (`b"vVIE"` little-endian).
 const GUEST_DESCRIPTOR_RECORD_TAG: u32 = u32::from_le_bytes(*b"vVIE");
-/// Upper bound on one whole-heap argument buffer (2^16 entries, 1.5 MiB).
+/// Byte budget for one converted whole-heap argument buffer.
 ///
-/// A heap past this is counted `over_cap` and keeps the empty bind rather than
-/// allocating an argument buffer large enough to stall or exhaust the frame;
-/// the measured world heaps are well below it.
-const MAX_WHOLE_HEAP_DESCRIPTORS: usize = 1 << 16;
+/// The converted form carries one [`TEXTURE_DESCRIPTOR_BYTES`] entry per heap
+/// descriptor, so this is also a descriptor bound: `24 MiB / 24 = 2^20`
+/// entries. The bound is deliberately above the largest legal heap the
+/// renderer has measured (a few hundred thousand descriptors, well past the
+/// old `2^16` entry limit) while keeping one bind's argument buffer explicit
+/// and finite. A heap past it is still a named `over_cap` refusal, never a
+/// silently empty bind.
+const MAX_WHOLE_HEAP_BYTES: usize = 24 << 20;
+/// Upper bound on one whole-heap argument buffer (`2^20` descriptors).
+const MAX_WHOLE_HEAP_DESCRIPTORS: usize = MAX_WHOLE_HEAP_BYTES / TEXTURE_DESCRIPTOR_BYTES;
+/// Upper bound on the descriptor bytes one conversion reads from the backing
+/// (`2^20` view descriptors at 32 bytes, or the sampler equivalent).
+const MAX_WHOLE_HEAP_SOURCE_BYTES: usize = 32 << 20;
 /// First RDNA 2 image descriptor `TYPE`; 8..=15 are images.
 const RDNA2_IMAGE_TYPE_FIRST: u32 = 8;
 /// Last RDNA 2 image descriptor `TYPE`.
@@ -9881,6 +9890,35 @@ fn write_whole_heap_entry(out: &mut Vec<u8>, first: u64, second: u64, third: u64
     out.extend_from_slice(&third.to_le_bytes());
 }
 
+/// Emits one bounded identity line for a refused whole-heap conversion.
+///
+/// The words are the wire's own; no descriptor byte and no guest name is
+/// carried. `allocation_matched` says whether the host's allocation map held
+/// the exact `(allocation_id, generation)` the guest sent.
+fn note_whole_heap_refusal(
+    heap: &crate::wire_v3::DescriptorHeapRefV3,
+    sampler: bool,
+    class: &'static str,
+    allocation_matched: bool,
+) {
+    crate::macos::bindings::note_heap_refusal_detail(crate::macos::bindings::HeapRefusalDetail {
+        kind: if sampler {
+            crate::macos::bindings::HEAP_KIND_SAMPLER
+        } else {
+            crate::macos::bindings::HEAP_KIND_RESOURCE
+        },
+        class,
+        allocation_id: heap.allocation_id,
+        generation: heap.generation,
+        gpu_base: heap.gpu_base,
+        offset: heap.offset,
+        stride: heap.stride,
+        count: heap.count,
+        active: heap.active,
+        allocation_matched,
+    });
+}
+
 impl PendingHeapSlice {
     /// Builds the whole-heap slice from the recorded heap geometry (C70D).
     ///
@@ -9908,31 +9946,62 @@ impl PendingHeapSlice {
         };
         let stride = usize::try_from(heap.stride).map_err(|_| "bad_geometry")?;
         if stride < expected {
+            note_whole_heap_refusal(heap, sampler, "bad_geometry", false);
             return Err("bad_geometry");
         }
         let count = usize::try_from(heap.count).map_err(|_| "bad_geometry")?;
         if count == 0 {
+            note_whole_heap_refusal(heap, sampler, "bad_geometry", false);
             return Err("bad_geometry");
         }
+        // Whether the host holds the exact identity the guest sent, computed
+        // before the cap so an `over_cap` line still says whether the backing
+        // was reachable at all.
+        let allocation_matched = allocations
+            .contains_key(&(heap.allocation_id, heap.generation));
+        // Upper bounds are checked before any read: a heap past the byte
+        // budget is a named refusal that still carries its identity, never a
+        // silent empty bind.
         if count > MAX_WHOLE_HEAP_DESCRIPTORS {
+            note_whole_heap_refusal(heap, sampler, "over_cap", allocation_matched);
+            return Err("over_cap");
+        }
+        let length = count.checked_mul(stride).ok_or("over_cap")?;
+        if length > MAX_WHOLE_HEAP_SOURCE_BYTES {
+            note_whole_heap_refusal(heap, sampler, "over_cap", allocation_matched);
             return Err("over_cap");
         }
         let Some(vm) = allocations
             .get(&(heap.allocation_id, heap.generation))
             .copied()
         else {
-            return Err("no_allocation");
+            // The guest keeps a provisional identity when the share resolver
+            // cannot prove the descriptor memory (`allocation_id = gpu_base`,
+            // generation 1, offset 0). That id is a guest virtual address, not
+            // a kind-2 allocation id, so failing to find it is the guest-side
+            // sharing gap, named as its own class.
+            let provisional = heap.allocation_id == heap.gpu_base
+                && heap.generation == 1
+                && heap.offset == 0;
+            let class = if provisional {
+                "provisional_identity"
+            } else {
+                "no_allocation"
+            };
+            note_whole_heap_refusal(heap, sampler, class, false);
+            return Err(class);
         };
         let Some((buffer, buffer_len)) = state
             .buffers
             .get(&vm.0)
             .map(|known| (known.buffer.as_raw(), known.len))
         else {
+            note_whole_heap_refusal(heap, sampler, "no_allocation", true);
             return Err("no_allocation");
         };
         let offset = usize::try_from(heap.offset).map_err(|_| "bad_geometry")?;
-        let length = count.checked_mul(stride).ok_or("over_cap")?;
         let Some(raw) = copy_readable_bytes(buffer, offset, length) else {
+            note_whole_heap_refusal(heap, sampler, "not_shared", true);
             return Err("not_shared");
         };
 
@@ -9943,7 +10012,8 @@ impl PendingHeapSlice {
         let mut seen_sampled: std::collections::HashSet<usize> = std::collections::HashSet::new();
         let mut sampled_textures: Vec<usize> = Vec::new();
         let mut resolved = 0usize;
-        let mut classes: [usize; 8] = [0; 8];
+        let mut classes: [usize; crate::macos::bindings::HEAP_UNRESOLVED_CLASSES.len()] =
+            [0; crate::macos::bindings::HEAP_UNRESOLVED_CLASSES.len()];
         let class_slot = |class: &'static str| {
             crate::macos::bindings::HEAP_UNRESOLVED_CLASSES
                 .iter()
@@ -28924,18 +28994,26 @@ mod whole_heap_tests {
 
     impl Page {
         fn new() -> Self {
+            Self::sized(BYTES)
+        }
+
+        /// A page-aligned allocation of `len` bytes, rounded up to the
+        /// registration page so a large synthetic heap can be registered
+        /// zero-copy.
+        fn sized(len: usize) -> Self {
+            let len = len.div_ceil(BYTES) * BYTES;
             let mut raw: *mut std::ffi::c_void = std::ptr::null_mut();
             // SAFETY: `posix_memalign` writes a 16 KiB-aligned allocation here.
-            let rc = unsafe { posix_memalign(&mut raw, BYTES, BYTES) };
+            let rc = unsafe { posix_memalign(&mut raw, BYTES, len) };
             assert_eq!(rc, 0, "posix_memalign failed");
             assert!(!raw.is_null());
-            // SAFETY: the allocation is `BYTES` writable bytes.
-            unsafe { std::ptr::write_bytes(raw.cast::<u8>(), 0, BYTES) };
+            // SAFETY: the allocation is `len` writable bytes.
+            unsafe { std::ptr::write_bytes(raw.cast::<u8>(), 0, len) };
             Self(raw)
         }
 
         fn bytes(&mut self) -> &mut [u8] {
-            // SAFETY: the page is one live `BYTES`-byte allocation.
+            // SAFETY: the page is one live allocation of at least `BYTES`.
             unsafe { std::slice::from_raw_parts_mut(self.0.cast::<u8>(), BYTES) }
         }
 
@@ -29295,6 +29373,287 @@ mod whole_heap_tests {
         );
         assert!(census.contains("heap_bound_descriptors=3000"), "{census}");
         assert!(census.contains("sampler@sampler_shape:3"), "{census}");
+    }
+
+    /// A registered allocation whose descriptor 0 is the allocation's first
+    /// byte resolves at offset 0, not by a guessed address.
+    #[test]
+    fn a_registered_allocation_at_its_base_converts() {
+        bindings::reset_heap_bind_counters();
+        let transport = DirectMetalTransport::new().expect("Metal device should open");
+        let device = transport.device_raw();
+        let mut page = Page::new();
+        write_words(
+            page.bytes(),
+            0,
+            &[0b0000_0010, 0, 0b0000_0100_0100_0000, 0],
+        );
+        // SAFETY: 16 KiB aligned, zeroed, outlives the slice.
+        let heap_id = unsafe { transport.register_zerocopy(page.raw(), BYTES) }
+            .expect("heap page must register");
+        let mut allocations = HashMap::new();
+        allocations.insert((11u64, 1u32), heap_id);
+        let heap = DescriptorHeapRefV3 {
+            allocation_id: 11,
+            generation: 1,
+            offset: 0,
+            gpu_base: 0x0400_0000,
+            stride: 16,
+            count: 2,
+            active: true,
+        };
+        let mut state = transport.lock_state().expect("state");
+        let (slice, resolved) = PendingHeapSlice::from_whole_heap(
+            &mut state,
+            device,
+            &allocations,
+            &heap,
+            true,
+            ShaderStage::Compute,
+        )
+        .expect("a registered base allocation converts");
+        assert_eq!(resolved, 1);
+        assert_eq!(slice.bytes.len(), 2 * TEXTURE_DESCRIPTOR_BYTES);
+        assert_ne!(read_u64(&slice.bytes, 0), 0);
+        let census = bindings::heap_bind_census();
+        assert!(census.contains("heap_unresolved=[]"), "{census}");
+        drop(state);
+        transport.unregister_buffer(heap_id).expect("unregister");
+    }
+
+    /// The guest may name a heap that starts inside its allocation: the wire
+    /// offset selects descriptor 0 and the conversion reads exactly there.
+    #[test]
+    fn an_interior_heap_offset_reads_at_that_offset() {
+        bindings::reset_heap_bind_counters();
+        let transport = DirectMetalTransport::new().expect("Metal device should open");
+        let device = transport.device_raw();
+        const OFF: usize = 0x100;
+        let mut page = Page::new();
+        write_words(
+            page.bytes(),
+            OFF,
+            &[0b0000_0010, 0, 0b0000_0100_0100_0000, 0],
+        );
+        // SAFETY: 16 KiB aligned, zeroed, outlives the slice.
+        let heap_id = unsafe { transport.register_zerocopy(page.raw(), BYTES) }
+            .expect("heap page must register");
+        let mut allocations = HashMap::new();
+        allocations.insert((12u64, 1u32), heap_id);
+        let heap = DescriptorHeapRefV3 {
+            allocation_id: 12,
+            generation: 1,
+            offset: OFF as u64,
+            gpu_base: 0x0500_0000 + OFF as u64,
+            stride: 16,
+            count: 1,
+            active: true,
+        };
+        let mut state = transport.lock_state().expect("state");
+        let (slice, resolved) = PendingHeapSlice::from_whole_heap(
+            &mut state,
+            device,
+            &allocations,
+            &heap,
+            true,
+            ShaderStage::Compute,
+        )
+        .expect("an interior heap starts at its wire offset");
+        assert_eq!(resolved, 1, "the descriptor lives at the wire offset");
+        assert_ne!(read_u64(&slice.bytes, 0), 0);
+        drop(state);
+        transport.unregister_buffer(heap_id).expect("unregister");
+    }
+
+    /// An id the host never registered is `no_allocation`, not a silent bind.
+    #[test]
+    fn an_unknown_allocation_is_refused_by_name() {
+        bindings::reset_heap_bind_counters();
+        let transport = DirectMetalTransport::new().expect("Metal device should open");
+        let heap = DescriptorHeapRefV3 {
+            allocation_id: 41,
+            generation: 1,
+            offset: 0,
+            gpu_base: 0x0600_0000,
+            stride: 16,
+            count: 4,
+            active: true,
+        };
+        let mut state = transport.lock_state().expect("state");
+        let class = match PendingHeapSlice::from_whole_heap(
+            &mut state,
+            std::ptr::null_mut(),
+            &HashMap::new(),
+            &heap,
+            true,
+            ShaderStage::Compute,
+        ) {
+            Ok(_) => panic!("an unknown allocation must refuse"),
+            Err(class) => class,
+        };
+        assert_eq!(class, "no_allocation");
+        // The production call site maps the class to the counter; do the same
+        // so the census assertion covers the mapping and not only the string.
+        bindings::note_heap_unresolved(bindings::HEAP_KIND_SAMPLER, class);
+        let census = bindings::heap_bind_census();
+        assert!(census.contains("sampler@no_allocation:1"), "{census}");
+    }
+
+    /// The guest's provisional identity (`allocation_id = gpu_base`) names the
+    /// guest-side sharing gap, distinct from a host lookup miss.
+    #[test]
+    fn a_provisional_identity_names_its_cause() {
+        bindings::reset_heap_bind_counters();
+        let transport = DirectMetalTransport::new().expect("Metal device should open");
+        let heap = DescriptorHeapRefV3 {
+            allocation_id: 0x0700_0000,
+            generation: 1,
+            offset: 0,
+            gpu_base: 0x0700_0000,
+            stride: 16,
+            count: 8,
+            active: true,
+        };
+        let mut state = transport.lock_state().expect("state");
+        let class = match PendingHeapSlice::from_whole_heap(
+            &mut state,
+            std::ptr::null_mut(),
+            &HashMap::new(),
+            &heap,
+            true,
+            ShaderStage::Compute,
+        ) {
+            Ok(_) => panic!("a provisional identity must refuse"),
+            Err(class) => class,
+        };
+        assert_eq!(class, "provisional_identity");
+        bindings::note_heap_unresolved(bindings::HEAP_KIND_SAMPLER, class);
+        let census = bindings::heap_bind_census();
+        assert!(
+            census.contains("sampler@provisional_identity:1"),
+            "{census}"
+        );
+        assert!(!census.contains("sampler@no_allocation"), "{census}");
+    }
+
+    /// A heap past the byte budget is a named `over_cap` with its identity, and
+    /// a heap just past the *old* `2^16` cap still converts.
+    #[test]
+    fn the_cap_is_a_named_byte_budget_not_a_silent_empty_bind() {
+        bindings::reset_heap_bind_counters();
+        let transport = DirectMetalTransport::new().expect("Metal device should open");
+        let too_big = DescriptorHeapRefV3 {
+            allocation_id: 51,
+            generation: 1,
+            offset: 0,
+            gpu_base: 0x0800_0000,
+            stride: 16,
+            count: u32::try_from(MAX_WHOLE_HEAP_DESCRIPTORS + 1).expect("cap fits u32"),
+            active: true,
+        };
+        {
+            let mut state = transport.lock_state().expect("state");
+            let class = match PendingHeapSlice::from_whole_heap(
+                &mut state,
+                std::ptr::null_mut(),
+                &HashMap::new(),
+                &too_big,
+                true,
+                ShaderStage::Compute,
+            ) {
+                Ok(_) => panic!("a heap past the byte budget must refuse"),
+                Err(class) => class,
+            };
+            assert_eq!(class, "over_cap");
+            bindings::note_heap_unresolved(bindings::HEAP_KIND_SAMPLER, class);
+        }
+        let census = bindings::heap_bind_census();
+        assert!(census.contains("sampler@over_cap:1"), "{census}");
+
+        // The old per-bind cap was 2^16; one descriptor past it is still a
+        // legal heap under the documented byte budget and must convert.
+        bindings::reset_heap_bind_counters();
+        const OLD_CAP: usize = 1 << 16;
+        let count = OLD_CAP + 1;
+        let device = transport.device_raw();
+        let mut page = Page::sized(count * RDNA2_SAMPLER_DESCRIPTOR_BYTES);
+        write_words(
+            page.bytes(),
+            0,
+            &[0b0000_0010, 0, 0b0000_0100_0100_0000, 0],
+        );
+        let len = count * RDNA2_SAMPLER_DESCRIPTOR_BYTES;
+        // SAFETY: the page is 16 KiB aligned and `len` rounded to page size.
+        let heap_id = unsafe { transport.register_zerocopy(page.raw(), len.div_ceil(BYTES) * BYTES) }
+            .expect("large heap page must register");
+        let mut allocations = HashMap::new();
+        allocations.insert((52u64, 1u32), heap_id);
+        let heap = DescriptorHeapRefV3 {
+            allocation_id: 52,
+            generation: 1,
+            offset: 0,
+            gpu_base: 0x0900_0000,
+            stride: 16,
+            count: u32::try_from(count).expect("count fits u32"),
+            active: true,
+        };
+        let mut state = transport.lock_state().expect("state");
+        let (slice, resolved) = PendingHeapSlice::from_whole_heap(
+            &mut state,
+            device,
+            &allocations,
+            &heap,
+            true,
+            ShaderStage::Compute,
+        )
+        .expect("a legal heap past the old cap converts");
+        assert_eq!(resolved, 1, "the one real sampler resolves");
+        assert_eq!(slice.bytes.len(), count * TEXTURE_DESCRIPTOR_BYTES);
+        let census = bindings::heap_bind_census();
+        assert!(census.contains("heap_unresolved=[]"), "{census}");
+        drop(state);
+        transport.unregister_buffer(heap_id).expect("unregister");
+    }
+
+    /// A range the host cannot read is `not_shared`, never a zeroed heap.
+    #[test]
+    fn an_unreadable_range_is_not_shared() {
+        bindings::reset_heap_bind_counters();
+        let transport = DirectMetalTransport::new().expect("Metal device should open");
+        let device = transport.device_raw();
+        let page = Page::new();
+        // SAFETY: 16 KiB aligned, zeroed, outlives the call.
+        let heap_id = unsafe { transport.register_zerocopy(page.raw(), BYTES) }
+            .expect("page must register");
+        let mut allocations = HashMap::new();
+        allocations.insert((61u64, 1u32), heap_id);
+        let heap = DescriptorHeapRefV3 {
+            allocation_id: 61,
+            generation: 1,
+            offset: (BYTES - 16) as u64,
+            gpu_base: 0x0A00_0000,
+            stride: 16,
+            count: 4,
+            active: true,
+        };
+        let mut state = transport.lock_state().expect("state");
+        let class = match PendingHeapSlice::from_whole_heap(
+            &mut state,
+            device,
+            &allocations,
+            &heap,
+            true,
+            ShaderStage::Compute,
+        ) {
+            Ok(_) => panic!("an unreadable range must refuse"),
+            Err(class) => class,
+        };
+        assert_eq!(class, "not_shared");
+        bindings::note_heap_unresolved(bindings::HEAP_KIND_SAMPLER, class);
+        let census = bindings::heap_bind_census();
+        assert!(census.contains("sampler@not_shared:1"), "{census}");
+        drop(state);
+        transport.unregister_buffer(heap_id).expect("unregister");
     }
 }
 
