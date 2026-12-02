@@ -10158,7 +10158,8 @@ impl PendingHeapSlice {
                             };
                             state.samplers.insert(id, state_object);
                         }
-                        write_whole_heap_entry(&mut bytes, id, 0, 0);
+                        let sampler = state.samplers.get(&id).expect("inserted sampler").as_raw();
+                        write_whole_heap_entry(&mut bytes, resource_gpu_id(sampler), 0, 0);
                         resolved += 1;
                     }
                     WholeHeapSlot::Unresolved(class) => {
@@ -21234,6 +21235,12 @@ impl DirectMetalTransport {
         // SAFETY: `descriptor` is a live `MTLSamplerDescriptor` and every
         // property takes a documented `NSUInteger` filter/address mode.
         unsafe {
+            objc::msg_send_void_u8(
+                descriptor.as_raw(),
+                objc::sel(c"setSupportArgumentBuffers:"),
+                1,
+            );
+
             objc::msg_send_void_usize(
                 descriptor.as_raw(),
                 objc::sel(c"setMinFilter:"),

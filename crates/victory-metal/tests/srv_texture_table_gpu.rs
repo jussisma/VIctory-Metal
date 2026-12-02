@@ -2053,3 +2053,197 @@ fn an_adopted_declared_table_binds_a_buffer_texture_set() {
         census.mix_keys[0].key.outcome
     );
 }
+
+#[test]
+#[ignore = "hardware: needs the Metal toolchain and the GPU lock"]
+fn a_streamed_whole_sampler_heap_filters_exact_pixels_without_a_shared_allocation() {
+    use victory_metal::wire_v3::{DescriptorHeapSlotV3, DescriptorHeapUpdateV3};
+    let source = SRV_TABLE_MSL
+        .split("fragment float4 srv_fragment")
+        .next()
+        .unwrap();
+    let source = format!(
+        "{source}
+fragment float4 srv_fragment(
+    device const TextureDescriptor *res_desc_heap_ab [[buffer(0)]],
+    device const SamplerDescriptor *smp_desc_heap_ab [[buffer(1)]]) {{
+    return res_desc_heap_ab[19].duplicate.sample(smp_desc_heap_ab[2047].state, float2(0.375, 0.5));
+}}
+"
+    );
+    let dir = TempDir::new("whole-sampler-residency");
+    let library = compile_metallib(dir.path(), "direct_sampler", &source);
+    let transport = DirectMetalTransport::new().expect("Metal device");
+    transport
+        .register_registry_texture(
+            TEXTURE0,
+            rgba8_desc(2, 2, TextureUsage::sampled(), "sample source"),
+        )
+        .expect("register source");
+    transport
+        .register_registry_texture(
+            TARGET,
+            rgba8_desc(
+                EDGE,
+                EDGE,
+                TextureUsage::color_attachment(),
+                "sample target",
+            ),
+        )
+        .expect("register target");
+    let make_sampler = |id, filter| {
+        transport
+            .register_sampler(
+                id,
+                SamplerDesc {
+                    min_filter: filter,
+                    mag_filter: filter,
+                    s_address_mode: 0,
+                    t_address_mode: 0,
+                    r_address_mode: 0,
+                },
+            )
+            .expect("register sampler");
+    };
+    make_sampler(SAMPLER, 1);
+    make_sampler(SAMPLER + 1, 0);
+
+    let mut upload = HostPage::new(PAGE_BYTES);
+    for row in 0..2 {
+        upload.write(row * ROW_PITCH, &[16, 32, 64, 255, 80, 96, 128, 255]);
+    }
+    // SAFETY: the upload page is aligned and lives through both GPU submissions.
+    let upload_id =
+        unsafe { transport.register_zerocopy(upload.raw(), PAGE_BYTES) }.expect("register upload");
+    let allocations = HashMap::from([
+        ((ALLOC_TARGET, 1), VmBufferId(TARGET)),
+        ((ALLOC_TEXTURE0, 1), VmBufferId(TEXTURE0)),
+        ((ALLOC_UPLOAD, 1), upload_id),
+    ]);
+    const PIPELINE: u64 = 0xC720;
+    let fragment = RootSignatureLayout::from_parameters(ReflectedStage::Fragment, &[])
+        .expect("fragment layout");
+    transport
+        .register_content_hashed_graphics_pipeline(
+            PIPELINE,
+            &library,
+            "srv_vertex",
+            &PipelineState {
+                color_formats: vec![TextureFormat::Rgba8Unorm],
+                fragment_entry: Some("srv_fragment".to_string()),
+                ..Default::default()
+            }
+            .encode(PipelineStage::Graphics),
+            PipelineAbi::graphics(None, Some(fragment)),
+        )
+        .expect("register pipeline");
+    let resource = DescriptorHeapRefV3 {
+        allocation_id: 0xC721,
+        generation: 1,
+        offset: 0,
+        gpu_base: 0x400000,
+        stride: 32,
+        count: 32,
+        active: true,
+    };
+    let sampler = DescriptorHeapRefV3 {
+        allocation_id: 0xC722,
+        generation: 1,
+        offset: 0,
+        gpu_base: 0x800000,
+        stride: 16,
+        count: 2048,
+        active: true,
+    };
+    for (sequence, handle, expected) in [
+        (1, SAMPLER, [32, 48, 80, 255]),
+        (2, SAMPLER + 1, [16, 32, 64, 255]),
+    ] {
+        let version = u64::from(sequence);
+        let mut commands = Vec::new();
+        if sequence == 1 {
+            commands.push(CommandV3::UpdateDescriptorHeap(DescriptorHeapUpdateV3 {
+                heap: Some(resource),
+                previous_version: 0,
+                version: 1,
+                slots: vec![DescriptorHeapSlotV3 {
+                    index: 19,
+                    view_stride: 0,
+                    descriptor: Some(DescriptorTableEntryV3::Texture(TEXTURE0)),
+                }],
+            }));
+        }
+        commands.push(CommandV3::UpdateDescriptorHeap(DescriptorHeapUpdateV3 {
+            heap: Some(sampler),
+            previous_version: version - 1,
+            version,
+            slots: vec![DescriptorHeapSlotV3 {
+                index: 2047,
+                view_stride: 0,
+                descriptor: Some(DescriptorTableEntryV3::Sampler(handle)),
+            }],
+        }));
+        if sequence == 1 {
+            commands.push(CommandV3::CopyBufferToTexture(CopyBufferToTexture {
+                allocation_id: ALLOC_UPLOAD,
+                generation: 1,
+                destination_allocation_id: ALLOC_TEXTURE0,
+                destination_generation: 1,
+                offset: 0,
+                bytes_per_row: ROW_PITCH as u32,
+                bytes_per_image: (ROW_PITCH * 2) as u32,
+                extent: [2, 2, 1],
+                mip_level: 0,
+                slice: 0,
+                origin: [0; 3],
+            }));
+        }
+        commands.extend([
+            CommandV3::SetDescriptorHeaps(DescriptorHeapsV3 {
+                cbv_srv_uav: Some(resource),
+                sampler: Some(sampler),
+            }),
+            CommandV3::BeginRenderPass(BeginRenderPass {
+                colors: vec![color_attachment(ALLOC_TARGET, [0.0; 4])],
+                depth_stencil: None,
+            }),
+            CommandV3::SetGraphicsPipeline(PipelineRef {
+                pipeline_id: PIPELINE,
+            }),
+            CommandV3::SetViewport(full_viewport()),
+            CommandV3::SetScissor(full_scissor()),
+            CommandV3::SetPrimitiveTopology(PrimitiveTopology::TriangleList),
+            CommandV3::Draw(DrawState {
+                vertex_count: 3,
+                instance_count: 1,
+                start_vertex: 0,
+                start_instance: 0,
+            }),
+            CommandV3::EndRenderPass,
+        ]);
+        assert_eq!(
+            transport
+                .submit_v3(
+                    &SubmissionV3 {
+                        sequence,
+                        list: None,
+                        commands
+                    },
+                    &allocations
+                )
+                .expect("submit filtered quad")
+                .status,
+            ReplyStatus::Ok
+        );
+        transport.wait_for_gpu().expect("filtered quad completes");
+        let pixels = transport
+            .read_registered_texture_rgba8(TARGET)
+            .expect("sampled target");
+        assert_uniform(&pixels, expected, "streamed sampler readback");
+        eprintln!("whole sampler GPU readback index=2047 version={version} rgba={expected:?}");
+    }
+    assert_eq!(transport.async_submit_stats().failed, 0);
+    transport
+        .unregister_buffer(upload_id)
+        .expect("unregister upload");
+}
