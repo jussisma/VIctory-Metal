@@ -105,12 +105,13 @@
 //! * [`CONTROL`] — an indirect (computed) jump, which has no structured form
 //!   to lay out per slot, or a stage that is not a compute program. A branch,
 //!   loop or join is lowered (see "Structured control flow").
-//! * [`LDS`] — LDS one console wave shares without barriers: a read of
-//!   another lane's dword would need a value from the other slot's *thread*.
-//! * [`ATOMIC`] — the two slots' atomics would run one after the other, not
-//!   in the console's single wave order.
-//! * [`LOAD`] — a per-lane buffer/image read: re-reading it for slot 1 at the
-//!   console lane's address is not proven to see the same memory.
+//! * [`LDS`] — LDS one console wave shares in a shape that is not lane-local
+//!   ("Memory", below): a read of another lane's dword would need a value from
+//!   the other slot's *thread*.
+//! * [`ATOMIC`] — an atomic whose update or result the two passes' order could
+//!   make observable ("Memory").
+//! * [`LOAD`] — a per-lane buffer/image/raw read the program's writes are not
+//!   proven disjoint from ("Memory").
 //! * [`MULTI_WAVE`] — a group of several console waves: the reported slot
 //!   arithmetic (`console_flat`) covers it, but the body duplication of a
 //!   multi-wave group's thread ids is not lowered here.
@@ -119,6 +120,74 @@
 //! * [`INDEX`] — a resource descriptor index that differs between the slots:
 //!   the handle would have to be made twice, which the entry-block handle
 //!   cache does not do.
+//!
+//! # Memory: when the two passes are one console instruction
+//!
+//! The whole console body runs once for slot 0 (console lanes 0..32) and then
+//! again for slot 1 (lanes 32..64), in that order, inside one host thread, so
+//! **every memory effect of slot 0's pass is visible to an access of slot 1's
+//! pass**. The console's single 64-lane instruction has no such order. A
+//! memory class is therefore admitted only when the order cannot be observed;
+//! everything else keeps its named refusal. (Concurrency between the two
+//! 32-lane passes is not the issue — they are sequential by construction.)
+//!
+//! ## A per-lane read ([`LOAD`])
+//!
+//! The passes are one instruction when the program **writes no memory at all**
+//! (no buffer/image store, no `global`/`flat`/`scratch` store, no atomic, no
+//! LDS write): every pass then reads one immutable image, so no order is
+//! observable, and a re-read at the console lane's own address is the same
+//! read. That is the live title's read-only compute class.
+//!
+//! A program that writes keeps saying no unless the write is proven disjoint
+//! from every read **in address**, which holds in any block order and any
+//! control flow — this is *not* a "store before the load" proof, which would
+//! need the structured CFG's order in loops, branches and joins. Two buffer
+//! accesses are compared only when both name the same descriptor (the same
+//! [`Source`]), the same `offen`/`idxen` shape, the same offset VGPR value and
+//! the same scalar offset, and their byte windows `[imm, imm + 4 * count)`
+//! both lie inside one per-lane window of a common stride `S`, and do not
+//! overlap. Then no lane of the first pass writes a byte any lane of the
+//! second pass reads. A `ds_*` write is another memory space and cannot alias
+//! a buffer read. A raw `global`/`flat` read or an `image_bvh` ray query reads
+//! title memory at a computed address that no write can be shown disjoint
+//! from, and an `idxen` address is scaled by the descriptor's own stride
+//! (which the pass does not know): those keep [`LOAD`] unless the program is
+//! write-free. A scalar or descriptor read that needs a VGPR stays [`INDEX`].
+//!
+//! ## An atomic ([`ATOMIC`])
+//!
+//! The final memory state is the same in either pass order only when every
+//! update is commutative and associative, every result (the VGPR the hardware
+//! returns with GLC, and SCC) is unused, and every atomic in the program is the
+//! **same** operation: `and` then `or` does not commute with `or` then `and`,
+//! and two different minima of a set also differ. Admitted: `buffer_atomic_` /
+//! `global_atomic_` `add`, `and`, `or`, `xor`, `smin`, `smax`, `umin`, `umax`,
+//! `inc`, `dec`, without GLC. `swap`, `cmpswap`, `sub`, `csub`, the float
+//! forms, the `_x2` forms, the image forms and the scalar forms keep
+//! [`ATOMIC`]. A read beside an admitted atomic keeps [`LOAD`] — a read after
+//! the atomic would see one pass's update where the console's one instruction
+//! shows both — so the admitted atomic class is read-free by construction.
+//!
+//! ## LDS one console wave shares ([`LDS`], [`PERMUTE`])
+//!
+//! Exact only when every access is **lane-local**: each lane touches dwords no
+//! other lane and no other slot touches, so nothing crosses a pass. Proven
+//! shape: every `ds_*` in the program is a plain `ds_read_b32`/`b64`/`b96`/
+//! `b128` or `ds_write_b32`/`b64`/`b96`/`b128`, and every address is
+//! `U + c + S * lane`, where `U` is one value proven the same in every console
+//! lane ([`halves::lane_uniform`] or a scalar), `c` is the constant part
+//! (including the instruction's `offset0`/`offset1`), `lane` is the console
+//! thread id (`v0`) or `v0 & 63`, `S` is one stride shared by every access,
+//! and each access's bytes `[c, c + width)` lie inside `[0, S)`. Then lane `L`
+//! owns `U + S * (64 w + L) + [0, S)`: a host thread's two slots are `32 S`
+//! apart, no other lane's window overlaps, and slot 1's copy sits at
+//! [`lds_slot_dword`]`(U + S * L, 1, 32 S)`. Everything else keeps a refusal:
+//! a cross-lane address, a broadcast (no lane term), two bases or two
+//! strides, a byte or half access (the emitter reads and writes the whole
+//! dword around it), `ds_read2`/`ds_write2` (two addresses), `ds_bpermute`/
+//! `ds_swizzle` ([`PERMUTE`]), and every LDS atomic, `ds_append`/`ds_consume`
+//! and `ds_ordered_count` ([`LDS`]).
 //!
 //! # The module-level contract
 //!
@@ -269,6 +338,656 @@ pub(super) const WRITE_LANE: &str =
 pub(super) const HALF: &str =
     "a 16-bit wave reduction in a two-slot wave64";
 
+// ---- the memory shape of a two-slot program --------------------------------
+
+/// Which console index an address form's stride counts.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Lane {
+    /// The console thread id read on entry (`v0`): console wave `w`'s lane
+    /// `L` holds `64 w + L`.
+    ThreadId,
+    /// The console lane itself (`thread id & 63`).
+    Index,
+}
+
+/// A per-lane byte address the program computes: `uniform + constant +
+/// stride * lane`, where `uniform` is one value for the whole console wave
+/// and `stride` is the bytes the lane's own index adds. `lane` is `None`
+/// when the value has no lane term at all (every lane holds it).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Form {
+    uniform: Option<Value>,
+    constant: i64,
+    stride: i64,
+    lane: Option<Lane>,
+}
+
+impl Form {
+    /// A constant.
+    const fn plain(constant: i64) -> Self {
+        Self {
+            uniform: None,
+            constant,
+            stride: 0,
+            lane: None,
+        }
+    }
+
+    /// The value `v` as an addend one for the whole console wave.
+    const fn uniform(v: Value) -> Self {
+        Self {
+            uniform: Some(v),
+            constant: 0,
+            stride: 0,
+            lane: None,
+        }
+    }
+
+    /// This lane's `[at, at + width)` bytes inside its own `stride`-byte
+    /// window, when the form has a lane term and the access fits: then no
+    /// two lanes' windows overlap.
+    fn window(&self, offset: i64, width: i64) -> Option<(i64, i64)> {
+        if self.lane.is_none() || self.stride <= 0 || width <= 0 || width > self.stride {
+            return None;
+        }
+        let at = self.constant.checked_add(offset)?;
+        (at >= 0 && at.checked_add(width)? <= self.stride).then_some((at, at + width))
+    }
+}
+
+/// The constant an operand holds, when it is an inline constant or a literal.
+fn konst(op: Operand) -> Option<i64> {
+    match op {
+        Operand::Const(code @ 128..=192) => Some(i64::from(code) - 128),
+        Operand::Const(code @ 193..=208) => Some(192 - i64::from(code)),
+        Operand::Literal(word) => Some(i64::from(word as i32)),
+        _ => None,
+    }
+}
+
+/// `a + b` (or `a - b`) as one form: at most one lane term, at most one
+/// per-wave addend.
+fn add(a: Form, b: Form, sub: bool) -> Option<Form> {
+    let b = if sub {
+        Form {
+            constant: b.constant.checked_neg()?,
+            ..b
+        }
+    } else {
+        b
+    };
+    let lane = match (a.lane, b.lane) {
+        (Some(l), None) | (None, Some(l)) => Some(l),
+        (None, None) => None,
+        // Two lane terms are not one stride: the sum counts lanes twice.
+        _ => return None,
+    };
+    let uniform = match (a.uniform, b.uniform) {
+        (None, u) | (u, None) => u,
+        // The sum of two per-wave values has no single value's name here
+        // (`u + u` is not `u` either), so it is not proven.
+        _ => return None,
+    };
+    Some(Form {
+        uniform,
+        constant: a.constant.checked_add(b.constant)?,
+        stride: a.stride.checked_add(b.stride)?,
+        lane,
+    })
+}
+
+/// `f << k`, for a form with no per-wave addend.
+fn shift(f: Form, k: i64) -> Option<Form> {
+    if f.uniform.is_some() || !(0..=24).contains(&k) {
+        return None;
+    }
+    let scale = 1i64 << k;
+    Some(Form {
+        uniform: None,
+        constant: f.constant.checked_mul(scale)?,
+        stride: f.stride.checked_mul(scale)?,
+        lane: f.lane,
+    })
+}
+
+/// The affine forms a program computes, for the LDS and buffer-address
+/// proofs: whether a value is `uniform + constant + stride * lane`, and
+/// which lane symbol its stride counts.
+struct Forms<'a> {
+    p: &'a Program,
+    /// The instruction that defines each value.
+    inst: HashMap<Value, (usize, usize)>,
+    /// The block and index of the phi that defines each value.
+    phi: HashMap<Value, (usize, usize)>,
+    /// `v0` on entry: the console thread id.
+    tid: Option<Value>,
+    /// The values proven the same in every lane of the console wave.
+    uniform: &'a HashSet<Value>,
+    /// Values on the recursion stack: a cycle through one is not proven.
+    open: HashSet<Value>,
+}
+
+impl<'a> Forms<'a> {
+    fn new(x: &Parts<'a>, uniform: &'a HashSet<Value>) -> Self {
+        let p = x.p;
+        let mut inst = HashMap::new();
+        for (b, block) in p.blocks.iter().enumerate() {
+            for (i, ins) in block.insts.iter().enumerate() {
+                for &(_, v) in &ins.writes {
+                    inst.insert(v, (b, i));
+                }
+            }
+        }
+        let mut phi = HashMap::new();
+        for (b, block) in p.blocks.iter().enumerate() {
+            for (i, ph) in block.phis.iter().enumerate() {
+                phi.insert(ph.value, (b, i));
+            }
+        }
+        // The console thread id: `v0` on entry, when the stage data reads it
+        // as one (a compute program's thread id in the group).
+        let tid = p
+            .inputs
+            .iter()
+            .find(|(r, _)| *r == Reg::V(0))
+            .map(|&(_, v)| v)
+            .filter(|&v| {
+                x.io.inputs
+                    .iter()
+                    .any(|&(site, input)| site == v && input == Input::ThreadIdInGroup(0))
+            });
+        Self {
+            p,
+            inst,
+            phi,
+            tid,
+            uniform,
+            open: HashSet::new(),
+        }
+    }
+
+    /// The form of `v`, or `None` when the program does not prove one.
+    fn form(&mut self, v: Value) -> Option<Form> {
+        if self.tid == Some(v) {
+            return Some(Form {
+                uniform: None,
+                constant: 0,
+                stride: 1,
+                lane: Some(Lane::ThreadId),
+            });
+        }
+        if self.uniform.contains(&v) {
+            return Some(Form::uniform(v));
+        }
+        if !self.open.insert(v) {
+            return None;
+        }
+        let r = self.defined(v);
+        self.open.remove(&v);
+        r
+    }
+
+    fn defined(&mut self, v: Value) -> Option<Form> {
+        if let Some(&(b, i)) = self.phi.get(&v) {
+            let phi = &self.p.blocks[b].phis[i];
+            let mut form = None;
+            for &arg in phi.args.clone().iter() {
+                let x = self.form(arg)?;
+                match form {
+                    None => form = Some(x),
+                    Some(f) if f == x => {}
+                    Some(_) => return None,
+                }
+            }
+            return form;
+        }
+        let &(b, i) = self.inst.get(&v)?;
+        let p = self.p;
+        let inst = &p.blocks[b].insts[i];
+        let Fields::Valu(val) = &inst.fields else {
+            return None;
+        };
+        if val.dpp.is_some()
+            || val.sdwa.is_some()
+            || val.opsel != 0
+            || val.opsel_hi != 0
+            || val.neg != 0
+            || val.abs != 0
+            || val.clamp
+            || val.omod != 0
+        {
+            return None;
+        }
+        let src = |n: usize| val.src.get(n).copied();
+        match inst.name() {
+            "v_mov_b32" => self.operand_form(inst, src(0)?),
+            "v_add_u32" | "v_add_nc_u32" | "v_add_i32" => {
+                let a = self.operand_form(inst, src(0)?)?;
+                let b = self.operand_form(inst, src(1)?)?;
+                add(a, b, false)
+            }
+            "v_sub_u32" | "v_sub_nc_u32" | "v_sub_i32" => {
+                let a = self.operand_form(inst, src(0)?)?;
+                let b = self.operand_form(inst, src(1)?)?;
+                add(a, b, true)
+            }
+            // `v_lshlrev_b32 v, k, x` is `x << k`; `v_lshl_b32 v, x, k` too.
+            "v_lshlrev_b32" => {
+                let k = konst(src(0)?)?;
+                let f = self.operand_form(inst, src(1)?)?;
+                shift(f, k)
+            }
+            "v_lshl_b32" => {
+                let f = self.operand_form(inst, src(0)?)?;
+                let k = konst(src(1)?)?;
+                shift(f, k)
+            }
+            "v_lshl_add_u32" => {
+                let f = self.operand_form(inst, src(0)?)?;
+                let k = konst(src(1)?)?;
+                let g = self.operand_form(inst, src(2)?)?;
+                add(shift(f, k)?, g, false)
+            }
+            // `v0 & 63` is the console lane; a mask of all ones is the value.
+            "v_and_b32" => {
+                let (k, x) = match (konst(src(0)?), konst(src(1)?)) {
+                    (Some(k), _) => (k, src(1)?),
+                    (None, Some(k)) => (k, src(0)?),
+                    _ => return None,
+                };
+                let f = self.operand_form(inst, x)?;
+                if k == -1 {
+                    // `& -1` is the value itself.
+                    return Some(f);
+                }
+                (k == 0x3f
+                    && f.uniform.is_none()
+                    && f.constant == 0
+                    && f.lane == Some(Lane::ThreadId)
+                    && f.stride == 1)
+                    .then_some(Form {
+                        uniform: None,
+                        constant: 0,
+                        stride: 1,
+                        lane: Some(Lane::Index),
+                    })
+            }
+            _ => None,
+        }
+    }
+
+    /// The form of an operand: a register's value, a per-wave scalar, or a
+    /// constant.
+    fn operand_form(&mut self, inst: &Inst, op: Operand) -> Option<Form> {
+        match op {
+            Operand::Vector { reg, .. } => {
+                let v = inst.read(Reg::V(reg))?;
+                self.form(v)
+            }
+            Operand::Scalar { code, .. } if code != NULL => {
+                let v = inst.read(Reg::S(code))?;
+                Some(Form::uniform(v))
+            }
+            o => konst(o).map(Form::plain),
+        }
+    }
+}
+
+/// A plain one-address dword LDS access's width in bytes, or `None` for any
+/// other `ds_*` (a byte or half, a two-address form, an atomic, a count).
+fn lds_width(name: &str) -> Option<i64> {
+    Some(match name {
+        "ds_read_b32" | "ds_write_b32" => 4,
+        "ds_read_b64" | "ds_write_b64" => 8,
+        "ds_read_b96" | "ds_write_b96" => 12,
+        "ds_read_b128" | "ds_write_b128" => 16,
+        _ => return None,
+    })
+}
+
+/// Whether the instruction is a per-lane memory read (a buffer, image, raw
+/// or title-memory load, a sample, a ray query): the class [`LOAD`] refuses.
+fn per_lane_read(inst: &Inst) -> bool {
+    let name = inst.name();
+    match &inst.fields {
+        Fields::Buffer { .. } => name.contains("load"),
+        // Every image instruction that is not a store or an atomic reads.
+        Fields::Image { .. } => !name.contains("store") && !name.contains("atomic"),
+        _ => {
+            name.starts_with("global_load")
+                || name.starts_with("flat_load")
+                || name.starts_with("scratch_load")
+        }
+    }
+}
+
+/// A plain dword buffer access's width in bytes, or `None` for any other
+/// buffer instruction (a typed form, a byte or half, an atomic).
+fn buffer_width(name: &str) -> Option<i64> {
+    Some(match name {
+        "buffer_load_dword" | "buffer_store_dword" => 4,
+        "buffer_load_dwordx2" | "buffer_store_dwordx2" => 8,
+        "buffer_load_dwordx3" | "buffer_store_dwordx3" => 12,
+        "buffer_load_dwordx4" | "buffer_store_dwordx4" => 16,
+        _ => return None,
+    })
+}
+
+/// One buffer access's address, as two instructions' addresses compare.
+struct Access<'a> {
+    /// The descriptor the instruction reads (equal sources are one entry).
+    source: &'a Source,
+    /// The offset VGPR (`offen`): the per-lane byte offset.
+    value: Value,
+    /// The scalar offset, or `None` for zero.
+    soffset: Option<Value>,
+    /// The immediate byte offset.
+    imm: i64,
+    /// The bytes the access touches.
+    bytes: i64,
+}
+
+/// The comparable address of a plain buffer load or store at `site`, or
+/// `None` when its address is not the one shape the proof names: a byte
+/// offset in a VGPR (`offen`), no index scaled by the descriptor's stride, a
+/// scalar offset that is a value or zero, and a dword-wide access.
+fn buffer_access<'a>(x: &'a Parts<'a>, site: Site, load: bool) -> Option<Access<'a>> {
+    let inst = &x.p.blocks[site.0].insts[site.1];
+    let Fields::Buffer {
+        addr,
+        soffset,
+        offset,
+        offen,
+        idxen,
+        lds,
+        tfe,
+        format,
+        ..
+    } = &inst.fields
+    else {
+        return None;
+    };
+    if *lds || *tfe || format.is_some() || !*offen || *idxen {
+        return None;
+    }
+    let bytes = buffer_width(inst.name())?;
+    if load != inst.name().starts_with("buffer_load_") {
+        return None;
+    }
+    let Operand::Vector { reg, .. } = addr else {
+        return None;
+    };
+    let value = inst.read(Reg::V(*reg))?;
+    let soffset = match soffset {
+        Operand::Scalar { code, .. } if *code != NULL => Some(inst.read(Reg::S(*code))?),
+        Operand::Scalar { .. } | Operand::Const(128) => None,
+        Operand::Literal(0) => None,
+        _ => return None,
+    };
+    let source = x
+        .res
+        .descriptors
+        .iter()
+        .find(|d| d.site == site && d.role == Role::Resource)
+        .map(|d| &d.source)?;
+    Some(Access {
+        source,
+        value,
+        soffset,
+        imm: i64::from(*offset),
+        bytes,
+    })
+}
+
+/// The operation a `buffer_atomic_*`/`global_atomic_*` performs when it is
+/// commutative and associative, or `None` for one whose update depends on the
+/// order of the two passes (`swap`, `cmpswap`, `sub`, the float and `_x2`
+/// forms, every image and scalar atomic).
+fn commutative_atomic(name: &str) -> Option<&'static str> {
+    let rest = name
+        .strip_prefix("buffer_atomic_")
+        .or_else(|| name.strip_prefix("global_atomic_"))?;
+    Some(match rest {
+        "add" => "add",
+        "and" => "and",
+        "or" => "or",
+        "xor" => "xor",
+        "smin" => "smin",
+        "smax" => "smax",
+        "umin" => "umin",
+        "umax" => "umax",
+        "inc" => "inc",
+        "dec" => "dec",
+        _ => return None,
+    })
+}
+
+/// What a program's memory accesses are, and which of the three memory
+/// classes the two-slot model proves exact for it.
+struct Memory {
+    /// Whether every atomic is a commutative update with an unused result,
+    /// all of the same operation.
+    atomics_ok: bool,
+    /// Whether every LDS access is lane-local (one base, one stride, every
+    /// access inside its lane's own window).
+    lds_ok: bool,
+    /// Whether every per-lane memory read is exact: the program writes no
+    /// memory at all, or every write is proven disjoint from every read.
+    loads_ok: bool,
+}
+
+impl Memory {
+    fn of(x: &Parts<'_>) -> Self {
+        let p = x.p;
+        let mut writes = Vec::new();
+        let mut loads = Vec::new();
+        let mut atomics = Vec::new();
+        let mut lds = Vec::new();
+        let mut permutes = false;
+        for (b, block) in p.blocks.iter().enumerate() {
+            for (i, inst) in block.insts.iter().enumerate() {
+                let name = inst.name();
+                let site = (b, i);
+                match &inst.fields {
+                    Fields::Ds { .. } => {
+                        if name.starts_with("ds_swizzle") || name.contains("permute") {
+                            permutes = true;
+                        } else {
+                            lds.push(site);
+                            if !name.starts_with("ds_read") {
+                                writes.push(site);
+                            }
+                        }
+                    }
+                    Fields::Buffer { .. } | Fields::Image { .. } => {
+                        if name.contains("atomic") {
+                            atomics.push(site);
+                            writes.push(site);
+                        } else if name.contains("store") {
+                            writes.push(site);
+                        } else {
+                            // A load, a sample, a gather, a ray query.
+                            loads.push(site);
+                        }
+                    }
+                    Fields::Flat { .. } => {
+                        if name.contains("store") || name.contains("atomic") {
+                            writes.push(site);
+                        } else if name.contains("load") {
+                            loads.push(site);
+                        }
+                    }
+                    Fields::Smem { .. } => {
+                        // A scalar store or atomic writes memory; a scalar
+                        // load is not per-lane (it keeps [`INDEX`]).
+                        if name.contains("store") || name.contains("atomic") {
+                            writes.push(site);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let write_free = writes.is_empty();
+        // The address proofs need the forms; a write-free program's loads
+        // need no form at all.
+        let needs_forms = !permutes && (!lds.is_empty() || (!write_free && !loads.is_empty()));
+        let uniform = if needs_forms {
+            super::halves::lane_uniform(x)
+        } else {
+            HashSet::new()
+        };
+        let lds_ok = !permutes && Self::lds_lane_local(x, &lds, &uniform);
+        let atomics_ok = Self::atomics_commute(x, &atomics);
+        let loads_ok = write_free
+            || loads
+                .iter()
+                .all(|&site| Self::read_disjoint(x, site, &writes, &uniform));
+        Self {
+            atomics_ok,
+            lds_ok,
+            loads_ok,
+        }
+    }
+
+    /// Every `ds_*` is lane-local: one per-wave base, one stride, and each
+    /// access's bytes inside its lane's own `stride`-byte window.
+    fn lds_lane_local(x: &Parts<'_>, lds: &[Site], uniform: &HashSet<Value>) -> bool {
+        if lds.is_empty() {
+            return true;
+        }
+        let p = x.p;
+        let mut forms = Forms::new(x, uniform);
+        let mut shape: Option<(Option<Value>, Lane, i64)> = None;
+        for &(b, i) in lds {
+            let inst = &p.blocks[b].insts[i];
+            let Some(width) = lds_width(inst.name()) else {
+                return false;
+            };
+            let Fields::Ds {
+                addr: Some(Operand::Vector { reg, .. }),
+                offset0,
+                offset1,
+                gds: false,
+                ..
+            } = &inst.fields
+            else {
+                return false;
+            };
+            let Some(value) = inst.read(Reg::V(*reg)) else {
+                return false;
+            };
+            let Some(form) = forms.form(value) else {
+                return false;
+            };
+            let Some(lane) = form.lane else {
+                return false;
+            };
+            // The instruction's own byte offset is part of the address.
+            let offset = i64::from(u32::from(*offset0) | u32::from(*offset1) << 8);
+            if form.window(offset, width).is_none() {
+                return false;
+            }
+            match shape {
+                None => shape = Some((form.uniform, lane, form.stride)),
+                Some((u, l, s)) if u == form.uniform && l == lane && s == form.stride => {}
+                // Two bases or two strides: neither lane's window is known.
+                Some(_) => return false,
+            }
+        }
+        true
+    }
+
+    /// Every atomic is a commutative, associative update with an unused
+    /// result, and all of them are the same operation.
+    fn atomics_commute(x: &Parts<'_>, atomics: &[Site]) -> bool {
+        let p = x.p;
+        let mut op: Option<&'static str> = None;
+        for &(b, i) in atomics {
+            let inst = &p.blocks[b].insts[i];
+            let Some(kind) = commutative_atomic(inst.name()) else {
+                return false;
+            };
+            // The hardware returns the old value only with GLC, and these
+            // write no SCC: a written result would make the pass order
+            // observable.
+            let glc = match &inst.fields {
+                Fields::Buffer { cache, lds, tfe, .. } if !*lds && !*tfe => cache.glc,
+                Fields::Flat { cache, .. } => cache.glc,
+                _ => return false,
+            };
+            if glc
+                || inst
+                    .writes
+                    .iter()
+                    .any(|w| matches!(w.0, Reg::V(_) | Reg::Scc))
+            {
+                return false;
+            }
+            match op {
+                None => op = Some(kind),
+                Some(o) if o == kind => {}
+                // Two different operations on one address do not commute
+                // (`and` then `or` is not `or` then `and`).
+                Some(_) => return false,
+            }
+        }
+        true
+    }
+
+    /// Whether every write is proven not to touch the bytes `site` reads.
+    fn read_disjoint(
+        x: &Parts<'_>,
+        site: Site,
+        writes: &[Site],
+        uniform: &HashSet<Value>,
+    ) -> bool {
+        let p = x.p;
+        let Some(load) = buffer_access(x, site, true) else {
+            // A raw `global`/`flat` read, an image read or a ray query: no
+            // write can be shown disjoint from the address it computes.
+            return false;
+        };
+        let mut forms = Forms::new(x, uniform);
+        let Some(form) = forms.form(load.value) else {
+            return false;
+        };
+        let Some(window) = form.window(load.imm, load.bytes) else {
+            return false;
+        };
+        for &(b, i) in writes {
+            let write = &p.blocks[b].insts[i];
+            // LDS is another memory space: an LDS write cannot change what a
+            // buffer read sees.
+            if matches!(write.fields, Fields::Ds { .. }) {
+                continue;
+            }
+            let Some(store) = buffer_access(x, (b, i), false) else {
+                return false;
+            };
+            if store.source != load.source
+                || store.soffset != load.soffset
+                || store.value != load.value
+            {
+                return false;
+            }
+            let Some(other) = forms.form(store.value) else {
+                return false;
+            };
+            if other != form {
+                return false;
+            }
+            let Some(store_window) = other.window(store.imm, store.bytes) else {
+                return false;
+            };
+            if window.0 < store_window.1 && store_window.0 < window.1 {
+                return false;
+            }
+        }
+        true
+    }
+}
+
 impl Lower<'_> {
     /// Whether an instruction's value is the same for both slots, so it is
     /// emitted once and shared: work that writes no VGPR and reads none is
@@ -305,6 +1024,9 @@ impl Lower<'_> {
         {
             return Some(CONTROL);
         }
+        // The memory classes: which of LDS, atomics and per-lane reads the
+        // program's own shape proves exact for the two passes.
+        let mem = Memory::of(x);
         for block in &p.blocks {
             for inst in &block.insts {
                 let name = inst.name();
@@ -312,12 +1034,11 @@ impl Lower<'_> {
                     if name.starts_with("ds_swizzle") || name.contains("permute") {
                         return Some(PERMUTE);
                     }
-                    return Some(LDS);
+                    if !mem.lds_ok {
+                        return Some(LDS);
+                    }
                 }
-                if name.starts_with("ds_") {
-                    return Some(LDS);
-                }
-                if name.contains("atomic") {
+                if name.contains("atomic") && !mem.atomics_ok {
                     return Some(ATOMIC);
                 }
                 if name == "v_writelane_b32" {
@@ -336,12 +1057,7 @@ impl Lower<'_> {
                     // A lane number in a VGPR is a per-lane permutation.
                     return Some(LANE_INDEX);
                 }
-                if (matches!(inst.fields, Fields::Buffer { .. }) && name.contains("load"))
-                    || (matches!(inst.fields, Fields::Image { .. }) && name.contains("load"))
-                {
-                    return Some(LOAD);
-                }
-                if name.starts_with("image_bvh") || name.starts_with("global_load") {
+                if per_lane_read(inst) && !mem.loads_ok {
                     return Some(LOAD);
                 }
                 // A scalar load (a descriptor or its address) that reads a VGPR
@@ -1587,5 +2303,348 @@ mod refusal_tests {
         permute.extend_from_slice(&DS_BPERMUTE);
         let text = refusal(&program(&permute), 64);
         assert!(text.contains("permutation through LDS"), "{text}");
+    }
+}
+
+/// Cycle 63: the memory classes the two-slot passes may share — a per-lane
+/// buffer read (write-free, or with every write disjoint in address), an
+/// unused commutative atomic, and lane-local LDS — beside the shapes each of
+/// them still refuses by name.
+#[cfg(test)]
+mod memory_tests {
+    use super::super::{Parts, lower};
+    use super::{ATOMIC, LDS, LOAD};
+    use crate::native::{
+        ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
+    };
+    use crate::{io, ir, resource, structure};
+
+    const S_ENDPGM: u32 = 0xBF81_0000;
+    const S_WAITCNT_LGKM: u32 = 0xBF8C_C07F; // s_waitcnt lgkmcnt(0)
+
+    /// `s[40:43]`: the UAV at table dword 16 (s0 is the table's address).
+    const PROLOGUE: [u32; 5] = [
+        0xBE84_0300, // s_mov_b32 s4, s0
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0xF408_0A02,
+        0xFA00_0040, // s_load_dwordx4 s[40:43], s[4:5], 0x40
+        S_WAITCNT_LGKM,
+    ];
+    /// `v16` = this console lane's 32-byte UAV row.
+    const V_LSHLREV_V16_5_V0: u32 = 0x3420_0085;
+    /// `v_lshlrev_b32 v2, 2, v0`: this lane's LDS dword.
+    const V_LSHLREV_V2_2_V0: u32 = 0x3404_0082;
+    /// `v_lshlrev_b32 v2, 3, v0`: this lane's 8-byte LDS slot.
+    const V_LSHLREV_V2_3_V0: u32 = 0x3404_0083;
+    /// `v_xor_b32 v2, 32, v0` then `v_lshlrev_b32 v2, 2, v2`: the dword of
+    /// the console lane 32 away (the other slot's), not this lane's.
+    const V_OTHER_HALF: [u32; 2] = [0x3A04_00A0, 0x3404_0482];
+    /// `v_mov_b32 v2, 0`: one dword every lane reads (a broadcast).
+    const V_MOV_V2_0: u32 = 0x7E04_0280;
+    /// The shape that makes the console program a *wave* program (a lane
+    /// mask read as data): without it the two-slot model is not selected at
+    /// all and the program keeps the console's own 64-lane wave, which is not
+    /// what these fixtures test. Its value is unused.
+    const WAVE_PROBE: [u32; 3] = [
+        0x7D88_00A8, // v_cmp_gt_u32 vcc, 40, v0
+        0xBE8C_106A, // s_bcnt1_i32_b64 s12, vcc
+        0x7E0A_020C, // v_mov_b32 v5, s12
+    ];
+
+    /// `buffer_load_dword v<vdst>, v16, s[40:43], 0 offen offset:<off>`.
+    const fn load(vdst: u8, off: u32) -> [u32; 2] {
+        [0xE030_1000 | off, 0x800A_0010 | (vdst as u32) << 8]
+    }
+
+    /// `buffer_store_dword v<vdata>, v16, s[40:43], 0 offen offset:<off>`.
+    const fn store(vdata: u8, off: u32) -> [u32; 2] {
+        [0xE070_1000 | off, 0x800A_0010 | (vdata as u32) << 8]
+    }
+
+    /// `buffer_atomic_add v<vdata>, v16, s[40:43], 0 offen offset:<off>`,
+    /// returning the old value when `glc`.
+    const fn atomic_add(vdata: u8, off: u32, glc: bool) -> [u32; 2] {
+        [
+            0xE0C8_1000 | off | (glc as u32) << 14,
+            0x800A_0010 | (vdata as u32) << 8,
+        ]
+    }
+
+    /// `ds_write_b32 v2, v1`.
+    const DS_WRITE_V2_V1: [u32; 2] = [0xD834_0000, 0x0000_0102];
+    /// `ds_read_b32 v3, v2`.
+    const DS_READ_V3_V2: [u32; 2] = [0xD8D8_0000, 0x0300_0002];
+    /// `ds_read_b32 v3, v2` with `offset0:4`.
+    const DS_READ_V3_V2_4: [u32; 2] = [0xD8D8_0004, 0x0300_0002];
+
+    fn native(words: &[u32], threads: u32, lds_bytes: u32) -> NativeProgram {
+        let range = |kind, table_offset_dwords, dwords| UsedResource {
+            kind,
+            root: RootType::Table,
+            table_offset_dwords,
+            lower_bound: 0,
+            stride: 0,
+            dwords,
+            user_data: 0,
+            slot: 0,
+        };
+        NativeProgram {
+            stage: HwStage::Cs,
+            wave64: true,
+            vgprs: 32,
+            layout: vec![RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            }],
+            used: vec![
+                range(ResourceType::Srv, 0, 8),
+                range(ResourceType::Srv, 8, 4),
+                range(ResourceType::Uav, 16, 4),
+            ],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 1 << 1 | lds_bytes.div_ceil(512) << 15,
+                threads: [threads, 1, 1],
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        }
+    }
+
+    /// The program lowered as two slots, or the refusal text.
+    fn lowered(words: &[u32], lds_bytes: u32) -> Result<super::super::Lowered, String> {
+        let n = native(words, 64, lds_bytes);
+        let p = ir::build(&n.code, n.wave64, n.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &n.layout, n.stage, Some(&st)).expect("track");
+        let raised = io::raise(&p, &n).expect("io::raise");
+        lower(&Parts {
+            native: &n,
+            p: &p,
+            st: &st,
+            io: &raised,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+            view_marks: false,
+            atomic_locks: false,
+            atomic_lock_rounds: false,
+            atomic_umax: false,
+            bias_as_gradients: false,
+            narrow_waves: false,
+            host_wave32: true,
+            two_slot: true,
+            bvh_no_hit: false,
+        })
+        .map_err(|e| e.to_string())
+    }
+
+    fn program(body: &[u32]) -> Vec<u32> {
+        let mut w = PROLOGUE.to_vec();
+        w.push(V_LSHLREV_V16_5_V0);
+        w.extend_from_slice(&WAVE_PROBE);
+        w.extend_from_slice(body);
+        w.push(S_ENDPGM);
+        w
+    }
+
+    /// The refusal a fixture keeps, exactly; `None` when it is admitted.
+    fn refusal(words: &[u32], lds_bytes: u32) -> Option<String> {
+        match lowered(words, lds_bytes) {
+            Ok(_) => None,
+            Err(text) => Some(text),
+        }
+    }
+
+    fn exact(why: &str) -> String {
+        format!("GFX10 code at 0x0: {why} is not supported")
+    }
+
+    /// A write-free program with one per-lane buffer read is admitted, emits
+    /// no group barrier and declares the 32-lane host wave. (The read is dead
+    /// here — a compute program with no store has no output — so the gate is
+    /// what this asserts; the two slots' loads are counted in
+    /// [`a_disjoint_store_lowers_both_slots_loads`].)
+    #[test]
+    fn a_write_free_load_is_admitted() {
+        let mut body = load(1, 0).to_vec();
+        body.extend([S_WAITCNT_LGKM, 0x7E04_0200 | 1]); // v_mov_b32 v2, v1
+        let l = lowered(&program(&body), 0).expect("a write-free read lowers");
+        assert_eq!(l.wave_size, Some(32), "the host wave is 32 lanes");
+        assert_eq!(l.split_barriers, 0, "no group barrier");
+        assert_eq!(super::tests::calls(&l.dxil, "dx.op.barrier"), 0);
+        assert_eq!(refusal(&program(&body), 0), None, "no refusal");
+    }
+
+    /// A store at bytes the read does not touch is disjoint in address from
+    /// every lane's read, so the read is admitted and emitted once per slot:
+    /// two live `rawBufferLoad` calls, two `rawBufferStore` calls.
+    #[test]
+    fn a_disjoint_store_lowers_both_slots_loads() {
+        let mut body = load(1, 0).to_vec();
+        body.push(S_WAITCNT_LGKM);
+        body.extend([0x4A04_0301]); // v_add_nc_u32 v2, 1, v1
+        body.extend(store(2, 4));
+        let l = lowered(&program(&body), 0).expect("a disjoint store lowers");
+        assert_eq!(l.wave_size, Some(32), "the host wave is 32 lanes");
+        assert_eq!(
+            l.shape.loads, 2,
+            "one live rawBufferLoad per slot: {:#?}",
+            l.shape
+        );
+        assert_eq!(super::tests::calls(&l.dxil, "dx.op.barrier"), 0);
+    }
+
+    /// A store over the very dword the read loads keeps the named refusal: a
+    /// lane of slot 0's pass could write a byte slot 1's pass reads.
+    #[test]
+    fn a_store_over_the_read_refuses_by_name() {
+        let mut body = load(1, 0).to_vec();
+        body.push(S_WAITCNT_LGKM);
+        body.extend(store(1, 0));
+        assert_eq!(refusal(&program(&body), 0), Some(exact(LOAD)));
+    }
+
+    /// A store after the read at the same bytes refuses too: the proof is
+    /// address disjointness, not the order the two instructions appear in.
+    #[test]
+    fn a_store_after_the_read_at_its_bytes_refuses() {
+        let mut body = store(1, 0).to_vec();
+        body.extend(load(1, 0));
+        body.extend([S_WAITCNT_LGKM, 0x7E04_0201]); // v_mov_b32 v2, v1
+        assert_eq!(refusal(&program(&body), 0), Some(exact(LOAD)));
+    }
+
+    /// An unused commutative atomic (GLC clear) is admitted and emitted once
+    /// per slot.
+    #[test]
+    fn an_unused_commutative_atomic_is_admitted() {
+        let mut body = atomic_add(1, 0, false).to_vec();
+        body.extend(store(1, 24));
+        let l = lowered(&program(&body), 0).expect("an unused atomic add lowers");
+        assert_eq!(l.wave_size, Some(32), "the host wave is 32 lanes");
+        assert_eq!(l.shape.atomics.len(), 2, "one atomic per slot: {:#?}", l.shape);
+        assert_eq!(super::tests::calls(&l.dxil, "dx.op.barrier"), 0);
+    }
+
+    /// An atomic that returns its old value (GLC set) keeps the refusal: the
+    /// two passes' order becomes observable through the result.
+    #[test]
+    fn an_atomic_with_a_result_refuses_by_name() {
+        let mut body = atomic_add(1, 0, true).to_vec();
+        body.extend(store(1, 24));
+        assert_eq!(refusal(&program(&body), 0), Some(exact(ATOMIC)));
+    }
+
+    /// Two different operations on the same counter do not commute, so they
+    /// keep the refusal even with both results unused.
+    #[test]
+    fn two_different_atomic_operations_refuse() {
+        let mut body = atomic_add(1, 0, false).to_vec();
+        body.extend([0xE0E8_1000, 0x800A_0110]); // buffer_atomic_or v1, v16
+        body.extend(store(1, 24));
+        assert_eq!(refusal(&program(&body), 0), Some(exact(ATOMIC)));
+    }
+
+    /// A lane-local LDS write and read of this lane's own dword is admitted:
+    /// every lane owns `[4L, 4L + 4)` and slot 1's copy is `128` bytes on.
+    #[test]
+    fn a_lane_local_lds_access_is_admitted() {
+        let mut body = vec![V_LSHLREV_V2_2_V0];
+        body.extend(DS_WRITE_V2_V1);
+        body.push(S_WAITCNT_LGKM);
+        body.extend(DS_READ_V3_V2);
+        body.push(S_WAITCNT_LGKM);
+        body.extend(store(3, 0));
+        let l = lowered(&program(&body), 512).expect("lane-local LDS lowers");
+        assert_eq!(l.wave_size, Some(32), "the host wave is 32 lanes");
+        assert_eq!(l.split_barriers, 0, "no group barrier");
+        assert_eq!(super::tests::calls(&l.dxil, "dx.op.barrier"), 0);
+    }
+
+    /// A read of the other slot's dword (the lane 32 away) is a cross-lane
+    /// address the pass cannot derive: it keeps [`LDS`].
+    #[test]
+    fn a_cross_lane_lds_address_refuses_by_name() {
+        let mut body = V_OTHER_HALF.to_vec();
+        body.extend(DS_READ_V3_V2);
+        body.push(S_WAITCNT_LGKM);
+        body.extend(store(3, 0));
+        assert_eq!(refusal(&program(&body), 512), Some(exact(LDS)));
+    }
+
+    /// A broadcast — one dword every lane reads, with no lane term at all —
+    /// keeps [`LDS`]: two lanes reading one dword is not a per-lane layout.
+    #[test]
+    fn a_broadcast_lds_address_refuses_by_name() {
+        let mut body = vec![V_MOV_V2_0];
+        body.extend(DS_READ_V3_V2);
+        body.push(S_WAITCNT_LGKM);
+        body.extend(store(3, 0));
+        assert_eq!(refusal(&program(&body), 512), Some(exact(LDS)));
+    }
+
+    /// One stride, both accesses inside the lane's own window: a write at 0
+    /// and a read at 4 of an 8-byte stride are admitted. A second *stride*
+    /// has no common window, so `LDS` stays.
+    #[test]
+    fn two_lds_strides_refuse_by_name() {
+        let mut body = vec![V_LSHLREV_V2_3_V0];
+        body.extend(DS_WRITE_V2_V1);
+        body.push(S_WAITCNT_LGKM);
+        body.extend(DS_READ_V3_V2_4);
+        body.push(S_WAITCNT_LGKM);
+        body.extend(store(3, 0));
+        assert_eq!(refusal(&program(&body), 512), None, "one stride, in-window");
+
+        // The write is at this lane's 8-byte window and the read at a stride
+        // of 32: two windows, so the two-slot proof stops.
+        let mut body = vec![V_LSHLREV_V2_3_V0];
+        body.extend(DS_WRITE_V2_V1);
+        body.push(S_WAITCNT_LGKM);
+        body.extend([0x3404_0482]); // v_lshlrev_b32 v2, 2, v2 (stride 32)
+        body.extend(DS_READ_V3_V2);
+        body.push(S_WAITCNT_LGKM);
+        body.extend(store(3, 0));
+        assert_eq!(refusal(&program(&body), 512), Some(exact(LDS)));
+    }
+
+    /// A byte LDS access is not the proven shape (the emitter reads and
+    /// writes the whole dword around it, which a neighbour lane may own).
+    #[test]
+    fn a_byte_lds_access_refuses_by_name() {
+        let mut body = vec![V_LSHLREV_V2_2_V0];
+        body.extend([0xD8E8_0000, 0x0300_0002]); // ds_read_u8 v3, v2
+        body.push(S_WAITCNT_LGKM);
+        body.extend(store(3, 0));
+        assert_eq!(refusal(&program(&body), 512), Some(exact(LDS)));
+    }
+
+    /// Every class this cycle proved keeps its own smallest refusal too: the
+    /// named text is unchanged for each shape that is still not proven.
+    #[test]
+    fn the_named_refusals_are_unchanged() {
+        // An atomic that is not commutative.
+        let mut body = vec![0xE0C0_1000, 0x800A_0110]; // buffer_atomic_swap v1, v16
+        body.extend(store(1, 24));
+        assert_eq!(refusal(&program(&body), 0), Some(exact(ATOMIC)));
+        // A lane write, a per-lane lane index, and a 64-lane permutation.
+        let mut body = vec![0xD761_0005, 0x0001_5008]; // v_writelane_b32 v5, s8, 40
+        body.extend(store(1, 24));
+        assert!(refusal(&program(&body), 0).is_some_and(|t| t.contains("v_writelane_b32")));
+        let mut body = vec![0xD760_0000, 0x0002_0200]; // v_readlane_b32 s0, v0, v1
+        body.extend(store(1, 24));
+        assert!(
+            refusal(&program(&body), 0).is_some_and(|t| t.contains("lane index permutation"))
+        );
+        let mut body = vec![0xDACC_0000, 0x0300_0004]; // ds_bpermute_b32
+        body.extend(store(1, 24));
+        assert!(
+            refusal(&program(&body), 512).is_some_and(|t| t.contains("permutation through LDS"))
+        );
     }
 }

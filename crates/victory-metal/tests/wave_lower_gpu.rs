@@ -642,6 +642,12 @@ fn run(words: &[u32], threads: u32, lds_bytes: u32, narrow_waves: bool) -> Vec<u
 /// console lanes), converts it, dispatches **32** host threads as one
 /// threadgroup, and returns the 64 console lanes' UAV rows.
 fn run_two_slot(words: &[u32]) -> Vec<u32> {
+    run_two_slot_filled(words, None)
+}
+
+/// [`run_two_slot`] with the UAV pre-filled by `fill` (one dword per index of
+/// its `64 * 8` dwords): the per-lane inputs a read fixture loads.
+fn run_two_slot_filled(words: &[u32], fill: Option<&dyn Fn(usize) -> u32>) -> Vec<u32> {
     let dxil = emitted_dxil(
         words,
         64,
@@ -665,7 +671,7 @@ fn run_two_slot(words: &[u32]) -> Vec<u32> {
     let converted = convert(&dxil).expect("IRConverter conversion");
     println!("two-slot: converted, dispatching 32 host / 64 console lanes");
     // 64 console lanes write one row each; 32 host threads run the group.
-    dispatch_with(&converted, 32, 32, 64)
+    dispatch_filled(&converted, 32, 32, 64, fill)
 }
 
 /// Binds the converted shader's argument buffers and dispatches `threads`
@@ -678,6 +684,19 @@ fn dispatch(converted: &Converted, threads: u32) -> Vec<u32> {
 /// independent: a two-slot program dispatches half the console lanes' threads
 /// and each thread writes two rows.
 fn dispatch_with(converted: &Converted, grid: u32, group: u32, lanes: u32) -> Vec<u32> {
+    dispatch_filled(converted, grid, group, lanes, None)
+}
+
+/// [`dispatch_with`] whose UAV is pre-filled through `fill` (one dword per
+/// index of the `lanes * 8` dwords) before the dispatch: the read fixture's
+/// distinct per-lane inputs.
+fn dispatch_filled(
+    converted: &Converted,
+    grid: u32,
+    group: u32,
+    lanes: u32,
+    fill: Option<&dyn Fn(usize) -> u32>,
+) -> Vec<u32> {
     let gpu = Gpu::new();
     let _pool = AutoreleasePool::new();
     let library = new_library(&gpu, &converted.metallib);
@@ -696,6 +715,16 @@ fn dispatch_with(converted: &Converted, grid: u32, group: u32, lanes: u32) -> Ve
         std::ptr::write_bytes(contents(uav), 0, lanes as usize * 32);
         std::ptr::write_bytes(contents(heap), 0, DESCRIPTOR_BYTES * (DESCRIPTOR_INDEX + 1));
         std::ptr::write_bytes(contents(user_data), 0, 16);
+    }
+    if let Some(f) = fill {
+        // SAFETY: `uav` is `lanes * 32` bytes of shared storage and the fill
+        // writes exactly its `lanes * 8` dwords.
+        let words = unsafe {
+            std::slice::from_raw_parts_mut(contents(uav).cast::<u32>(), lanes as usize * 8)
+        };
+        for (n, w) in words.iter_mut().enumerate() {
+            *w = f(n);
+        }
     }
     write_u64(heap, DESCRIPTOR_INDEX * DESCRIPTOR_BYTES, gpu_address(uav));
     let user_data_address = gpu_address(user_data);
@@ -2221,6 +2250,67 @@ fn a_two_slot_region_and_loop_run_lane_tagged_on_metal() {
             got[lane as usize * 8 + 1],
             got[lane as usize * 8 + 2],
             got[lane as usize * 8 + 3]
+        );
+    }
+}
+
+// ----- Cycle 63: a per-lane read shared by the two passes -------------------
+
+/// `buffer_load_dword v2, v16, s[40:43], 0 offen`: the dword at this console
+/// lane's 32-byte UAV row.
+const C63_LOAD_V2: [u32; 2] = [0xE030_1000, 0x800A_0210];
+/// `v_add_nc_u32 v3, v2, 1`: a value derived from the read.
+const C63_ADD_V3_V2_1: u32 = 0x4A06_0481;
+
+/// A console program that reads one dword per lane from the UAV at
+/// `lane * 32` and stores `read + 1` at `lane * 32 + 4`. The store's bytes
+/// are disjoint from the read's (the proof `lower/two_slot.rs` states), and
+/// [`two_slot_poison_region`] makes halves refuse, so the emitted program is
+/// the two-slot lowering.
+fn two_slot_read_fixture() -> Vec<u32> {
+    let mut w = PROLOGUE.to_vec();
+    w.push(0x3420_0085); // v_lshlrev_b32 v16, 5, v0 (this lane's row)
+    w.extend(two_slot_poison_region());
+    w.extend(C63_LOAD_V2);
+    w.extend([S_WAITCNT_LGKM]);
+    w.push(C63_ADD_V3_V2_1);
+    w.extend(store(3, 4));
+    w.push(S_ENDPGM);
+    w
+}
+
+/// Cycle 63's hardware proof of the read class: every console lane loads *its
+/// own* dword at a per-lane UAV address, and all 64 rows are read back from
+/// one threadgroup of **32 host threads** (each carries console lane `h` in
+/// slot 0 and `h + 32` in slot 1).
+///
+/// The UAV is filled so that every lane's row holds a distinct value at dword
+/// 0 (`0x1000 + lane`) and a different one at its other dwords. Every lane
+/// must therefore store `0x1001 + lane` at its row's dword 1: a pass that read
+/// the wrong slot's row, or ran the read once and reused it, would show a
+/// value from another lane.
+#[test]
+#[ignore = "GPU: run with --ignored --test-threads=1"]
+fn a_two_slot_read_runs_lane_tagged_on_metal() {
+    let _ = converter().expect("IRConverter worker and library");
+
+    // Dword 0 of lane `k`'s row (index `8 k`) holds `0x1000 + k`; the rest of
+    // the row holds a pattern no assertion reads.
+    let fill = |n: usize| {
+        if n % 8 == 0 {
+            0x1000 + (n / 8) as u32
+        } else {
+            0xdead_0000u32.wrapping_add(n as u32)
+        }
+    };
+    let got = run_two_slot_filled(&two_slot_read_fixture(), Some(&fill));
+    let want: Vec<u32> = (0..64u32).flat_map(|l| [0x1000 + l, 0x1001 + l]).collect();
+    assert_lanes("c63 two-slot read", &got, &want, 2);
+    for lane in [0u32, 1, 31, 32, 33, 63] {
+        println!(
+            "c63 gpu two-slot read: lane={lane} loaded=0x{:x} stored=0x{:x}",
+            got[lane as usize * 8],
+            got[lane as usize * 8 + 1]
         );
     }
 }
