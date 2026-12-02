@@ -1202,9 +1202,10 @@ pub fn native_queue_reset() {
 /// moves would hang the title — and counted once as the degradation it is.
 ///
 /// Called by [`crate::native_metal::client::WireV3Client::reconnect`] while the
-/// queue's own sink is borrowed, so this touches no queue lock: only the
-/// process-wide fence statics.
+/// queue's own sink is borrowed, so this touches no queue lock.
 pub(crate) fn note_session_restarted(epoch: u64) {
+    #[cfg(windows)]
+    crate::descriptor::native_heap::reset_after_send_failure();
     #[cfg(any(windows, test, target_os = "macos"))]
     {
         LAST_SEQUENCE.store(0, Ordering::Release);
@@ -3692,10 +3693,41 @@ pub fn execute_native(count: u32, lists: *const crate::object::This) {
         // The root-argument plan travels with its submission: a title
         // root-parameter index is not a translated slot, so the host needs the
         // register identity the plan recorded.
-        let (submissions, plans): (Vec<_>, Vec<_>) = batch
+        let (mut submissions, mut plans): (Vec<_>, Vec<_>) = batch
             .into_iter()
             .map(|recorded| (recorded.submission, recorded.root_arguments))
             .unzip();
+        use crate::descriptor::native_heap;
+        let _heap_order = native_heap::SUBMIT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let updates = native_heap::updates(&submissions);
+        let heap_changes = !updates.is_empty();
+        if heap_changes {
+            // Reserve room in an ordinary list when the dirty batch is small.
+            // Larger changes use ordered metadata-only frames with their own
+            // size bound before the list that consumes them.
+            let small = updates.iter().all(|command| {
+                matches!(command, CommandV3::UpdateDescriptorHeap(update) if update.slots.len() <= 2048)
+            });
+            if small
+                && submissions[0].commands.len() + updates.len()
+                    <= victory_metal::wire_v3::MAX_COMMANDS_V3
+            {
+                submissions[0].commands.splice(0..0, updates);
+            } else {
+                let count = updates.len();
+                submissions.splice(
+                    0..0,
+                    updates.into_iter().map(|command| SubmissionV3 {
+                        sequence: producer::UNASSIGNED_SEQUENCE,
+                        list: None,
+                        commands: vec![command],
+                    }),
+                );
+                plans.splice(0..0, std::iter::repeat_with(Vec::new).take(count));
+            }
+        }
         let plans: Vec<&[crate::native_metal::bindings::RootArgument]> =
             plans.iter().map(Vec::as_slice).collect();
         match submit_list_batch_with_root_arguments(&submissions, &plans, record_us) {
@@ -3723,6 +3755,16 @@ pub fn execute_native(count: u32, lists: *const crate::object::This) {
                 );
             }
             Err(error) => {
+                if heap_changes
+                    && matches!(
+                        error,
+                        NativeQueueError::Encode(_)
+                            | NativeQueueError::Plan(_)
+                            | NativeQueueError::Transport(_)
+                    )
+                {
+                    native_heap::reset_after_send_failure();
+                }
                 let warning = refusal_warning(&error);
                 let host_refused = counts_as_refused_submission(&error);
                 tracing::warn!(

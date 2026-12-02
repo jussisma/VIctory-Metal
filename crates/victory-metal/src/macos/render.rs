@@ -5759,7 +5759,7 @@ pub fn plan_encoder_segments(commands: &[CommandV3]) -> Result<Vec<Segment>, Met
             // ADR-064: `SetDescriptorHeaps` carries no GPU work of its own; the
             // table entries it governs were resolved on the guest. It is legal
             // anywhere on a list and never leaves pending state behind.
-            CommandV3::SetDescriptorHeaps(_) => {}
+            CommandV3::SetDescriptorHeaps(_) | CommandV3::UpdateDescriptorHeap(_) => {}
             CommandV3::ClearRenderTargetView(_) | CommandV3::ClearDepthStencilView(_) => {
                 if pass_open.is_none() {
                     return Err(plan_error(
@@ -5843,6 +5843,7 @@ pub(crate) fn compute_segment_rejection(command: &CommandV3) -> &'static str {
         SetRootConstants,
         SetDescriptorTable,
         SetDescriptorHeaps,
+        UpdateDescriptorHeap,
         BeginRenderPass,
         SetViewport,
         SetScissor,

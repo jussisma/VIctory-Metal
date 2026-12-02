@@ -1373,29 +1373,9 @@ pub fn rdna2_sampler_descriptor_slot(words: &[u32; 4]) -> DescriptorSlot {
     if words.iter().all(|&word| word == 0) {
         return DescriptorSlot::Empty;
     }
-    // `[14:12]` is the depth-compare function; nonzero is a comparison
-    // sampler, which the host's reduced `MTLSamplerState` cannot express.
-    if (words[0] >> 12) & 7 != 0 {
-        return DescriptorSlot::Unresolvable("a raw RDNA 2 comparison sampler has no host shape");
-    }
-    let Some(s) = rdna2_address_mode(words[0] & 7) else {
-        return DescriptorSlot::Unresolvable("a raw RDNA 2 sampler address mode is unknown");
-    };
-    let Some(t) = rdna2_address_mode((words[0] >> 3) & 7) else {
-        return DescriptorSlot::Unresolvable("a raw RDNA 2 sampler address mode is unknown");
-    };
-    let Some(r) = rdna2_address_mode((words[0] >> 6) & 7) else {
-        return DescriptorSlot::Unresolvable("a raw RDNA 2 sampler address mode is unknown");
-    };
-    // MAG/MIN filter: 1 (bilinear) and 3 (anisotropic linear) are linear.
-    let mag = u32::from(((words[2] >> 20) & 3) & 1 == 1);
-    let min = u32::from(((words[2] >> 22) & 3) & 1 == 1);
-    let desc = crate::native_metal::sampler::SamplerStateDesc {
-        min_filter: min,
-        mag_filter: mag,
-        s_address_mode: s,
-        t_address_mode: t,
-        r_address_mode: r,
+    let desc = match rdna2_sampler_state(words) {
+        Ok(desc) => desc,
+        Err(reason) => return DescriptorSlot::Unresolvable(reason),
     };
     match crate::native_metal::sampler::sampler_handle(&desc) {
         Ok(handle) if handle != 0 => DescriptorSlot::Sampler(handle),
@@ -1404,6 +1384,36 @@ pub fn rdna2_sampler_descriptor_slot(words: &[u32; 4]) -> DescriptorSlot {
             "a raw RDNA 2 sampler has no host sampler-state slot",
         ),
     }
+}
+
+/// Decodes the same sampler state for a heap slot and for a root table.
+pub(crate) fn rdna2_sampler_state(
+    words: &[u32; 4],
+) -> Result<crate::native_metal::sampler::SamplerStateDesc, &'static str> {
+    // `[14:12]` is the depth-compare function; nonzero is a comparison
+    // sampler, which the host's reduced `MTLSamplerState` cannot express.
+    if (words[0] >> 12) & 7 != 0 {
+        return Err("a raw RDNA 2 comparison sampler has no host shape");
+    }
+    let Some(s) = rdna2_address_mode(words[0] & 7) else {
+        return Err("a raw RDNA 2 sampler address mode is unknown");
+    };
+    let Some(t) = rdna2_address_mode((words[0] >> 3) & 7) else {
+        return Err("a raw RDNA 2 sampler address mode is unknown");
+    };
+    let Some(r) = rdna2_address_mode((words[0] >> 6) & 7) else {
+        return Err("a raw RDNA 2 sampler address mode is unknown");
+    };
+    // MAG/MIN filter: 1 (bilinear) and 3 (anisotropic linear) are linear.
+    let mag = u32::from(((words[2] >> 20) & 3) & 1 == 1);
+    let min = u32::from(((words[2] >> 22) & 3) & 1 == 1);
+    Ok(crate::native_metal::sampler::SamplerStateDesc {
+        min_filter: min,
+        mag_filter: mag,
+        s_address_mode: s,
+        t_address_mode: t,
+        r_address_mode: r,
+    })
 }
 
 /// The end of an active heap's descriptor range, if its geometry is valid.

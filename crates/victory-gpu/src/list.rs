@@ -2423,6 +2423,12 @@ fn record_active_heaps(this: This, heaps: &[This]) {
             );
             continue;
         }
+        if samplers {
+            set.sampler = Some(crate::native_metal::bindings::descriptor_heap_reference(
+                start, stride, count, None,
+            ));
+            continue;
+        }
         // Resolve once, then register exactly what resolved. The identity line
         // below reports all three facts the attribution needs: whether the
         // heap start resolves, whether any enumerated mapping contains it, and
@@ -2454,11 +2460,7 @@ fn record_active_heaps(this: This, heaps: &[This]) {
             count,
             resolved,
         );
-        if heap.samplers() {
-            set.sampler = Some(reference);
-        } else {
-            set.cbv_srv_uav = Some(reference);
-        }
+        set.cbv_srv_uav = Some(reference);
     }
     with_metal(this, |producer| producer.set_descriptor_heaps(set));
 }
@@ -2578,11 +2580,18 @@ fn note_heap_identity_refusal(
 /// the guest content registry derived.
 #[cfg(windows)]
 fn descriptor_slot(handle: u64) -> crate::native_metal::bindings::DescriptorSlot {
+    descriptor_view_slot(crate::descriptor::view(handle))
+}
+
+#[cfg(windows)]
+pub(crate) fn descriptor_view_slot(
+    view: Option<crate::descriptor::ViewPin>,
+) -> crate::native_metal::bindings::DescriptorSlot {
     use crate::descriptor::View;
     use crate::native_metal::bindings::{DescriptorSlot, GuestBinding};
     use victory_metal::wire_v3::DescriptorKind;
 
-    let Some(view) = crate::descriptor::view(handle) else {
+    let Some(view) = view else {
         return DescriptorSlot::Empty;
     };
     match &*view {
@@ -3117,7 +3126,7 @@ fn register_texture_handle(
 
 /// A D3D12 sampler descriptor's registered handle for a table entry.
 #[cfg(windows)]
-fn sampler_entry(words: &[u32; 13]) -> Result<u64, &'static str> {
+pub(crate) fn sampler_entry(words: &[u32; 13]) -> Result<u64, &'static str> {
     use crate::native_metal::{queue, sampler::SamplerStateDesc};
 
     let desc = match SamplerStateDesc::from_d3d12(words) {

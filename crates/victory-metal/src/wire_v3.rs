@@ -55,6 +55,7 @@
 //! | 30 | `CopyTexture` |
 //! | 31 | `Present` |
 //! | 54 | `SetDescriptorHeaps` |
+//! | 55 | `UpdateDescriptorHeap` |
 //!
 //! # Version 3 command payloads
 //!
@@ -507,6 +508,14 @@ pub const OP_COPY_BUFFER_TO_TEXTURE: u16 = 53;
 // ADR-064 descriptor-heap identity band (54+). Additive: a frame that never
 // carries it decodes byte-compatibly with every earlier v3 reader.
 pub const OP_SET_DESCRIPTOR_HEAPS: u16 = 54;
+/// An ordered update to a whole descriptor heap.
+pub const OP_UPDATE_DESCRIPTOR_HEAP: u16 = 55;
+/// Largest view heap represented by the native whole-heap path.
+pub const MAX_WHOLE_VIEW_DESCRIPTORS: u32 = victory_shader::emit::NULL_BUFFER_VIEW - 1;
+/// D3D12's shader-visible sampler heap limit.
+pub const MAX_WHOLE_SAMPLERS: u32 = 2048;
+/// Bound one dirty batch independently of the heap's index range.
+pub const MAX_HEAP_CHANGES: usize = 65_536;
 
 /// Maximum per-render-target blend entries in one `SetBlendState`.
 pub const MAX_BLEND_ATTACHMENTS_V3: usize = 8;
@@ -552,6 +561,8 @@ pub enum CommandV3 {
     SetDescriptorTable(DescriptorTableV3),
     /// The active CBV_SRV_UAV and sampler descriptor heaps (ADR-064).
     SetDescriptorHeaps(DescriptorHeapsV3),
+    /// Updates descriptor memory before any encoder consumes this submission.
+    UpdateDescriptorHeap(DescriptorHeapUpdateV3),
     /// Opens a render pass, ending any active encoder segment first.
     BeginRenderPass(BeginRenderPass),
     /// Closes the active render pass.
@@ -762,7 +773,7 @@ pub enum PrimitiveTopology {
 /// `offset` is descriptor 0's byte offset in that allocation, `gpu_base` the
 /// guest GPU address `GetGPUDescriptorHandleForHeapStart` returns, and
 /// `stride`/`count` the RDNA 2 descriptor geometry.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct DescriptorHeapRefV3 {
     /// Backing allocation identity; never zero.
     pub allocation_id: u64,
@@ -778,6 +789,30 @@ pub struct DescriptorHeapRefV3 {
     pub count: u32,
     /// Whether the heap is active for its kind.
     pub active: bool,
+}
+
+/// A descriptor update is a versioned scatter over the original indices.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DescriptorHeapUpdateV3 {
+    /// The heap identity must match the corresponding heap bind.
+    pub heap: Option<DescriptorHeapRefV3>,
+    /// Zero starts a new snapshot from an all-null heap.
+    pub previous_version: u64,
+    /// The version made visible by this update.
+    pub version: u64,
+    /// Strictly increasing indices. An absent entry clears the old descriptor.
+    pub slots: Vec<DescriptorHeapSlotV3>,
+}
+
+/// One changed descriptor and its shader-visible buffer stride metadata.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DescriptorHeapSlotV3 {
+    /// Index in the guest heap, independent of the update order.
+    pub index: u32,
+    /// Zero for textures, samplers and cleared slots.
+    pub view_stride: u32,
+    /// The descriptor to install, or a request to clear the slot.
+    pub descriptor: Option<DescriptorTableEntryV3>,
 }
 
 /// The two descriptor heaps `SetDescriptorHeaps` binds.
@@ -1688,6 +1723,7 @@ impl CommandV3 {
             Self::SetRootConstants(_) => OP_ROOT_CONSTANTS,
             Self::SetDescriptorTable(_) => OP_DESCRIPTOR_TABLE,
             Self::SetDescriptorHeaps(_) => OP_SET_DESCRIPTOR_HEAPS,
+            Self::UpdateDescriptorHeap(_) => OP_UPDATE_DESCRIPTOR_HEAP,
             Self::BeginRenderPass(_) => OP_BEGIN_RENDER_PASS,
             Self::EndRenderPass => OP_END_RENDER_PASS,
             Self::SetViewport(_) => OP_SET_VIEWPORT,
@@ -2108,6 +2144,9 @@ fn empty_command(opcode: u16) -> Result<CommandV3, WireError> {
             bindings: Vec::new(),
         }),
         OP_SET_DESCRIPTOR_HEAPS => CommandV3::SetDescriptorHeaps(DescriptorHeapsV3::default()),
+        OP_UPDATE_DESCRIPTOR_HEAP => {
+            CommandV3::UpdateDescriptorHeap(DescriptorHeapUpdateV3::default())
+        }
         OP_BEGIN_RENDER_PASS => CommandV3::BeginRenderPass(BeginRenderPass {
             colors: Vec::new(),
             depth_stencil: None,
@@ -2316,6 +2355,7 @@ fn read_command_payload(
         CommandV3::SetRootConstants(constants) => read_root_constants(reader, constants),
         CommandV3::SetDescriptorTable(table) => read_descriptor_table(reader, table),
         CommandV3::SetDescriptorHeaps(heaps) => read_descriptor_heaps(reader, heaps),
+        CommandV3::UpdateDescriptorHeap(update) => read_heap_update(reader, update),
         CommandV3::BeginRenderPass(pass) => read_begin_render_pass(reader, pass),
         CommandV3::EndRenderPass => Ok(()),
         CommandV3::SetViewport(viewport) => read_viewport(reader, viewport),
@@ -3470,6 +3510,7 @@ fn command_encoded_len(command: &CommandV3) -> Result<usize, WireError> {
         CommandV3::SetRootConstants(constants) => root_constants_encoded_len(constants),
         CommandV3::SetDescriptorTable(table) => descriptor_table_encoded_len(table),
         CommandV3::SetDescriptorHeaps(heaps) => descriptor_heaps_encoded_len(heaps),
+        CommandV3::UpdateDescriptorHeap(update) => heap_update_encoded_len(update),
         CommandV3::BeginRenderPass(pass) => begin_render_pass_encoded_len(pass),
         CommandV3::EndRenderPass => Ok(END_RENDER_PASS_LEN),
         CommandV3::SetViewport(_) => Ok(SET_VIEWPORT_LEN),
@@ -3721,6 +3762,125 @@ fn descriptor_heaps_encoded_len(heaps: &DescriptorHeapsV3) -> Result<usize, Wire
         validate_descriptor_heap(heap)?;
     }
     Ok(SET_DESCRIPTOR_HEAPS_LEN)
+}
+
+// A compact tagged record keeps a full 2048-entry sampler snapshot below 64 KiB.
+pub(crate) fn heap_update_encoded_len(update: &DescriptorHeapUpdateV3) -> Result<usize, WireError> {
+    let heap = update
+        .heap
+        .as_ref()
+        .ok_or(WireError::DescriptorEntryMismatch)?;
+    validate_descriptor_heap(heap)?;
+    let cap = match heap.stride {
+        16 => MAX_WHOLE_SAMPLERS,
+        32 => MAX_WHOLE_VIEW_DESCRIPTORS,
+        _ => return Err(WireError::DescriptorEntryMismatch),
+    };
+    if !heap.active
+        || heap.count > cap
+        || update.slots.len() > MAX_HEAP_CHANGES
+        || update.version <= update.previous_version
+    {
+        return Err(WireError::DescriptorEntryMismatch);
+    }
+    let mut previous = None;
+    let mut length = 4 + DESCRIPTOR_HEAP_REF_LEN + 24;
+    for slot in &update.slots {
+        if slot.index >= heap.count
+            || previous.is_some_and(|last| last >= slot.index)
+            || (slot.view_stride != 0
+                && !matches!(slot.descriptor, Some(DescriptorTableEntryV3::Buffer(_))))
+        {
+            return Err(WireError::DescriptorEntryMismatch);
+        }
+        previous = Some(slot.index);
+        length += 12
+            + match &slot.descriptor {
+                None => 0,
+                Some(DescriptorTableEntryV3::Buffer(binding)) if heap.stride == 32 => {
+                    validate_binding(binding)?;
+                    BINDING_LEN
+                }
+                Some(DescriptorTableEntryV3::Texture(handle))
+                    if heap.stride == 32 && *handle != 0 =>
+                {
+                    8
+                }
+                Some(DescriptorTableEntryV3::Sampler(handle))
+                    if heap.stride == 16 && *handle != 0 =>
+                {
+                    8
+                }
+                _ => return Err(WireError::DescriptorEntryMismatch),
+            };
+    }
+    Ok(length)
+}
+
+fn read_heap_update(
+    reader: &mut ReaderV3<'_>,
+    update: &mut DescriptorHeapUpdateV3,
+) -> Result<(), WireError> {
+    read_descriptor_heap(reader, &mut update.heap)?;
+    update.previous_version = reader.u64()?;
+    update.version = reader.u64()?;
+    let count = reader.u32()? as usize;
+    reader.reserved_u32()?;
+    if count > MAX_HEAP_CHANGES {
+        return Err(WireError::FrameTooLarge);
+    }
+    update.slots.clear();
+    for _ in 0..count {
+        let index = reader.u32()?;
+        let view_stride = reader.u32()?;
+        let kind = reader.u16()?;
+        reader.reserved_u16()?;
+        let descriptor = match kind {
+            0 => None,
+            1 => Some(DescriptorTableEntryV3::Buffer(read_binding(reader)?)),
+            2 => Some(DescriptorTableEntryV3::Texture(reader.u64()?)),
+            3 => Some(DescriptorTableEntryV3::Sampler(reader.u64()?)),
+            _ => return Err(WireError::DescriptorEntryMismatch),
+        };
+        update.slots.push(DescriptorHeapSlotV3 {
+            index,
+            view_stride,
+            descriptor,
+        });
+    }
+    heap_update_encoded_len(update)?;
+    Ok(())
+}
+
+fn write_heap_update(out: &mut Vec<u8>, update: &DescriptorHeapUpdateV3) {
+    write_descriptor_heap(out, update.heap.as_ref());
+    write_u64(out, update.previous_version);
+    write_u64(out, update.version);
+    write_u32(out, update.slots.len() as u32);
+    write_u32(out, 0);
+    for slot in &update.slots {
+        write_u32(out, slot.index);
+        write_u32(out, slot.view_stride);
+        let kind = match slot.descriptor {
+            None => 0,
+            Some(DescriptorTableEntryV3::Buffer(_)) => 1,
+            Some(DescriptorTableEntryV3::Texture(_)) => 2,
+            Some(DescriptorTableEntryV3::Sampler(_)) => 3,
+        };
+        write_u16(out, kind);
+        write_u16(out, 0);
+        match &slot.descriptor {
+            None => {}
+            Some(DescriptorTableEntryV3::Buffer(binding)) => {
+                write_buffer_bindings(out, std::slice::from_ref(binding));
+            }
+            Some(
+                DescriptorTableEntryV3::Texture(handle) | DescriptorTableEntryV3::Sampler(handle),
+            ) => {
+                write_u64(out, *handle);
+            }
+        }
+    }
 }
 
 /// The legacy single-kind tag one entry would use on its own.
@@ -4188,6 +4348,7 @@ fn write_command(out: &mut Vec<u8>, command: &CommandV3) {
                 other => unreachable!("unexpected descriptor table tag {other}"),
             }
         }
+        CommandV3::UpdateDescriptorHeap(update) => write_heap_update(out, update),
         CommandV3::SetDescriptorHeaps(heaps) => {
             write_descriptor_heap(out, heaps.cbv_srv_uav.as_ref());
             write_descriptor_heap(out, heaps.sampler.as_ref());

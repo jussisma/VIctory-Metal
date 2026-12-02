@@ -1275,7 +1275,7 @@ fn uav_desc(words: &[u32; 10]) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
 
 /// The byte stride of a buffer view (its element size, at least 1), 0 for
 /// other views: what the view-stride table holds for it.
-fn view_stride(view: &View) -> u32 {
+pub(super) fn view_stride(view: &View) -> u32 {
     let (unordered, words): (bool, &[u32; 10]) = match view {
         // Read as raw buffers (`make`).
         View::Constant(..) => return 4,
@@ -1312,7 +1312,7 @@ fn view_stride(view: &View) -> u32 {
 /// `VIEW_INTEGER`, a signed one also `VIEW_SIGNED`; anything else none.
 /// Translated shaders select integer typed-buffer overloads for such views,
 /// and pass their 16-bit typed data as bits (`victory_shader::emit`, "d16").
-fn view_kind(view: &View) -> u32 {
+pub(super) fn view_kind(view: &View) -> u32 {
     use victory_shader::emit::{VIEW_INTEGER, VIEW_SIGNED};
     let (unordered, words): (bool, &[u32; 10]) = match view {
         View::Shader(_, Some(desc)) => (false, desc),

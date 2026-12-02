@@ -284,3 +284,140 @@ fn a_compute_shader_reads_through_the_whole_recorded_heap() {
         .expect("unregister heap");
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+#[ignore = "hardware: needs the Metal toolchain and the GPU lock"]
+fn cached_full_size_heap_reads_a_high_slot_before_and_after_a_dirty_update() {
+    use victory_metal::wire::BufferBinding;
+    use victory_metal::wire_v3::{
+        DescriptorHeapSlotV3, DescriptorHeapUpdateV3, DescriptorTableEntryV3,
+    };
+
+    const COUNT: u32 = 1_245_184;
+    const INDEX: u32 = COUNT - 1;
+    const CHANGED: u32 = 0x1234_ABCD;
+
+    let dir = scratch_dir("whole-heap-high-index");
+    let source = MSL
+        .replace(
+            "device uint *out;",
+            "device uint *out; device const uint *strides;",
+        )
+        .replace(
+            "abi.out[0] = heap[0].data[0];",
+            &format!("abi.out[1] = abi.strides[{INDEX}] == 4 ? heap[{INDEX}].data[0] : 0;"),
+        );
+    let original = compile_metallib(&dir, "high_heap_first", &source);
+    let subsequent = compile_metallib(
+        &dir,
+        "high_heap_second",
+        &source.replace("abi.out[1]", "abi.out[2]"),
+    );
+    let transport = DirectMetalTransport::new().expect("Metal device");
+    let layout = RootSignatureLayout::from_parameters(
+        ReflectedStage::Compute,
+        &[
+            RootParameterSpec {
+                kind: RootParameterKind::UnorderedAccessView,
+                size: 8,
+                register: 0,
+                space: 0,
+            },
+            RootParameterSpec {
+                kind: RootParameterKind::ShaderResourceView,
+                size: 8,
+                register: u32::from(victory_shader::emit::VIEW_STRIDES),
+                space: victory_shader::emit::ROOT_CBV_SPACE,
+            },
+        ],
+    )
+    .expect("root UAV layout");
+    for (id, library) in [(HEAP_HANDLE, &original), (HEAP_HANDLE + 1, &subsequent)] {
+        transport
+            .register_content_hashed_compute_pipeline(
+                id,
+                library,
+                "heap_read",
+                b"",
+                PipelineAbi::compute(layout.clone()),
+            )
+            .expect("pipeline registration");
+    }
+
+    let mut page = HostPage::new();
+    page.bytes()[16..20].copy_from_slice(&WRITTEN.to_le_bytes());
+    page.bytes()[20..24].copy_from_slice(&CHANGED.to_le_bytes());
+    // SAFETY: this page is aligned and retained until GPU completion.
+    let page_id = unsafe { transport.register_zerocopy(page.raw(), PAGE_BYTES) }.expect("page");
+    let allocations = HashMap::from([((ALLOC_OUT, GENERATION), page_id)]);
+    let reference = DescriptorHeapRefV3 {
+        allocation_id: ALLOC_HEAP,
+        generation: GENERATION,
+        offset: 0,
+        gpu_base: GPU_BASE,
+        stride: HEAP_STRIDE,
+        count: COUNT,
+        active: true,
+    };
+    for (sequence, pipeline_id, offset) in [(1, HEAP_HANDLE, 16), (2, HEAP_HANDLE + 1, 20)] {
+        let version = u64::from(sequence);
+        let submission = SubmissionV3 {
+            sequence,
+            list: None,
+            commands: vec![
+                CommandV3::UpdateDescriptorHeap(DescriptorHeapUpdateV3 {
+                    heap: Some(reference),
+                    previous_version: version - 1,
+                    version,
+                    slots: vec![DescriptorHeapSlotV3 {
+                        index: INDEX,
+                        view_stride: 4,
+                        descriptor: Some(DescriptorTableEntryV3::Buffer(BufferBinding {
+                            allocation_id: ALLOC_OUT,
+                            generation: GENERATION,
+                            offset,
+                            length: 4,
+                        })),
+                    }],
+                }),
+                CommandV3::SetDescriptorHeaps(DescriptorHeapsV3 {
+                    cbv_srv_uav: Some(reference),
+                    sampler: None,
+                }),
+                CommandV3::SetComputePipeline(PipelineRef { pipeline_id }),
+                CommandV3::SetRootBufferView(RootBufferView {
+                    slot: 0,
+                    allocation_id: ALLOC_OUT,
+                    generation: GENERATION,
+                    offset: 0,
+                    length: 16,
+                }),
+                CommandV3::Dispatch3d(Dispatch3d {
+                    pipeline_id,
+                    group_counts: [1, 1, 1],
+                    threads_per_group: [1, 1, 1],
+                    bindings: Vec::new(),
+                }),
+            ],
+        };
+        let bytes =
+            victory_metal::wire_v3::encode_submission_v3(&submission).expect("encode heap delta");
+        let decoded =
+            victory_metal::wire_v3::decode_submission_v3(&bytes).expect("decode heap delta");
+        assert_eq!(submission, decoded);
+        assert_eq!(
+            transport
+                .submit_v3(&decoded, &allocations)
+                .expect("dispatch")
+                .status,
+            ReplyStatus::Ok
+        );
+    }
+    transport.wait_for_gpu().expect("both versions finish");
+    assert_eq!(page.word(4), WRITTEN);
+    assert_eq!(page.word(8), CHANGED);
+    assert_eq!(transport.async_submit_stats().failed, 0);
+    eprintln!("whole heap GPU readback index={INDEX} first={WRITTEN:#x} dirty={CHANGED:#x}");
+    transport.unregister_buffer(page_id).expect("unregister");
+    let _ = fs::remove_dir_all(&dir);
+}

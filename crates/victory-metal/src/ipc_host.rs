@@ -682,6 +682,11 @@ pub trait BatchExecutor {
     ) -> Result<Reply, MetalError> {
         self.submit_v3(submission, allocations)
     }
+    /// Applies descriptor-memory deltas even if GPU work is refused later.
+    fn apply_descriptor_heap_updates(&self, _commands: &[CommandV3]) -> Result<(), MetalError> {
+        Ok(())
+    }
+
     /// Installs the guest's VA → share-allocation map (ADR-055).
     ///
     /// `ranges` name live [`VmBufferId`]s the host already registered; the
@@ -935,6 +940,10 @@ impl BatchExecutor for DirectMetalTransport {
         allocations: &HashMap<(u64, u32), VmBufferId>,
     ) -> Result<Reply, MetalError> {
         DirectMetalTransport::submit_v3(self, submission, allocations)
+    }
+
+    fn apply_descriptor_heap_updates(&self, commands: &[CommandV3]) -> Result<(), MetalError> {
+        DirectMetalTransport::apply_descriptor_heap_updates(self, commands)
     }
 
     fn submit_v3_with_root_plan(
@@ -3818,6 +3827,19 @@ impl<E: BatchExecutor> IpcHost<E> {
             },
             &|texture_id| self.is_surface_texture(texture_id),
         );
+
+        if let Err(error) = self
+            .executor
+            .apply_descriptor_heap_updates(&submission.commands)
+        {
+            self.note_refusal(
+                ReplyStatus::ExecutionFailed,
+                REFUSAL_CLASS_EXECUTION,
+                families,
+                error.to_string(),
+            );
+            return response(ReplyStatus::ExecutionFailed);
+        }
 
         if !self.v3_references_valid(submission) {
             if let Some((class, allocation_id, generation)) = submission

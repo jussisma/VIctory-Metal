@@ -15,6 +15,9 @@ use crate::native_metal::telemetry::{self, call_names};
 
 #[cfg(windows)]
 pub(crate) mod host;
+#[cfg(windows)]
+#[path = "descriptor/native_heap.rs"]
+pub(crate) mod native_heap;
 // Also built for tests, which run where `host` cannot.
 #[cfg(any(windows, test))]
 mod paged;
@@ -65,6 +68,8 @@ pub(crate) struct Heap {
     host: std::sync::OnceLock<Option<host::HostHeap>>,
     #[cfg(windows)]
     pending: std::sync::Mutex<Vec<u32>>,
+    #[cfg(windows)]
+    native_snapshot: std::sync::Mutex<native_heap::Snapshot>,
     /// A shader-visible heap in the title's memory, tracked: the title also
     /// copies descriptors into it itself, as bytes (`sync_heaps`).
     #[cfg(windows)]
@@ -1504,6 +1509,8 @@ fn create_heap_impl(
         host: std::sync::OnceLock::new(),
         #[cfg(windows)]
         pending: Default::default(),
+        #[cfg(windows)]
+        native_snapshot: Default::default(),
         #[cfg(windows)]
         written: (placed && visible)
             .then(|| crate::watch::track(start as usize, size as usize, true))

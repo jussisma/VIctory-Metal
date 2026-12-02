@@ -3,6 +3,8 @@
 //! Used both by native macOS callers (Phase 2, Wine-free) and behind `c_api`
 //! for Phase 1 Wine unixlib bridges. Zero Wine or Windows code lives here.
 
+mod whole_heap_cache;
+
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::{CStr, c_void};
 use std::ops::Range;
@@ -319,6 +321,7 @@ pub(crate) struct DeviceState {
     /// validation from reporting a missing binding for a heap the translated
     /// shader does not index on this draw.
     pub(crate) empty_heap: Option<ObjcObject>,
+    whole_heaps: whole_heap_cache::WholeHeapCache,
 }
 
 impl DeviceState {
@@ -1552,6 +1555,7 @@ impl DirectMetalTransport {
                 trace: None,
                 title: crate::macos::title_memory::TitleMemory::new(),
                 empty_heap: None,
+                whole_heaps: Default::default(),
             }),
             async_submit,
             encode_counters: crate::macos::trace::EncodeCounters::default(),
@@ -2312,7 +2316,7 @@ impl DirectMetalTransport {
         trace_wait: bool,
         visibility: Option<PendingVisibility>,
         rect_list_rewrites: Vec<PendingRectListRewrite>,
-    ) -> Result<(), MetalError> {
+    ) -> Result<u64, MetalError> {
         self.await_slot()?;
         let state_ptr = Arc::as_ptr(&self.async_submit);
         let EncodedSubmission {
@@ -2393,7 +2397,7 @@ impl DirectMetalTransport {
             // wait. At most MAX_TRACED_PASSES submissions pay this cost.
             unsafe { objc::msg_send_void_0(command_buffer_raw, objc::sel(c"waitUntilCompleted")) };
         }
-        Ok(())
+        Ok(fence)
     }
 
     /// ADR-053: samples the first colour attachment of a traced pass.
@@ -15131,32 +15135,73 @@ fn flush_abi(
             BindingRole, HEAP_KIND_RESOURCE, HEAP_KIND_SAMPLER,
             RESOURCE_DESCRIPTOR_HEAP_BUFFER_INDEX, SAMPLER_DESCRIPTOR_HEAP_BUFFER_INDEX,
         };
-        let mut whole_resource: Option<PendingHeapSlice> = None;
-        let mut whole_sampler: Option<PendingHeapSlice> = None;
+        let mut whole_resource = None;
+        let mut whole_sampler = None;
+        let mut cached_heaps = [None, None];
+        let mut heap_strides = None;
         if let Some(heaps) = pending.descriptor_heaps {
-            let declares_resource = manifest
-                .declared(RESOURCE_DESCRIPTOR_HEAP_BUFFER_INDEX)
-                .is_some_and(|entry| entry.role == BindingRole::ResourceHeap);
-            if let Some(heap) = heaps.cbv_srv_uav.as_ref()
-                && should_build_whole_heap(
-                    !resource_slices.is_empty(),
-                    declares_resource,
-                    heap.active,
-                )
-            {
+            for (reference, sampler, index, kind, role, slices, whole) in [
+                (
+                    heaps.cbv_srv_uav,
+                    false,
+                    RESOURCE_DESCRIPTOR_HEAP_BUFFER_INDEX,
+                    HEAP_KIND_RESOURCE,
+                    BindingRole::ResourceHeap,
+                    &resource_slices,
+                    &mut whole_resource,
+                ),
+                (
+                    heaps.sampler,
+                    true,
+                    SAMPLER_DESCRIPTOR_HEAP_BUFFER_INDEX,
+                    HEAP_KIND_SAMPLER,
+                    BindingRole::SamplerHeap,
+                    &sampler_slices,
+                    &mut whole_sampler,
+                ),
+            ] {
+                let Some(heap) = reference.filter(|heap| {
+                    let declared = manifest
+                        .declared(index)
+                        .is_some_and(|entry| entry.role == role);
+                    should_build_whole_heap(!slices.is_empty(), declared, heap.active)
+                }) else {
+                    continue;
+                };
+                if !sampler
+                    && title.is_some()
+                    && layout.parameters().iter().any(|parameter| {
+                        parameter.space() == victory_shader::emit::MEMORY_SPACE
+                            && parameter.register() == 0
+                    })
+                {
+                    // This stage indexes the page-table heap at buffer(0).
+                    continue;
+                }
+                if let Some(buffer) =
+                    whole_heap_cache::WholeHeapCache::bind(state, transport, allocations, heap)?
+                {
+                    crate::macos::bindings::note_heap_whole_bound(kind, u64::from(heap.count));
+                    manifest.require(role, index);
+                    if let Some(null) = buffer.null {
+                        resources.push((null, MTL_RESOURCE_USAGE_READ));
+                    }
+                    if buffer.strides.is_some() {
+                        heap_strides = buffer.strides;
+                    }
+                    cached_heaps[index] = Some(buffer.buffer);
+                    continue;
+                }
                 match PendingHeapSlice::from_whole_heap(
                     state,
                     device,
                     allocations,
-                    heap,
-                    false,
+                    &heap,
+                    sampler,
                     *stage,
                 ) {
                     Ok((slice, resolved)) => {
-                        crate::macos::bindings::note_heap_whole_bound(
-                            HEAP_KIND_RESOURCE,
-                            (slice.bytes.len() / TEXTURE_DESCRIPTOR_BYTES) as u64,
-                        );
+                        crate::macos::bindings::note_heap_whole_bound(kind, u64::from(heap.count));
                         crate::macos::bindings::note_heap_bound_descriptors(resolved as u64);
                         resources.extend(slice.resources.iter().copied());
                         for &texture in &slice.sampled_textures {
@@ -15164,50 +15209,10 @@ fn flush_abi(
                                 sampled_textures.push(texture);
                             }
                         }
-                        manifest.require(
-                            BindingRole::ResourceHeap,
-                            RESOURCE_DESCRIPTOR_HEAP_BUFFER_INDEX,
-                        );
-                        whole_resource = Some(slice);
+                        manifest.require(role, index);
+                        *whole = Some(slice);
                     }
-                    Err(class) => {
-                        crate::macos::bindings::note_heap_unresolved(HEAP_KIND_RESOURCE, class)
-                    }
-                }
-            }
-            let declares_sampler = manifest
-                .declared(SAMPLER_DESCRIPTOR_HEAP_BUFFER_INDEX)
-                .is_some_and(|entry| entry.role == BindingRole::SamplerHeap);
-            if let Some(heap) = heaps.sampler.as_ref()
-                && should_build_whole_heap(
-                    !sampler_slices.is_empty(),
-                    declares_sampler,
-                    heap.active,
-                )
-            {
-                match PendingHeapSlice::from_whole_heap(
-                    state,
-                    device,
-                    allocations,
-                    heap,
-                    true,
-                    *stage,
-                ) {
-                    Ok((slice, resolved)) => {
-                        crate::macos::bindings::note_heap_whole_bound(
-                            HEAP_KIND_SAMPLER,
-                            (slice.bytes.len() / TEXTURE_DESCRIPTOR_BYTES) as u64,
-                        );
-                        crate::macos::bindings::note_heap_bound_descriptors(resolved as u64);
-                        manifest.require(
-                            BindingRole::SamplerHeap,
-                            SAMPLER_DESCRIPTOR_HEAP_BUFFER_INDEX,
-                        );
-                        whole_sampler = Some(slice);
-                    }
-                    Err(class) => {
-                        crate::macos::bindings::note_heap_unresolved(HEAP_KIND_SAMPLER, class)
-                    }
+                    Err(class) => crate::macos::bindings::note_heap_unresolved(kind, class),
                 }
             }
         }
@@ -15216,6 +15221,25 @@ fn flush_abi(
         }
         if let Some(slice) = whole_sampler.as_ref() {
             sampler_slices.push(slice);
+        }
+
+        if let Some(strides) = heap_strides
+            && let Some((index, _)) =
+                layout
+                    .parameters()
+                    .iter()
+                    .enumerate()
+                    .find(|(_, parameter)| {
+                        parameter.space() == victory_shader::emit::ROOT_CBV_SPACE
+                            && parameter.register() == u32::from(victory_shader::emit::VIEW_STRIDES)
+                            && parameter.kind() == RootParameterKind::ShaderResourceView
+                    })
+        {
+            let raw = strides.as_raw();
+            builder.set_buffer_address(index, buffer_gpu_address(raw))?;
+            bound_per_stage[stage_index][index] = true;
+            resources.push((raw, MTL_RESOURCE_USAGE_READ));
+            tables.push(strides);
         }
 
         let mut stage_bytes: Option<(usize, Vec<u8>)> = None;
@@ -15712,10 +15736,15 @@ fn flush_abi(
         } else {
             None
         };
-        let mut heaps = [
-            translated_heap_buffer(device, &resource_slices, uses_title_memory, title_heap)?,
-            translated_heap_buffer(device, &sampler_slices, false, None)?,
-        ];
+        let mut heaps = cached_heaps;
+        if heaps[RESOURCE_DESCRIPTOR_HEAP_BUFFER_INDEX].is_none() {
+            heaps[RESOURCE_DESCRIPTOR_HEAP_BUFFER_INDEX] =
+                translated_heap_buffer(device, &resource_slices, uses_title_memory, title_heap)?;
+        }
+        if heaps[SAMPLER_DESCRIPTOR_HEAP_BUFFER_INDEX].is_none() {
+            heaps[SAMPLER_DESCRIPTOR_HEAP_BUFFER_INDEX] =
+                translated_heap_buffer(device, &sampler_slices, false, None)?;
+        }
         // A stage with no top-level parameter and no real heap is skipped
         // exactly as before: binding an argument buffer 2 there would risk
         // overwriting a real vertex stream and changes nothing the shader can
@@ -20866,6 +20895,20 @@ fn registry_error(error: RegistryError) -> MetalError {
 }
 
 /// Validates every handle and bound and builds the executable segment plan.
+fn apply_descriptor_heap_updates(
+    state: &mut DeviceState,
+    commands: &[CommandV3],
+) -> Result<(), MetalError> {
+    for command in commands {
+        if let CommandV3::UpdateDescriptorHeap(update) = command {
+            crate::wire_v3::heap_update_encoded_len(update)
+                .map_err(|_| MetalError::InvalidArg("invalid whole descriptor heap update"))?;
+            state.whole_heaps.apply(update)?;
+        }
+    }
+    Ok(())
+}
+
 fn prepare_v3(
     state: &mut DeviceState,
     transport: &DirectMetalTransport,
@@ -21673,6 +21716,21 @@ impl DirectMetalTransport {
             .map(|(reply, _stats)| reply)
     }
 
+    /// Consumes ordered heap metadata independently of GPU work admission.
+    pub(crate) fn apply_descriptor_heap_updates(
+        &self,
+        commands: &[CommandV3],
+    ) -> Result<(), MetalError> {
+        if commands
+            .iter()
+            .any(|command| matches!(command, CommandV3::UpdateDescriptorHeap(_)))
+        {
+            let mut state = self.lock_state()?;
+            apply_descriptor_heap_updates(&mut state, commands)?;
+        }
+        Ok(())
+    }
+
     /// Executes one version 3 submission and reports its encoder inventory.
     ///
     /// # Contract
@@ -21778,6 +21836,8 @@ impl DirectMetalTransport {
         };
         let _pool = AutoreleasePool::new();
         let mut state = self.lock_state()?;
+        apply_descriptor_heap_updates(&mut state, &submission.commands)?;
+        state.whole_heaps.begin();
         // Frame boundary: release staging work the GPU already finished with.
         let _ = self.drain_retired();
         let list_key = submission
@@ -21882,7 +21942,13 @@ impl DirectMetalTransport {
             if let Ok(mut async_state) = self.async_submit.lock() {
                 async_state.note_empty_submission(submission.sequence);
             }
-            self.note_refusal();
+            if !submission
+                .commands
+                .iter()
+                .all(|command| matches!(command, CommandV3::UpdateDescriptorHeap(_)))
+            {
+                self.note_refusal();
+            }
             return Ok((reply(ReplyStatus::Ok), stats));
         }
 
@@ -21962,16 +22028,15 @@ impl DirectMetalTransport {
             .unwrap_or(("command buffer", 0));
         let trace_wait =
             trace_sample.is_some() || !texture_samples.is_empty() || !scene_targets.is_empty();
-        if let Err(error) = self.commit_async(
+        let fence = self.commit_async(
             encoded,
             submission.sequence,
             site,
             trace_wait,
             visibility,
             rect_list_rewrites,
-        ) {
-            return Err(error);
-        }
+        )?;
+        state.whole_heaps.commit(fence);
         if let Some(target) = trace_sample {
             self.trace_sample_target(&target);
         }
