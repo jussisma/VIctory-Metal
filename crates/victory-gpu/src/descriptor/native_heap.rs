@@ -1,7 +1,7 @@
 //! Records whole-heap descriptor deltas at ExecuteCommandLists. The command
 //! list supplies identity and the execution boundary supplies contents.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -102,6 +102,7 @@ fn set_current_version(reference: DescriptorHeapRefV3, version: u64) {
 }
 
 fn capture(reference: DescriptorHeapRefV3) -> Option<Changes> {
+    let started = std::time::Instant::now();
     let sampler = reference.stride == 16;
     let cap = if sampler {
         MAX_WHOLE_SAMPLERS
@@ -197,6 +198,7 @@ fn capture(reference: DescriptorHeapRefV3) -> Option<Changes> {
     drop(heaps);
     let resolver = bindings::resolver();
     let mut unresolved = 0usize;
+    let mut resolved_records = HashMap::new();
     let entries: Vec<_> = changed
         .into_iter()
         .map(|(index, words)| {
@@ -204,8 +206,16 @@ fn capture(reference: DescriptorHeapRefV3) -> Option<Changes> {
             let empty = slot_is_null(sampler, words);
             let entry = if empty {
                 None
+            } else if let Some(entry) = resolved_records.get(&words) {
+                *entry
             } else {
-                resolve_slot(sampler, words, resolver.as_deref())
+                // A heap can contain thousands of copies of one hardware
+                // descriptor. Resolve its backing once for this snapshot.
+                let entry = resolve_slot(sampler, words, resolver.as_deref());
+                if resolved_records.len() < 4096 {
+                    resolved_records.insert(words, entry);
+                }
+                entry
             };
             unresolved += usize::from(entry.is_none() && !empty);
             (index, entry, tagged)
@@ -244,6 +254,7 @@ fn capture(reference: DescriptorHeapRefV3) -> Option<Changes> {
             converted = slots.len(),
             unresolved,
             write_watch = heap.written.is_some(),
+            capture_us = started.elapsed().as_micros() as u64,
             "whole heap snapshot"
         );
     }
@@ -270,8 +281,9 @@ fn slot_is_null(sampler: bool, words: [u32; 8]) -> bool {
     }
     // A native null view can still carry format, stride and mode bits.
     // An image address uses eight high bits, a buffer address uses sixteen.
-    let high_bits = if words[3] >> 28 >= 8 { 0xff } else { 0xffff };
-    words[0] == 0 && words[1] & high_bits == 0
+    let image = words[3] >> 28 >= 8;
+    let high_bits = if image { 0xff } else { 0xffff };
+    (words[0] == 0 && words[1] & high_bits == 0) || (!image && words[2] == 0)
 }
 
 fn resolve_slot(
