@@ -104,6 +104,35 @@ pub enum Bucket {
     /// Waiting on a Victory mutex (the shader table, a translation, a
     /// registration).
     LockWait,
+    // Cycle 65: per-class sub-buckets inside one recorded list command. Each
+    // is nested under `ListRecord`, reported for attribution and never
+    // subtracted, so the existing accounting is unchanged.
+    /// A recorded `ResourceBarrier` (or a barrier group).
+    ListBarrier,
+    /// A recorded copy: buffer, resource or texture region.
+    ListCopy,
+    /// A recorded `ResolveSubresource`.
+    ListResolve,
+    /// A recorded clear: colour, depth-stencil or unordered.
+    ListClear,
+    /// A recorded `DrawInstanced` or mesh draw.
+    ListDraw,
+    /// A recorded `DrawIndexedInstanced`.
+    ListDrawIndexed,
+    /// A recorded `Dispatch` (direct, indirect or mesh).
+    ListDispatch,
+    /// A recorded fixed-function state bind (viewport, scissor, topology,
+    /// pipeline, vertex/index buffers, render targets).
+    ListStateBind,
+    /// A recorded root bind (root constants, root buffer view, root
+    /// signature).
+    ListRootBind,
+    /// A recorded descriptor-table bind.
+    ListDescriptorBind,
+    /// A recorded `ExecuteIndirect`.
+    ListIndirect,
+    /// Any other recorded list entry point.
+    ListOther,
     /// Count of buckets; never a real site.
     Count,
 }
@@ -141,6 +170,18 @@ impl Bucket {
             Bucket::SeamToken => "seamtoken",
             Bucket::SeamRegistry => "seamregistry",
             Bucket::LockWait => "lock",
+            Bucket::ListBarrier => "list_barrier",
+            Bucket::ListCopy => "list_copy",
+            Bucket::ListResolve => "list_resolve",
+            Bucket::ListClear => "list_clear",
+            Bucket::ListDraw => "list_draw",
+            Bucket::ListDrawIndexed => "list_draw_indexed",
+            Bucket::ListDispatch => "list_dispatch",
+            Bucket::ListStateBind => "list_state",
+            Bucket::ListRootBind => "list_root",
+            Bucket::ListDescriptorBind => "list_desc",
+            Bucket::ListIndirect => "list_indirect",
+            Bucket::ListOther => "list_other",
             Bucket::Count => "count",
         }
     }
@@ -161,7 +202,7 @@ impl Bucket {
     }
 
     /// Every real bucket, in reporting order.
-    pub const ALL: [Bucket; 29] = [
+    pub const ALL: [Bucket; 41] = [
         Bucket::PsoCreate,
         Bucket::ListRecord,
         Bucket::ResourceCreate,
@@ -191,6 +232,18 @@ impl Bucket {
         Bucket::SeamToken,
         Bucket::SeamRegistry,
         Bucket::LockWait,
+        Bucket::ListBarrier,
+        Bucket::ListCopy,
+        Bucket::ListResolve,
+        Bucket::ListClear,
+        Bucket::ListDraw,
+        Bucket::ListDrawIndexed,
+        Bucket::ListDispatch,
+        Bucket::ListStateBind,
+        Bucket::ListRootBind,
+        Bucket::ListDescriptorBind,
+        Bucket::ListIndirect,
+        Bucket::ListOther,
     ];
 }
 
@@ -250,7 +303,6 @@ fn thread_cpu() -> u64 {
 }
 
 /// One thread's accumulated buckets.
-#[derive(Default)]
 struct Local {
     nanos: [u64; SLOTS],
     calls: [u64; SLOTS],
@@ -261,6 +313,19 @@ struct Local {
     /// The frame whose gap was already reported, so a fault frame logs once
     /// per thread.
     reported_frame: u64,
+}
+
+impl Default for Local {
+    fn default() -> Self {
+        // `[u64; 41]` is past the 32-element array `Default` impl std has.
+        Self {
+            nanos: [0; SLOTS],
+            calls: [0; SLOTS],
+            last_cpu: 0,
+            last_bind_ms: 0,
+            reported_frame: 0,
+        }
+    }
 }
 
 thread_local! {

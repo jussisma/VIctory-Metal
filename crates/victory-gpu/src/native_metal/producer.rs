@@ -244,6 +244,15 @@ fn translated_view_range_refusal(why: &'static str) -> ProducerError {
     ProducerError::unsupported_opcode(why, OP_DESCRIPTOR_TABLE)
 }
 
+/// A contiguous packed constants block, cached until a state mutation makes
+/// it stale.
+#[derive(Debug)]
+struct PackedConstants {
+    epoch: u64,
+    slot: u16,
+    bytes: Vec<u8>,
+}
+
 /// One stage's packed root-constant block, in user-data dword order.
 #[derive(Debug, Default)]
 struct ConstantsBlock {
@@ -274,7 +283,11 @@ impl ConstantsBlock {
 
     /// The block as little-endian bytes.
     fn bytes(&self) -> Vec<u8> {
-        self.words.iter().flat_map(|word| word.to_le_bytes()).collect()
+        let mut bytes = Vec::with_capacity(self.words.len() * 4);
+        for word in &self.words {
+            bytes.extend_from_slice(&word.to_le_bytes());
+        }
+        bytes
     }
 
     /// Whether the block fits one `SetRootConstants` command.
@@ -1746,6 +1759,14 @@ struct GraphicsDirty {
     constants: BTreeSet<u16>,
     views: BTreeSet<u16>,
     tables: BTreeSet<(u16, u16)>,
+    /// Emit every constant slot the state currently holds, not just the keys
+    /// in `constants`. Set when a pass opens or a split re-dirties everything,
+    /// so the common case allocates no set at all.
+    all_constants: bool,
+    /// Emit every root view, not just the keys in `views`.
+    all_views: bool,
+    /// Emit every descriptor table, not just the keys in `tables`.
+    all_tables: bool,
 }
 
 impl GraphicsDirty {
@@ -1763,9 +1784,15 @@ impl GraphicsDirty {
             index: state.index.is_some(),
             blend_factor: state.blend_factor.is_some(),
             stencil_ref: state.stencil_ref.is_some(),
-            constants: state.constants.keys().copied().collect(),
-            views: state.views.keys().copied().collect(),
-            tables: state.tables.keys().copied().collect(),
+            // A new encoder needs every current binding. The flags let the
+            // flush walk the state maps it already has instead of building
+            // three BTreeSets on every pass open.
+            constants: BTreeSet::new(),
+            views: BTreeSet::new(),
+            tables: BTreeSet::new(),
+            all_constants: !state.constants.is_empty(),
+            all_views: !state.views.is_empty(),
+            all_tables: !state.tables.is_empty(),
         }
     }
 
@@ -1779,6 +1806,9 @@ impl GraphicsDirty {
             || self.index
             || self.blend_factor
             || self.stencil_ref
+            || self.all_constants
+            || self.all_views
+            || self.all_tables
             || !self.constants.is_empty()
             || !self.views.is_empty()
             || !self.tables.is_empty()
@@ -1856,6 +1886,21 @@ pub struct MetalProducer {
     /// [`MetalProducer::flush_all`] and [`MetalProducer::abandon`] so the next
     /// recording of the same list reproduces the same identities.
     part: u32,
+    /// Cached contiguous constants block per stage: index 0 graphics, 1
+    /// compute. The epoch matches [`Self::packed_constants_epoch`] only while
+    /// every state the packed block depends on is unchanged, so a hit is
+    /// guaranteed to carry the same bytes the general builder would produce.
+    packed_constants: [Option<PackedConstants>; 2],
+    /// Bumped by every mutation that can change a packed constants block.
+    packed_constants_epoch: [u64; 2],
+    /// Debug builds only: force the general (pre-Cycle-65) constants encoder.
+    ///
+    /// The 25,000-op stream identity test sets this on a second producer so it
+    /// can compare the contiguous fast path with the general block builder
+    /// byte for byte. Shipped profiles have `debug-assertions` off, so neither
+    /// the field nor the branch exists there.
+    #[cfg(debug_assertions)]
+    reference_constants: bool,
 }
 
 /// The stage whose title PSO the native host refused to register.
@@ -1900,12 +1945,28 @@ impl MetalProducer {
             emitted_descriptor_heaps: None,
             finished: Vec::new(),
             part: 0,
+            packed_constants: [None, None],
+            packed_constants_epoch: [0, 0],
+            #[cfg(debug_assertions)]
+            reference_constants: false,
         })
     }
 
     /// Identity carried by this producer's submissions.
     pub fn identity(&self) -> ListIdentity {
         self.identity
+    }
+
+    /// Debug builds only: use the general constants block builder instead of
+    /// the contiguous fast path.
+    ///
+    /// This exists for the Cycle 65 identity test, which encodes one stream
+    /// through both encoders and compares every byte. Shipped profiles have
+    /// `debug-assertions` off and do not compile this method or its branch.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn use_reference_constants(&mut self) {
+        self.reference_constants = true;
     }
 
     /// The identity of the part `part` of this recording.
@@ -2085,6 +2146,7 @@ impl MetalProducer {
             (stage == RootSignatureStage::Graphics, root_parameter, space),
             dwords,
         );
+        self.invalidate_packed_constants(stage);
     }
 
     /// Declares where each title root-constant parameter's words live in the
@@ -2137,6 +2199,7 @@ impl MetalProducer {
             };
             map.insert(entry.slot, *entry);
         }
+        self.invalidate_packed_constants(stage);
     }
 
     /// Declares the user-data dword count the **emitted stage** produced for
@@ -2518,11 +2581,13 @@ impl MetalProducer {
         match domain {
             RootSignatureStage::Graphics => {
                 self.graphics.constants.remove(&slot);
+                self.invalidate_packed_constants(RootSignatureStage::Graphics);
                 self.graphics.user_data_roots.insert(slot, root);
                 self.dirty.user_data = true;
             }
             RootSignatureStage::Compute => {
                 self.compute.constants.remove(&slot);
+                self.invalidate_packed_constants(RootSignatureStage::Compute);
                 self.compute.user_data_roots.insert(slot, root);
             }
         }
@@ -2766,7 +2831,111 @@ impl MetalProducer {
     /// zeroed and the plan entry's `offset` is the exact dword the reference
     /// path writes. A declared-but-unwritten slot emits nothing: its plan
     /// entry would have no bytes to describe.
-    fn constants_commands(&self, stage: RootSignatureStage) -> Vec<RootConstantsV3> {
+    fn constants_commands(&mut self, stage: RootSignatureStage) -> Vec<RootConstantsV3> {
+        // Cycle 65 identity seam: a debug build can force the general builder
+        // so one stream can be encoded through both paths and compared.
+        #[cfg(debug_assertions)]
+        if self.reference_constants {
+            return self.constants_commands_general(stage);
+        }
+        match self.contiguous_constants_command(stage) {
+            Some(commands) => commands,
+            None => self.constants_commands_general(stage),
+        }
+    }
+
+    /// Marks a stage's cached contiguous constants block stale.
+    ///
+    /// Every mutation of `constants`, `constants_layout`,
+    /// `constants_declared` or `root_constant_blocks` calls this. Nothing else
+    /// can change what the packed block contains.
+    fn invalidate_packed_constants(&mut self, stage: RootSignatureStage) {
+        let index = usize::from(stage == RootSignatureStage::Compute);
+        self.packed_constants_epoch[index] = self.packed_constants_epoch[index].wrapping_add(1);
+        self.packed_constants[index] = None;
+    }
+
+    /// The contiguous-layout fast path for [`Self::constants_commands`].
+    ///
+    /// Without a stated translated layout and without a declared
+    /// USER_DATA_SPACE block, every written slot is placed end to end from
+    /// dword zero ([`Self::constants_block`] ends up doing exactly that in
+    /// ascending slot order). When the whole block fits one wire command, that
+    /// command is the concatenation of the per-slot little-endian words keyed
+    /// by the lowest slot. This skips the BTreeMap/BTreeSet and the sort the
+    /// general path uses to prove the same result, and the packed bytes are
+    /// cached until a constant-state mutation bumps the stage's epoch, so a
+    /// draw that reopens a pass re-emits the same block with one copy instead
+    /// of two map traversals and sixteen slice copies.
+    ///
+    /// `None` means the state is not the contiguous case, or the block does
+    /// not fit one command; the caller then uses the general builder.
+    fn contiguous_constants_command(
+        &mut self,
+        stage: RootSignatureStage,
+    ) -> Option<Vec<RootConstantsV3>> {
+        let index = usize::from(stage == RootSignatureStage::Compute);
+        let graphics = stage == RootSignatureStage::Graphics;
+        {
+            let (constants, layout) = self.constants_state(stage);
+            let declared = if graphics {
+                self.graphics.constants_declared
+            } else {
+                self.compute.constants_declared
+            };
+            if !layout.is_empty() || declared || constants.is_empty() {
+                return None;
+            }
+            // A declared block with no translated base joins the general block
+            // at an offset this fast path cannot prove contiguous.
+            if self.root_constant_blocks.keys().any(|(is_graphics, _, space)| {
+                *is_graphics == graphics && *space == USER_DATA_SPACE as u16
+            }) {
+                return None;
+            }
+        }
+        // The epoch is bumped by every mutation the packed bytes depend on, so
+        // a matching entry is the exact block the build below would produce.
+        let epoch = self.packed_constants_epoch[index];
+        if let Some(cached) = &self.packed_constants[index] {
+            if cached.epoch == epoch {
+                return Some(vec![RootConstantsV3 {
+                    slot: cached.slot,
+                    bytes: cached.bytes.clone(),
+                }]);
+            }
+        }
+        let (slot, total) = {
+            let (constants, _) = self.constants_state(stage);
+            let mut total = 0usize;
+            for block in constants.values() {
+                if block.is_empty() || !block.len().is_multiple_of(4) {
+                    return None;
+                }
+                total = total.checked_add(block.len())?;
+            }
+            if total == 0 || total > MAX_ROOT_CONSTANT_BYTES_V3 {
+                return None;
+            }
+            let slot = *constants.keys().next().expect("a non-empty map has a key");
+            (slot, total)
+        };
+        let mut bytes = Vec::with_capacity(total);
+        {
+            let (constants, _) = self.constants_state(stage);
+            for block in constants.values() {
+                bytes.extend_from_slice(block);
+            }
+        }
+        self.packed_constants[index] = Some(PackedConstants {
+            epoch,
+            slot,
+            bytes: bytes.clone(),
+        });
+        Some(vec![RootConstantsV3 { slot, bytes }])
+    }
+
+    fn constants_commands_general(&self, stage: RootSignatureStage) -> Vec<RootConstantsV3> {
         let block = self.constants_block(stage);
         if block.words.is_empty() {
             return Vec::new();
@@ -3806,6 +3975,7 @@ impl MetalProducer {
         )?;
         let merge = merge_constants(&self.graphics.constants, slot, values, offset)?;
         self.graphics.constants.insert(slot_u16, merge);
+        self.invalidate_packed_constants(RootSignatureStage::Graphics);
         self.graphics.user_data_roots.remove(&slot_u16);
         self.dirty.user_data = true;
         self.dirty.constants.insert(slot_u16);
@@ -3865,6 +4035,7 @@ impl MetalProducer {
         )?;
         let merge = merge_constants(&self.compute.constants, slot, values, offset)?;
         self.compute.constants.insert(slot_u16, merge);
+        self.invalidate_packed_constants(RootSignatureStage::Compute);
         self.compute.user_data_roots.remove(&slot_u16);
         if self.compute.stage_user_data.is_none() {
             let argument = RootArgument::constants(slot_u16, space, offset, values.len())
@@ -5497,19 +5668,24 @@ impl MetalProducer {
         // commands the caller records after it. `make_room` also reserves the
         // open pass's `EndRenderPass`, so the push loop below never splits and
         // never separates state from the work command that needs it.
-        let reserve_tables = self.staged_tables(RootSignatureStage::Graphics)?.len();
+        //
+        // The heap-slice tables are built once: they depend on the bound stage
+        // layout and root bindings, neither of which `make_room`/a split
+        // changes, so the same vector is both the reservation count and the
+        // emitted commands.
+        let emit_tables = self.dirty.pipeline || self.dirty.user_data;
+        let heap_tables = if emit_tables {
+            self.staged_tables(RootSignatureStage::Graphics)?
+        } else {
+            Vec::new()
+        };
         let count = graphics_state_count(&self.graphics, &self.root_constant_blocks)
-            .saturating_add(reserve_tables)
+            .saturating_add(heap_tables.len())
             .saturating_add(work);
         self.make_room(count)?;
         // A split re-dirties every state field; take the dirty set only after
         // the reservation so the continuation re-emits what it needs.
         let dirty = std::mem::take(&mut self.dirty);
-        let heap_tables = if dirty.pipeline || dirty.user_data {
-            self.staged_tables(RootSignatureStage::Graphics)?
-        } else {
-            Vec::new()
-        };
         if dirty.viewport
             && let Some(viewport) = self.graphics.viewport
         {
@@ -5563,7 +5739,11 @@ impl MetalProducer {
                 value: (reference & 0xff) as u8,
             }));
         }
-        if dirty.user_data || dirty.pipeline || !dirty.constants.is_empty() {
+        if dirty.user_data
+            || dirty.pipeline
+            || dirty.all_constants
+            || !dirty.constants.is_empty()
+        {
             let commands = match self.staged_constants_commands(RootSignatureStage::Graphics)? {
                 Some(commands) => commands,
                 None => self.constants_commands(RootSignatureStage::Graphics),
@@ -5571,19 +5751,37 @@ impl MetalProducer {
             self.commands
                 .extend(commands.into_iter().map(CommandV3::SetRootConstants));
         }
-        for slot in dirty.views {
-            if let Some(view) = self.graphics.views.get(&slot) {
+        if dirty.all_views {
+            for view in self.graphics.views.values() {
                 self.commands.push(CommandV3::SetRootBufferView(*view));
             }
+        } else {
+            for slot in dirty.views {
+                if let Some(view) = self.graphics.views.get(&slot) {
+                    self.commands.push(CommandV3::SetRootBufferView(*view));
+                }
+            }
         }
-        for register in dirty.tables {
-            if !heap_tables
+        let skip_heap = |register: &(u16, u16)| {
+            heap_tables
                 .iter()
                 .any(|slice| slice.set - victory_metal::wire_v3::TRANSLATED_HEAP_SET == register.0)
-                && let Some(table) = self.graphics.tables.get(&register)
-            {
-                self.commands
-                    .push(CommandV3::SetDescriptorTable(table.clone()));
+        };
+        if dirty.all_tables {
+            for (register, table) in &self.graphics.tables {
+                if !skip_heap(register) {
+                    self.commands
+                        .push(CommandV3::SetDescriptorTable(table.clone()));
+                }
+            }
+        } else {
+            for register in dirty.tables {
+                if !skip_heap(&register)
+                    && let Some(table) = self.graphics.tables.get(&register)
+                {
+                    self.commands
+                        .push(CommandV3::SetDescriptorTable(table.clone()));
+                }
             }
         }
         self.commands
@@ -5599,7 +5797,7 @@ impl MetalProducer {
     /// segment is not visible to this one. Nothing here is graphics state and
     /// nothing here may run while a render pass is open — a dispatch closes
     /// the pass before it calls this.
-    fn compute_state_commands(&self) -> Result<Vec<CommandV3>, ProducerError> {
+    fn compute_state_commands(&mut self) -> Result<Vec<CommandV3>, ProducerError> {
         let constants = match self.staged_constants_commands(RootSignatureStage::Compute)? {
             Some(commands) => commands,
             None => self.constants_commands(RootSignatureStage::Compute),
@@ -5707,7 +5905,7 @@ fn graphics_state_count(
     if state.pipeline.is_some() {
         count += 1;
     }
-    count += vertex_buffer_sets(&state.vertex_buffers).len();
+    count += vertex_buffer_run_count(&state.vertex_buffers);
     if state.index.is_some() {
         count += 1;
     }
@@ -5766,6 +5964,32 @@ fn vertex_buffer_sets(slots: &[Option<VertexBuffer>; MAX_VERTEX_SLOTS]) -> Vec<V
         });
     }
     sets
+}
+
+/// How many wire-sized runs [`vertex_buffer_sets`] would produce, without
+/// building them.
+///
+/// [`graphics_state_count`] only needs the count; it runs on every draw, so it
+/// must not allocate a set (and a buffer vector) just to call `.len()`.
+fn vertex_buffer_run_count(slots: &[Option<VertexBuffer>; MAX_VERTEX_SLOTS]) -> usize {
+    let mut runs = 0;
+    let mut slot = 0;
+    while slot < slots.len() {
+        if slots[slot].is_none() {
+            slot += 1;
+            continue;
+        }
+        runs += 1;
+        let mut buffers = 0;
+        while slot < slots.len()
+            && buffers < MAX_VERTEX_BUFFERS
+            && slots[slot].is_some()
+        {
+            buffers += 1;
+            slot += 1;
+        }
+    }
+    runs
 }
 
 fn same_attachments(

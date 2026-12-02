@@ -4032,6 +4032,7 @@ fn read_only_transition(b: &Barrier) -> bool {
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
     let _record = crate::guest_timing::guard(crate::guest_timing::Bucket::ListRecord);
+    let _class = record_class(crate::guest_timing::Bucket::ListBarrier);
     #[cfg(windows)]
     if crate::backend::GpuBackend::from_env() == crate::backend::GpuBackend::Metal {
         if !barriers.is_null() && count > 0 {
@@ -4191,6 +4192,7 @@ extern "system" fn copy_buffer_region(
     len: u64,
 ) {
     let _record = crate::guest_timing::guard(crate::guest_timing::Bucket::ListRecord);
+    let _class = record_class(crate::guest_timing::Bucket::ListCopy);
     #[cfg(windows)]
     if crate::backend::GpuBackend::from_env() == crate::backend::GpuBackend::Metal {
         let entry = census::enter(
@@ -4345,6 +4347,7 @@ fn texel_box_bytes(extent: [u32; 3], format: u32) -> u64 {
 
 extern "system" fn copy_resource(this: This, dst: This, src: This) {
     let _record = crate::guest_timing::guard(crate::guest_timing::Bucket::ListRecord);
+    let _class = record_class(crate::guest_timing::Bucket::ListCopy);
     #[cfg(windows)]
     if crate::backend::GpuBackend::from_env() == crate::backend::GpuBackend::Metal {
         use crate::native_metal::queue;
@@ -4567,6 +4570,7 @@ extern "system" fn copy_texture_region(
     source_box: *const [u32; 6],
 ) {
     let _record = crate::guest_timing::guard(crate::guest_timing::Bucket::ListRecord);
+    let _class = record_class(crate::guest_timing::Bucket::ListCopy);
     #[cfg(windows)]
     if crate::backend::GpuBackend::from_env() == crate::backend::GpuBackend::Metal {
         use crate::native_metal::producer::ProducerError;
@@ -5008,6 +5012,7 @@ extern "system" fn resolve(
     format: u32,
 ) {
     let _record = crate::guest_timing::guard(crate::guest_timing::Bucket::ListRecord);
+    let _class = record_class(crate::guest_timing::Bucket::ListResolve);
     #[cfg(windows)]
     if crate::backend::GpuBackend::from_env() == crate::backend::GpuBackend::Metal {
         let _ = format;
@@ -5105,6 +5110,7 @@ extern "system" fn clear_rtv(
     rects: *const Rect,
 ) {
     let _record = crate::guest_timing::guard(crate::guest_timing::Bucket::ListRecord);
+    let _class = record_class(crate::guest_timing::Bucket::ListClear);
     #[cfg(windows)]
     if metal_list(this) {
         use crate::native_metal::producer::ProducerError;
@@ -5213,6 +5219,7 @@ extern "system" fn clear_dsv(
     rects: *const Rect,
 ) {
     let _record = crate::guest_timing::guard(crate::guest_timing::Bucket::ListRecord);
+    let _class = record_class(crate::guest_timing::Bucket::ListClear);
     #[cfg(windows)]
     if metal_list(this) {
         use crate::native_metal::producer::ProducerError;
@@ -5426,6 +5433,7 @@ extern "system" fn driver_hint(_: This, _feature: u64, _value: u64) -> u64 {
 /// host has no use for (the ray-tracing builder dispatches this way).
 extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, _flags: u32) {
     let _record = crate::guest_timing::guard(crate::guest_timing::Bucket::ListRecord);
+    let _class = record_class(crate::guest_timing::Bucket::ListDispatch);
     #[cfg(windows)]
     state::dispatch(this, x, y, z);
     #[cfg(not(windows))]
@@ -5499,6 +5507,7 @@ static ALLOCATOR_FUNCTIONS: Table<24> = {
 
 extern "system" fn set_pipeline(this: This, pipeline: This) {
     let _record = crate::guest_timing::guard(crate::guest_timing::Bucket::ListRecord);
+    let _class = record_class(crate::guest_timing::Bucket::ListStateBind);
     crate::pipeline::bound(pipeline);
     #[cfg(windows)]
     if crate::backend::GpuBackend::from_env() == crate::backend::GpuBackend::Metal {
@@ -5917,7 +5926,9 @@ fn note_state_flush(this: This, value: u64) {
 /// set on the host list at once. Without a host GPU these do nothing.
 #[cfg(windows)]
 mod state {
-    use super::{MetalRun, This, clear_vertex_strides, metal_resource, with_metal, with_state};
+    use super::{
+        MetalRun, This, clear_vertex_strides, metal_resource, record_class, with_metal, with_state,
+    };
     use crate::backend::GpuBackend;
     use crate::draw::{IndexView, VertexView};
     use crate::native_metal::producer::{
@@ -5941,6 +5952,7 @@ mod state {
 
     pub(super) extern "system" fn topology(this: This, topology: u32) {
         let _record = crate::guest_timing::guard(crate::guest_timing::Bucket::ListRecord);
+        let _class = record_class(crate::guest_timing::Bucket::ListStateBind);
         if metal() {
             with_metal(this, |p| p.set_topology_value(topology));
             return;
@@ -5952,6 +5964,7 @@ mod state {
         count: u32,
         viewports: *const D3D12_VIEWPORT,
     ) {        let _record = crate::guest_timing::guard(crate::guest_timing::Bucket::ListRecord);
+        let _class = record_class(crate::guest_timing::Bucket::ListStateBind);
 
         if metal() {
             let views = items(viewports, count);
@@ -5975,6 +5988,7 @@ mod state {
     }
     pub(super) extern "system" fn scissors(this: This, count: u32, rects: *const RECT) {
         let _record = crate::guest_timing::guard(crate::guest_timing::Bucket::ListRecord);
+        let _class = record_class(crate::guest_timing::Bucket::ListStateBind);
         if metal() {
             let rects = items(rects, count);
             with_metal(this, |p| match rects {
@@ -5990,6 +6004,7 @@ mod state {
     }
     pub(super) extern "system" fn blend_factor(this: This, factor: *const [f32; 4]) {
         let _record = crate::guest_timing::guard(crate::guest_timing::Bucket::ListRecord);
+        let _class = record_class(crate::guest_timing::Bucket::ListStateBind);
         // SAFETY: the title passes four floats or null.
         with_state(this, |list, s| {
             s.blend_factor(list, unsafe { factor.as_ref() })
@@ -5997,10 +6012,12 @@ mod state {
     }
     pub(super) extern "system" fn stencil_ref(this: This, reference: u32) {
         let _record = crate::guest_timing::guard(crate::guest_timing::Bucket::ListRecord);
+        let _class = record_class(crate::guest_timing::Bucket::ListStateBind);
         with_state(this, |list, s| s.stencil_ref(list, reference));
     }
     pub(super) extern "system" fn heaps(this: This, count: u32, heaps: *const This) {
         let _record = crate::guest_timing::guard(crate::guest_timing::Bucket::ListRecord);
+        let _class = record_class(crate::guest_timing::Bucket::ListStateBind);
         let slots = items(heaps, count);
         // The native backend has no host D3D12 list, so `with_state` returns
         // before recording: audit the title's binding directly, else the bind
@@ -6024,6 +6041,7 @@ mod state {
     /// unbinds the signature, as D3D12 allows.
     pub(super) extern "system" fn compute_root_signature(this: This, signature: This) {
         let _record = crate::guest_timing::guard(crate::guest_timing::Bucket::ListRecord);
+        let _class = record_class(crate::guest_timing::Bucket::ListRootBind);
         if metal() {
             with_metal(this, |p| {
                 p.commit_root_signature(RootSignatureStage::Compute, signature as usize as u64)
@@ -6035,6 +6053,7 @@ mod state {
     /// [`compute_root_signature`].
     pub(super) extern "system" fn graphics_root_signature(this: This, signature: This) {
         let _record = crate::guest_timing::guard(crate::guest_timing::Bucket::ListRecord);
+        let _class = record_class(crate::guest_timing::Bucket::ListRootBind);
         if metal() {
             with_metal(this, |p| {
                 p.commit_root_signature(RootSignatureStage::Graphics, signature as usize as u64)
@@ -6060,6 +6079,7 @@ mod state {
         resource: This,
         region: *const DiscardRegion,
     ) {        let _record = crate::guest_timing::guard(crate::guest_timing::Bucket::ListRecord);
+        let _class = record_class(crate::guest_timing::Bucket::ListOther);
 
         if !metal() {
             let _ = (this, resource, region);
@@ -6119,6 +6139,7 @@ mod state {
     /// a refusal and never drops a draw.
     pub(super) extern "system" fn pixel_depth_order(this: This, order: u32) {
         let _record = crate::guest_timing::guard(crate::guest_timing::Bucket::ListRecord);
+        let _class = record_class(crate::guest_timing::Bucket::ListStateBind);
         if metal() {
             with_metal(this, |producer| {
                 producer.set_pixel_shader_depth_order(order)
@@ -6131,6 +6152,7 @@ mod state {
     /// and never drops a draw.
     pub(super) extern "system" fn shading_rate(this: This, flags: u32) {
         let _record = crate::guest_timing::guard(crate::guest_timing::Bucket::ListRecord);
+        let _class = record_class(crate::guest_timing::Bucket::ListStateBind);
         if metal() {
             with_metal(this, |producer| producer.set_shading_rate(flags));
         }
@@ -6159,6 +6181,7 @@ mod state {
         count: u32,
         rects: *const RECT,
     ) {        let _record = crate::guest_timing::guard(crate::guest_timing::Bucket::ListRecord);
+        let _class = record_class(crate::guest_timing::Bucket::ListClear);
 
         clear_unordered(this, cpu, values, false, items(rects, count));
     }
@@ -6172,6 +6195,7 @@ mod state {
         count: u32,
         rects: *const RECT,
     ) {        let _record = crate::guest_timing::guard(crate::guest_timing::Bucket::ListRecord);
+        let _class = record_class(crate::guest_timing::Bucket::ListClear);
 
         clear_unordered(this, cpu, values, true, items(rects, count));
     }
@@ -6197,6 +6221,7 @@ mod state {
     }
     pub(super) extern "system" fn compute_table(this: This, slot: u32, handle: u64) {
         let _record = crate::guest_timing::guard(crate::guest_timing::Bucket::ListRecord);
+        let _class = record_class(crate::guest_timing::Bucket::ListDescriptorBind);
         let _table = crate::guest_timing::guard(crate::guest_timing::Bucket::DescriptorXlate);
         if metal() {
             super::bind_compute_descriptor_table(this, slot, handle);
@@ -6211,6 +6236,7 @@ mod state {
     /// is refused, never guessed.
     pub(super) extern "system" fn graphics_table(this: This, slot: u32, handle: u64) {
         let _record = crate::guest_timing::guard(crate::guest_timing::Bucket::ListRecord);
+        let _class = record_class(crate::guest_timing::Bucket::ListDescriptorBind);
         let _table = crate::guest_timing::guard(crate::guest_timing::Bucket::DescriptorXlate);
         if metal() {
             super::bind_graphics_descriptor_table(this, slot, handle);
@@ -6354,6 +6380,7 @@ mod state {
         count: u32,
         views: *const VertexView,
     ) {        let _record = crate::guest_timing::guard(crate::guest_timing::Bucket::ListRecord);
+        let _class = record_class(crate::guest_timing::Bucket::ListStateBind);
 
         if metal() {
             if views.is_null() {
@@ -6385,6 +6412,7 @@ mod state {
         one_range: i32,
         depth: *const u64,
     ) {        let _record = crate::guest_timing::guard(crate::guest_timing::Bucket::ListRecord);
+        let _class = record_class(crate::guest_timing::Bucket::ListStateBind);
 
         let handles: Vec<u64> = if one_range != 0 && !handles.is_null() {
             // SAFETY: the title passes the first handle.
@@ -6463,9 +6491,9 @@ mod state {
         instances: u32,
         first: u32,
         first_instance: u32,
-    ) {        let _record = crate::guest_timing::guard(crate::guest_timing::Bucket::ListRecord);
-
+    ) {
         let _record = crate::guest_timing::guard(crate::guest_timing::Bucket::ListRecord);
+        let _class = record_class(crate::guest_timing::Bucket::ListDraw);
         super::count_draw();
         if metal() {
             let entry = super::census::enter(
@@ -6494,6 +6522,7 @@ mod state {
     }
     pub(super) extern "system" fn dispatch(this: This, x: u32, y: u32, z: u32) {
         let _record = crate::guest_timing::guard(crate::guest_timing::Bucket::ListRecord);
+        let _class = record_class(crate::guest_timing::Bucket::ListDispatch);
         super::count_dispatch();
         if metal() {
             let entry = super::census::enter(
@@ -6517,6 +6546,7 @@ mod state {
     /// programs take `x` groups only.
     pub(super) extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
         let _record = crate::guest_timing::guard(crate::guest_timing::Bucket::ListRecord);
+        let _class = record_class(crate::guest_timing::Bucket::ListDispatch);
         super::count_draw();
         if y * z != 1 {
             static ONCE: std::sync::Once = std::sync::Once::new();
@@ -6594,6 +6624,7 @@ mod state {
         first_instance: u32,
     ) {
         let _record = crate::guest_timing::guard(crate::guest_timing::Bucket::ListRecord);
+        let _class = record_class(crate::guest_timing::Bucket::ListDrawIndexed);
         super::count_draw();
         if metal() {
             let entry = super::census::enter(
@@ -6682,6 +6713,17 @@ fn count_draw() {
     DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Starts one list-operation class sub-bucket.
+///
+/// The guard nests inside the entry point's [`Bucket::ListRecord`] guard, so
+/// the class time is reported for attribution and never subtracted again
+/// (`guest_timing` keeps the `list` accounting). Diagnostics builds only: a
+/// shipped build returns an idle guard without a clock read.
+#[inline]
+fn record_class(class: crate::guest_timing::Bucket) -> crate::guest_timing::Guard {
+    crate::guest_timing::guard(class)
+}
+
 /// Draws of the kinds the host does not run yet (indirect, mesh), and
 /// dispatches, counted per frame for the log.
 /// shortcut: dropped until their shaders translate (decision 0007).
@@ -6709,6 +6751,7 @@ extern "system" fn execute_indirect(
     count_offset: u64,
 ) {
     let _record = crate::guest_timing::guard(crate::guest_timing::Bucket::ListRecord);
+    let _class = record_class(crate::guest_timing::Bucket::ListIndirect);
     count_draw();
     #[cfg(windows)]
     if crate::backend::GpuBackend::from_env() == crate::backend::GpuBackend::Metal {
@@ -7087,6 +7130,7 @@ pub(crate) fn count_barrier_groups(count: u32, scanned: u32, class: &BarrierClas
 /// unrecognised group kind is still lost work and stays a drop.
 extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
     let _record = crate::guest_timing::guard(crate::guest_timing::Bucket::ListRecord);
+    let _class = record_class(crate::guest_timing::Bucket::ListBarrier);
     #[cfg(windows)]
     if crate::backend::GpuBackend::from_env() == crate::backend::GpuBackend::Metal {
         let mut headers = [BarrierGroupHeader::default(); BARRIER_GROUP_SCAN_LIMIT as usize];
