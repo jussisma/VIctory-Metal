@@ -6746,8 +6746,24 @@ pub fn serve_translate_frames(
         answered += answer_translation(stream, payload)?;
     }
     while keep_running() {
-        let Some(header) = read_header(stream)? else {
-            break;
+        // A translation connection is idle whenever the guest has nothing to
+        // translate: a loading screen, a long PSO compile, a marshal between
+        // worlds. The read timeout bounds one blocked read, it does not say
+        // the session is over, so an idle gap must not close the connection.
+        // Before this, a gap longer than `io_timeout` ended every session and
+        // the guest's next translation saw a reset connection; three in a row
+        // tripped its breaker and the offload stopped for the whole run
+        // (Cycle 61: 3,249 of 5,292 translations of one cold boot).
+        let header = match read_header(stream) {
+            Ok(Some(header)) => header,
+            Ok(None) => break,
+            Err(HostError::Io(error)) if is_idle_read(&error) => {
+                if !keep_running() {
+                    break;
+                }
+                continue;
+            }
+            Err(error) => return Err(error),
         };
         let (kind, payload) = read_payload(stream, header)?;
         if kind != KIND_SHADER_TRANSLATE {
@@ -6758,6 +6774,20 @@ pub fn serve_translate_frames(
         answered += answer_translation(stream, &payload)?;
     }
     Ok(answered)
+}
+
+/// Whether a read error only means "nothing arrived in this window".
+///
+/// A socket with a read timeout reports these for a read that timed out or
+/// would block. `read_header` reads the envelope from its first byte, so an
+/// idle window there has consumed nothing and the session can simply wait
+/// again. Inside a payload the frame is already partially consumed, so a
+/// timeout stays fatal: the connection cannot be resynchronised.
+fn is_idle_read(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+    )
 }
 
 fn answer_translation(stream: &mut TcpStream, payload: &[u8]) -> Result<u64, HostError> {
@@ -7000,6 +7030,50 @@ mod tests {
         }
         drop(stream);
         assert_eq!(server.join().expect("the session thread").expect("served"), 2);
+    }
+
+    /// An idle translation connection is not a closed one: a gap longer than
+    /// the read timeout leaves the session alive and the next request answered
+    /// on the same connection.
+    ///
+    /// This is the Cycle 61 cold boot's failure mode: 3,249 of 5,292
+    /// translations ran in the guest after three reset connections, because
+    /// the host ended a session whose guest had simply stopped asking while it
+    /// compiled pipelines.
+    #[test]
+    fn a_translation_session_survives_an_idle_gap_longer_than_its_timeout() {
+        let options = victory_shader::emit::Options::default();
+        let request = crate::shader_translate::encode_standalone_request(
+            b"not a console container",
+            &options,
+        )
+        .expect("encodes");
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+        let address = listener.local_addr().expect("address");
+        let idle = Duration::from_millis(40);
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut keep_running = || true;
+            serve_translate_frames(&mut stream, None, idle, &mut keep_running)
+        });
+        let mut stream = TcpStream::connect(address).expect("connect");
+        for round in 0..3 {
+            // Three idle windows of four timeouts each before every request.
+            thread::sleep(idle * 4);
+            send(&mut stream, KIND_SHADER_TRANSLATE, &request);
+            let (kind, reply) = receive(&mut stream);
+            assert_eq!(kind, KIND_SHADER_TRANSLATE_REPLY, "round {round}");
+            assert!(matches!(
+                crate::shader_translate::decode_reply(&reply),
+                Ok(crate::shader_translate::Reply::Refused(_))
+            ));
+        }
+        drop(stream);
+        assert_eq!(
+            server.join().expect("the session thread").expect("served"),
+            3,
+            "every request after an idle gap was answered on one connection"
+        );
     }
 
     /// The secret is still the only way in: a translation connection with the
