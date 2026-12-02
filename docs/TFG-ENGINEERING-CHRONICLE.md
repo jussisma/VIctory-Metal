@@ -1,6 +1,6 @@
-# Native ARM64 Metal Graphics Backend — Engineering Chronicle (Cycles 60–72)
+# Native ARM64 Metal Graphics Backend — Engineering Chronicle (Cycles 60–73)
 
-> **Purpose:** Reproducible, clean-room engineering chronicle of the iterative architecture, experiments, negative results, reverts, and verified Apple Silicon (M4 Max) hardware measurements for `VIctory-Metal` from `cycle-59` (`514e860e`) through Cycle 72.
+> **Purpose:** Reproducible, clean-room engineering chronicle of the iterative architecture, experiments, negative results, reverts, and verified Apple Silicon (M4 Max) hardware measurements for `VIctory-Metal` from `cycle-59` (`514e860e`) through Cycle 73.
 > **Scope & Compliance:** All measurements were collected on Apple M4 Max (macOS, `aarch64-apple-darwin` native host + Win64 guest under CrossOver Wine/Rosetta 2) with authorized local test inputs. No proprietary executables, assets, or keys are included.
 
 ---
@@ -17,7 +17,7 @@ Every engineering cycle follows an evidence-driven loop:
 
 ---
 
-## 2. Quantitative Progression Summary (Cycles 60–72)
+## 2. Quantitative Progression Summary (Cycles 60–73)
 
 | Milestone | Tag / Commit | Key Architectural Milestone | Cold Translation / Watchdog | Refused Submissions | Compute Dispatches Refused | Draws Refused | Presented Output Progression |
 |---|---|---|---|---:|---:|---:|---|
@@ -35,6 +35,7 @@ Every engineering cycle follows an evidence-driven loop:
 | Cycle 70 | `cycle-70` (`66b7f513`) | Tracing sink, first-GPU-error recorder, guest VA ledger, whole-descriptor-heap binding | 0 crashes (`2,832` presents) | 177 | `0` | `0` | **42-pass / 472-draw world frame encoded**; first GPU fault named (hang on `compute#0`); live opening scene on screen |
 | Cycle 71 | `cycle-71` (`3839ae67`) | Named pipeline/shader attribution, real fence retirement, guest heap-identity seam, whole-heap budget experiment (reverted) | 0 crashes (`2,440` presents) | 128 | `0` | `0` | Hang class **eliminated** (`41,317 → 21,743` faults, all `SubmissionsIgnored` cascade after one named `PageFault`); **47-pass / 330-draw world frame** enumerated; opening-screen frames sample clean (`0` failures) |
 | Cycle 72 | `2c2c48a1`, `51bd94bd`, `daa4d7b2`, `aa451de9` | Versioned whole heaps, fence-safe Metal replicas, streamed sampler records | Guest null write after 3,412 presents in the last binary-identical run | 6 | 191 | 0 indexed | 1.377 ms submit p95 and 166.089 ms p99, zero GPU faults and zero failed samples across 14 opening passes. Exact GPU readbacks through both whole heaps. Lit-world gate open. |
+| Cycle 73 | `0f4274ab`, `280abeff`, `660f5dd4`, `08bcd508`, `8018ba7c`, `2b045118` | Watchdog attribution, residency-hold cut (16.6×), digest-only pipeline keys (594×), per-slot descriptor evidence | Consent crossed at f3600 (`c73-armed2`); 3,633 presents; no exception in 540 s (`c73-armed1`) | 13 refused submissions, all `invalid-argument` | Compute drops now a named class; 56 unresolved table entries and 19 no-render-target draws left named | 24 indexed draws | `p95 0.992 ms` / `p99 2.863 ms` (from `1.377` / `166.089`), `0` GPU faults and `0` failed samples; the 13 unresolved decomposed 10 + 1 + 2; deferred world frame still open on the upload path |
 
 ---
 
@@ -205,3 +206,45 @@ Resource snapshot telemetry distinguishes rejected guest records from host heap-
 | `victory-hle --lib` | 89 | 0 | 0 |
 
 The serialized Metal debug-layer sweep executed 107 integration suites. It recorded 90 passes, 16 failures and one partial run. The two whole-heap readbacks and the preceding cycle's seven Metal regression suites passed. The 16 failing suites and the partial depth-stencil proof reproduced on the clean `02ed9816` baseline with matching assertion signatures and partial reason. This leaves the expanded integration sweep non-green on both revisions. The full-capacity cache benchmark passed separately under the debug layer. The final process census found zero surviving Wine, guest, native host and converter processes, and the GPU lock was free.
+
+### Cycle 73 — Watchdog Attribution, Load Throughput and Descriptor Evidence
+
+The cycle tested three Cycle 72 assumptions: that the early guest null write was a host defect or a GPU fault, that the whole-heap `unresolved=13` were raw textures, and that the opening-screen bands came from the rect-list expansion. All three assumptions proved wrong, and each was replaced by a measured cause.
+
+**The null write is a deadline, not a crash.** Both Cycle 72 armed boots faulted at `victory-image+0x23cf683` with an identical register shape (store to `0x0`, `rsp=0x262fe50`). The site is the title's own self-terminate store, already decoded in the Cycle 56–58 records as the far end of a timing predicate. `c72-armed5` measured 130 first binds of at least 100 ms on frame 3413 between `at_ms=194208` and `224369` — a 30.2 s window with no present and a 584 ms maximum — while `c72-armed3`, which never entered the load, presented 5,644 frames without faulting. The gate is therefore a latency budget, not a null-handle fix.
+
+**The load's state-lock holder was the residency walk.** A Cycle 72 host summary named the device state lock as the dominant wait (`state_lock=160,966 ms` of `request=191,766 ms`; slowest bind 199 ms) but not its holder. New timing buckets measure the hold rather than the wait (`submit_hold`, `register_hold`, and the nested `residency`, `encode`, `backpressure` spans), with one bounded `pipeline_hold_slow` line per hold over 75 ms and one `pipeline_hold_attribution` line after 2 s of accumulated submit hold. The holder is `sync_residency`: every submission re-added every live buffer and texture to the persistent residency set while the guard was held, and the set deduplicates with a linear scan, so the hold grew with the square of the world's live resources. The transport now records which wire handle was handed over as which raw object and adds only new or replaced ones; the resulting set and append order are unchanged. On the real host path (2,048 buffers and 256 textures, six registration threads contending with a live submit thread) the median submission hold fell from **8,334 µs to 501 µs (16.6×)** and the large-set registration rate rose from **50,056 to 150,816 per second**, closing the small/large throughput ratio from 0.292 to 1.05.
+
+**The pipeline key was hashed whole under the same lock.** `PipelineKey`'s derived `Hash` hashed the canonical blob — one library per stage, up to about 160 KB in a live world load — on every registry lookup and insert inside the state-lock critical section. The canonical bytes are now shared behind an `Arc` and `Hash` covers only the stored 32-byte BLAKE3 digest, while `PartialEq` still compares the exact bytes, so a digest collision can only bucket two keys and never accept one. Caller keys are validated against their inputs in place instead of being re-derived and re-hashed. A world-load-shaped burst of 800 pipelines with two 32 KiB stages costs **388 µs against 230,510 µs (594×)**; a 512-re-registration Metal burst falls from 13 ms to 4 ms.
+
+**The rect-list fourth corner was read at the wrong offset.** The expansion synthesized `p3 = p0 + p2 - p1` from bytes 0..8 of each vertex, but the standing colour-first UI layout puts `R8G8B8A8_UNORM` at 0 and the position at 4, so the kernel read the colour word as the position's x and wrote the synthesized y over position.x. Carrying the installed layout's position offset through the CPU expansion and the compute kernels changes a synthetic colour-first rect list from **172/320 to 320/320 exact pixels** under `MTL_DEBUG_LAYER=1`. The live bands survived that fix, which proved they are a different primitive: the direct indexed vector-glyph text pipeline, whose 68-instruction vertex program reads a second constant-buffer table entry at `+0x20` while the draw binds one 32-byte descriptor, so the projection is the constant buffer's own data reinterpreted as floats and one vertex leaves the viewport. The fix belongs in the translator's lowering or the table-read census.
+
+**The unresolved count is now evidence, not a number.** The whole-heap snapshot returned only `unresolved=13`; its resolver now returns a bounded reason and the first snapshot can print a per-class census and up to 32 per-slot lines under `VICTORY_METAL_HEAP_SLOT_REPORT`. A live boot decomposed the 13 into **10 descriptors that name neither a buffer nor a texture, 1 null constant-buffer descriptor and 2 raw buffer ranges that do not resolve** (converted 41, capture 79.1 ms). No unresolved slot was a raw texture with a live object, so the accompanying resolution path — which registers an unregistered live texture named by a raw image descriptor — correctly leaves this boot's count unchanged. A separate defect was found and fixed in the same pass: a buffer footprint upload used the resource-relative offset instead of the in-allocation offset (share-window page, in-page byte, footprint and first row), so a buffer placed partway into a share file landed at the wrong bytes.
+
+**Live measurements (Apple M4 Max, optimized `diag`, 1280×720, 540 s window, 600 s guard, GPU fault recorder armed, framegraph probe `every:600`).**
+
+| boot | consent | presents | host p50 / p95 / p99 | GPU faults | failed samples | outcome |
+|---|---|---:|---|---:|---:|---|
+| `c72-armed5` (baseline) | crossed, f3300 | 3,412 | 0.005 / 1.377 / **166.089 ms** | 0 | 0 | watchdog kill after a 30.2 s load stall |
+| `c73-armed1` | not crossed | 2,940 | — | 0 | 0 | load never finished; no exception in 540 s; 13 unresolved attributed |
+| `c73-armed2` | **crossed, f3600** | 3,633 | 0.004 / **0.992** / **2.863 ms** | **0** | **0** | window p50 33.9 ms; died on a world-load read fault |
+
+`c73-armed2` is the first Cycle 73 boot to cross the consent page, and it removed the 166 ms tail entirely (`p99 2.863 ms`). It then ended on `victory-image+0x4e9b54a`, a read of `0x7e0000957e00060d` (`rcx=0x7e0000957e000601`, a two-dword value used as a pointer) during the world upload, with 13 refused submissions (all `invalid-argument`, `Metal buffer argument index must be below 31`) and 24 refused indexed draws. Its command-drop census names the remaining world gaps: 69 compute `missing_pipeline`, 56 unresolved translated table entries, 19 draws with no render targets, 8 unexpressible descriptor tables, 8 global UAV barriers, 8 unresolved compute root views, 8 unexpressible readback footprints and 7 upload buffers with no host-visible share backing. The compute class is now a named refusal that keeps `E_FAIL` and reports whether a compute PSO bind was refused or no PSO was bound at all; the upload and readback classes report their operands (format, box, pitch, offset, destination range) instead of “is not expressible”.
+
+**Negative results.** The rect-list offset fix, correct and proven in isolation, did not remove the visible bands. The throughput fix alone did not finish the load: `c73-armed1` (before it) ran at 5.4 fps and never crossed consent, and `c73-armed2` (after it) crossed consent with a 33.9 ms window p50 but still died before the deferred world frame. Widening the whole-heap budget remained reverted from Cycle 71 and was not retried.
+
+**Validation.** Both `diag` binaries build and the four standard suites pass. The serialized Metal sweep runs every listed suite under `MTL_DEBUG_LAYER=1` inside the GPU lock.
+
+| Suite | Passed | Failed | Ignored |
+|---|---:|---:|---:|
+| `victory-shader` | 458 | 0 | 5 |
+| `victory-gpu --lib` | 698 | 0 | 1 |
+| `victory-metal --lib` | 941 | 0 | 11 |
+| `victory-hle --lib` | 89 | 0 | 0 |
+
+**Open gates.**
+1. The world-load upload path: staging bytes in committed, non-share-backed title memory are refused (7), and texture-to-buffer readbacks have no Wire v3 command (8). Either needs share-backed upload heaps or a new wire opcode with a device encoder.
+2. The read fault at `+0x4e9b54a` follows those dropped uploads; it must be re-measured once the uploads land.
+3. The `+0x20` table read in the vector-glyph vertex program: lower it as a data read or bind the descriptor the program names.
+4. The 56 unresolved translated table entries and 19 draws with no render targets remain world-load coverage gaps.
+5. Residency bookkeeping grows with the resources ever registered in a boot, and the one-time catch-up sync after a mass registration is still quadratic.
