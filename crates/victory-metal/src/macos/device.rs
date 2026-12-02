@@ -348,6 +348,86 @@ impl DeviceState {
     }
 }
 
+/// Whether a hardware test is capturing the labels the recorder installs.
+///
+/// Production never sets this; [`begin_encoder_label_capture`] is a test seam.
+static ENCODER_LABEL_CAPTURE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+/// Labels copied out while [`ENCODER_LABEL_CAPTURE`] is armed.
+static CAPTURED_ENCODER_LABELS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Arms the encoder-label capture used by hardware tests.
+///
+/// The fault recorder installs the authoritative `pipe=` label and keeps it
+/// private. A test needs the label Metal actually holds to prove a prepared op
+/// threaded the wire pipeline id through to `note_encoder_pipeline`, so this
+/// seam copies it out. Production never calls it.
+#[doc(hidden)]
+pub fn begin_encoder_label_capture() {
+    CAPTURED_ENCODER_LABELS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clear();
+    ENCODER_LABEL_CAPTURE.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Returns and clears the labels captured since [`begin_encoder_label_capture`].
+#[doc(hidden)]
+pub fn take_captured_encoder_labels() -> Vec<String> {
+    ENCODER_LABEL_CAPTURE.store(false, std::sync::atomic::Ordering::Relaxed);
+    std::mem::take(
+        &mut *CAPTURED_ENCODER_LABELS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()),
+    )
+}
+
+/// Copies one live encoder label out while the test capture is armed.
+///
+/// Disarmed this is one relaxed atomic load: no Objective-C call, no
+/// allocation and no lock, so the encode path is unchanged.
+fn capture_encoder_label(encoder: objc::Id) {
+    if !ENCODER_LABEL_CAPTURE.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    // SAFETY: `encoder` is a live `MTLCommandEncoder`; `label` is an immutable
+    // `NSString *` valid for the lifetime of the encoder.
+    let raw = unsafe { objc::msg_send_id_0(encoder, objc::sel(c"label")) };
+    if raw.is_null() {
+        return;
+    }
+    // SAFETY: `raw` is a live `NSString *`; `UTF8String` is NUL-terminated.
+    let text = unsafe { objc::msg_send_cstr_0(raw, objc::sel(c"UTF8String")) };
+    if text.is_null() {
+        return;
+    }
+    // SAFETY: `text` points at a valid NUL-terminated C string.
+    let label = unsafe { CStr::from_ptr(text) }
+        .to_string_lossy()
+        .into_owned();
+    CAPTURED_ENCODER_LABELS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .push(label);
+}
+
+/// Records the compute pipeline a compute encoder just bound.
+///
+/// This is the single production call site body: the legacy batch executor, the
+/// MSC dispatcher and the prepared v3 executor all call it immediately after
+/// `setComputePipelineState:`, so the encoder's fault label names the pipeline
+/// that is actually bound. Disarmed the recorder call is a no-op.
+fn note_compute_pipeline(encoder: objc::Id, pipeline_id: u64) {
+    crate::macos::gpu_fault::note_encoder_pipeline(encoder, pipeline_id, None);
+    capture_encoder_label(encoder);
+}
+
+/// Records the render pipeline an indirect render encoder just bound.
+fn note_render_pipeline(encoder: objc::Id, pipeline_id: u64) {
+    crate::macos::gpu_fault::note_encoder_pipeline(encoder, pipeline_id, None);
+    capture_encoder_label(encoder);
+}
+
 /// One resolved `(MTLBuffer, byte offset, buffer slot)` binding.
 type BoundRange = (objc::Id, usize, usize);
 
@@ -356,12 +436,16 @@ type BoundRange = (objc::Id, usize, usize);
 enum PreparedDispatch {
     OneD {
         pipeline: objc::Id,
+        /// Wire pipeline handle this dispatch bound, for fault attribution.
+        pipeline_id: u64,
         threads: usize,
         threads_per_group: usize,
         bindings: Vec<BoundRange>,
     },
     ThreeD {
         pipeline: objc::Id,
+        /// Wire pipeline handle this dispatch bound, for fault attribution.
+        pipeline_id: u64,
         group_counts: MTLSize,
         threads_per_group: MTLSize,
         bindings: Vec<BoundRange>,
@@ -4190,6 +4274,7 @@ impl DirectMetalTransport {
                     }
                     prepared.push(PreparedDispatch::OneD {
                         pipeline: pso.as_raw(),
+                        pipeline_id,
                         threads: dispatch.threads as usize,
                         threads_per_group,
                         bindings,
@@ -4211,6 +4296,7 @@ impl DirectMetalTransport {
                     }
                     prepared.push(PreparedDispatch::ThreeD {
                         pipeline: pso.as_raw(),
+                        pipeline_id,
                         group_counts: MTLSize {
                             width: dispatch.group_counts[0] as usize,
                             height: dispatch.group_counts[1] as usize,
@@ -4258,13 +4344,19 @@ impl DirectMetalTransport {
                 ));
             }
 
-            let (pipeline, bindings) = match dispatch {
+            let (pipeline, pipeline_id, bindings) = match dispatch {
                 PreparedDispatch::OneD {
-                    pipeline, bindings, ..
+                    pipeline,
+                    pipeline_id,
+                    bindings,
+                    ..
                 }
                 | PreparedDispatch::ThreeD {
-                    pipeline, bindings, ..
-                } => (*pipeline, bindings),
+                    pipeline,
+                    pipeline_id,
+                    bindings,
+                    ..
+                } => (*pipeline, *pipeline_id, bindings),
             };
 
             // SAFETY: `enc` and every prepared pipeline/buffer are valid Metal
@@ -4275,6 +4367,7 @@ impl DirectMetalTransport {
                     objc::msg_send_set_buffer(enc, *buf_raw, *offset, *slot);
                 }
             }
+            note_compute_pipeline(enc, pipeline_id);
             match dispatch {
                 PreparedDispatch::OneD {
                     threads,
@@ -4539,6 +4632,7 @@ impl DirectMetalTransport {
         // objects for the active encoder scope; the range was validated above.
         unsafe {
             objc::msg_send_void_1(enc, objc::sel(c"setComputePipelineState:"), pso.as_raw());
+            note_compute_pipeline(enc, request.pipeline.0);
             objc::msg_send_set_buffer(
                 enc,
                 arguments.as_raw(),
@@ -5532,6 +5626,8 @@ enum PreparedGrid {
 /// One resolved v3 compute dispatch.
 struct PreparedV3Dispatch {
     pipeline: objc::Id,
+    /// Wire pipeline handle this dispatch bound, for fault attribution.
+    pipeline_id: u64,
     grid: PreparedGrid,
     bindings: Vec<BoundRange>,
 }
@@ -5573,7 +5669,12 @@ struct PreparedArgumentBuffer {
 
 /// One validated compute-segment command.
 enum PreparedComputeOp {
-    Pipeline(objc::Id),
+    /// A compute pipeline bound for the dispatches that follow it.
+    Pipeline {
+        state: objc::Id,
+        /// Wire pipeline handle named by the `SetComputePipeline` command.
+        pipeline_id: u64,
+    },
     Bytes {
         slot: usize,
         bytes: Vec<u8>,
@@ -5585,6 +5686,8 @@ enum PreparedComputeOp {
     /// One GPU-driven dispatch; the grid is read by the GPU.
     DispatchIndirect {
         pipeline: objc::Id,
+        /// Wire pipeline handle named by the indirect-dispatch command.
+        pipeline_id: u64,
         threads_per_group: MTLSize,
         arguments: indirect::IndirectArguments,
     },
@@ -16590,7 +16693,10 @@ fn prepare_compute_segment(
                     false,
                 )?;
                 current_pipeline_id = pipeline.pipeline_id;
-                ops.push(PreparedComputeOp::Pipeline(pso.raw));
+                ops.push(PreparedComputeOp::Pipeline {
+                    state: pso.raw,
+                    pipeline_id: pipeline.pipeline_id,
+                });
             }
             CommandV3::SetPipeline(pipeline) => {
                 let pso = resolve_compute_pipeline(state, pipeline.pipeline_id)?;
@@ -16627,7 +16733,10 @@ fn prepare_compute_segment(
                     false,
                 )?;
                 current_pipeline_id = pipeline.pipeline_id;
-                ops.push(PreparedComputeOp::Pipeline(pso.raw));
+                ops.push(PreparedComputeOp::Pipeline {
+                    state: pso.raw,
+                    pipeline_id: pipeline.pipeline_id,
+                });
             }
             CommandV3::Dispatch1d(dispatch) => {
                 if dispatch.bindings.len() > wire::MAX_BINDINGS_PER_DISPATCH {
@@ -16668,6 +16777,7 @@ fn prepare_compute_segment(
                 );
                 ops.push(PreparedComputeOp::Dispatch(PreparedV3Dispatch {
                     pipeline: pso.raw,
+                    pipeline_id: dispatch.pipeline_id,
                     grid: PreparedGrid::OneD {
                         threads: dispatch.threads as usize,
                         threads_per_group,
@@ -16719,6 +16829,7 @@ fn prepare_compute_segment(
                 );
                 ops.push(PreparedComputeOp::Dispatch(PreparedV3Dispatch {
                     pipeline: pso.raw,
+                    pipeline_id: dispatch.pipeline_id,
                     grid: PreparedGrid::ThreeD {
                         group_counts: MTLSize {
                             width: dispatch.group_counts[0] as usize,
@@ -16801,6 +16912,7 @@ fn prepare_compute_segment(
                 );
                 ops.push(PreparedComputeOp::DispatchIndirect {
                     pipeline: pso.raw,
+                    pipeline_id: dispatch.pipeline_id,
                     threads_per_group: MTLSize {
                         width: dispatch.threads_per_group[0] as usize,
                         height: dispatch.threads_per_group[1] as usize,
@@ -21978,13 +22090,16 @@ impl DirectMetalTransport {
                     }
                     for op in &ops {
                         match op {
-                            PreparedComputeOp::Pipeline(pipeline) => unsafe {
-                                objc::msg_send_void_1(
-                                    enc,
-                                    objc::sel(c"setComputePipelineState:"),
-                                    *pipeline,
-                                );
-                            },
+                            PreparedComputeOp::Pipeline { state, pipeline_id } => {
+                                unsafe {
+                                    objc::msg_send_void_1(
+                                        enc,
+                                        objc::sel(c"setComputePipelineState:"),
+                                        *state,
+                                    );
+                                }
+                                note_compute_pipeline(enc, *pipeline_id);
+                            }
                             PreparedComputeOp::Bytes { slot, bytes } => {
                                 // C70B: the last gate before `setBytes:atIndex:`.
                                 let slot = crate::macos::bindings::validate_metal_buffer_index(
@@ -22041,6 +22156,9 @@ impl DirectMetalTransport {
                                         objc::sel(c"setComputePipelineState:"),
                                         dispatch.pipeline,
                                     );
+                                }
+                                note_compute_pipeline(enc, dispatch.pipeline_id);
+                                unsafe {
                                     for (buffer, offset, slot) in &dispatch.bindings {
                                         objc::msg_send_set_buffer(enc, *buffer, *offset, *slot);
                                     }
@@ -22074,6 +22192,7 @@ impl DirectMetalTransport {
                             }
                             PreparedComputeOp::DispatchIndirect {
                                 pipeline,
+                                pipeline_id,
                                 threads_per_group,
                                 arguments,
                             } => {
@@ -22087,6 +22206,7 @@ impl DirectMetalTransport {
                                         *pipeline,
                                     );
                                 }
+                                note_compute_pipeline(enc, *pipeline_id);
                                 indirect::encode_dispatch_threadgroups(
                                     enc,
                                     *threads_per_group,
@@ -23902,7 +24022,7 @@ fn encode_indirect_render_segment(
             PreparedRenderOp::Pipeline {
                 state,
                 depth_state,
-                pipeline_id: _,
+                pipeline_id,
                 dynamic_slots: pipeline_dynamic,
                 ..
             } => {
@@ -23922,6 +24042,7 @@ fn encode_indirect_render_segment(
                         );
                     }
                 }
+                note_render_pipeline(enc, *pipeline_id);
             }
             PreparedRenderOp::DepthStencil(raw) => {
                 // SAFETY: `raw` is a live cached `MTLDepthStencilState`.
@@ -25120,6 +25241,7 @@ impl MetalTransport for DirectMetalTransport {
         // SAFETY: `enc` and `pso` are valid Metal objects for the active encoder scope.
         unsafe {
             objc::msg_send_void_1(enc, objc::sel(c"setComputePipelineState:"), pso.as_raw());
+            note_compute_pipeline(enc, pipeline.0);
             for (slot, buf_raw) in bound.iter().enumerate() {
                 objc::msg_send_set_buffer(enc, *buf_raw, 0, slot);
             }
