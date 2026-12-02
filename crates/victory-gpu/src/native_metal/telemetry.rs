@@ -123,6 +123,13 @@ static COMPUTE_DISPATCH_REFUSED: AtomicU64 = AtomicU64::new(0);
 /// so a boot can tell "the title dispatched no work" from "the guest refused
 /// dispatch work".
 static COMPUTE_DISPATCH_EMPTY: AtomicU64 = AtomicU64::new(0);
+/// `Dispatch` calls addressed to the host's no-op placeholder.
+///
+/// These are the title's dispatches whose compute program the lowering refused
+/// and that the native path kept alive with the placeholder. They are *not*
+/// encoded and the title's program did not run; the count exists so a boot can
+/// never mistake them for executed work.
+static COMPUTE_DISPATCH_PLACEHOLDER: AtomicU64 = AtomicU64::new(0);
 
 /// Fixed words for the per-reason compute-dispatch refusal census.
 ///
@@ -179,6 +186,13 @@ pub fn note_compute_dispatch_empty() {
     COMPUTE_DISPATCH_EMPTY.fetch_add(1, Ordering::Relaxed);
 }
 
+/// Records one `Dispatch` addressed to the no-op placeholder: the title's
+/// program did not run, so this is counted separately from both encoded work
+/// and a refusal.
+pub fn note_compute_dispatch_placeholder() {
+    COMPUTE_DISPATCH_PLACEHOLDER.fetch_add(1, Ordering::Relaxed);
+}
+
 /// Records one `Dispatch` the producer refused under `reason`, one of
 /// [`dispatch_refusals::NAMES`].
 ///
@@ -222,6 +236,11 @@ pub fn compute_dispatch_counts() -> (u64, u64, u64) {
 /// `Dispatch` calls that encoded nothing because a group count was zero.
 pub fn compute_dispatch_empty_count() -> u64 {
     COMPUTE_DISPATCH_EMPTY.load(Ordering::Relaxed)
+}
+
+/// `Dispatch` calls addressed to the no-op placeholder.
+pub fn compute_dispatch_placeholder_count() -> u64 {
+    COMPUTE_DISPATCH_PLACEHOLDER.load(Ordering::Relaxed)
 }
 
 /// `Draw*` calls the producer refused because no graphics (or mesh) pipeline
@@ -2077,8 +2096,10 @@ impl std::fmt::Display for TelemetrySnapshot {
         write!(
             f,
             ", compute_dispatch_attempted={attempted} compute_dispatch_encoded={encoded} \
-             compute_dispatch_refused={refused} compute_dispatch_empty={} draws_refused={}",
+             compute_dispatch_refused={refused} compute_dispatch_empty={} \
+             compute_dispatch_placeholder={} draws_refused={}",
             compute_dispatch_empty_count(),
+            compute_dispatch_placeholder_count(),
             draws_refused_count()
         )?;
         write!(

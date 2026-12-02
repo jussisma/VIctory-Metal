@@ -160,6 +160,7 @@ fn lowered_with(
         narrow_waves,
         host_wave32,
         bvh_no_hit: false,
+        two_slot: false,
     })
 }
 

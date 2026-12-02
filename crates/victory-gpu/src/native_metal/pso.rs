@@ -1437,6 +1437,16 @@ pub struct PipelineCensusSnapshot {
     /// Stages whose DXIL container was emitted locally by `victory_shader`
     /// before upload because the console container carried only a stub.
     pub stages_translated_locally: u64,
+    /// Stages whose real program was resolved from the container's native
+    /// program index (`XDAT`/`FSPX`) rather than a DXIL module. A container
+    /// with only a 4-byte placeholder bitcode can translate only through this
+    /// index, so this counter names the "library resolve" source.
+    pub stages_resolved_from_library: u64,
+    /// Compute PSOs whose lowering refused and that the native path kept
+    /// alive by binding the host's pre-registered no-op placeholder instead of
+    /// refusing `SetPipelineState`. Their dispatches are counted as no-ops;
+    /// this counter never counts work that ran.
+    pub stages_placeholder: u64,
     /// The per-kind counts, in `AttemptKind` order.
     pub by_kind: BTreeMap<AttemptKind, KindCounts>,
     /// Refusals by `(kind name, class name)`, in name order.
@@ -1520,6 +1530,7 @@ impl PipelineCensusSnapshot {
             "pipeline_attempts={} pipeline_created={} pipeline_refused={} \
              pipeline_reused={} pipeline_translator_unavailable={} \
              pipeline_host_translated={} pipeline_stages_translated_locally={} \
+             pipeline_stages_resolved_from_library={} pipeline_stages_placeholder={} \
              pipeline_stages_passed_through={}",
             self.attempts,
             self.created,
@@ -1528,6 +1539,8 @@ impl PipelineCensusSnapshot {
             self.translator_unavailable,
             self.host_translated,
             self.stages_translated_locally,
+            self.stages_resolved_from_library,
+            self.stages_placeholder,
             self.stages_passed_through
         );
         text.push_str(" pipeline_by_kind=[");
@@ -1692,6 +1705,8 @@ struct Census {
     first: Option<FirstRefusal>,
     stages_passed_through: u64,
     stages_translated_locally: u64,
+    stages_resolved_from_library: u64,
+    stages_placeholder: u64,
 }
 
 static CENSUS: Mutex<Census> = Mutex::new(Census {
@@ -1700,6 +1715,8 @@ static CENSUS: Mutex<Census> = Mutex::new(Census {
     first: None,
     stages_passed_through: 0,
     stages_translated_locally: 0,
+    stages_resolved_from_library: 0,
+    stages_placeholder: 0,
 });
 
 impl Census {
@@ -1747,6 +1764,8 @@ impl Census {
             first_refusal: self.first.clone(),
             stages_passed_through: self.stages_passed_through,
             stages_translated_locally: self.stages_translated_locally,
+            stages_resolved_from_library: self.stages_resolved_from_library,
+            stages_placeholder: self.stages_placeholder,
             ..PipelineCensusSnapshot::default()
         };
         for counts in snapshot.by_kind.values() {
@@ -1814,6 +1833,21 @@ pub fn note_stage_passed_through() {
 pub fn note_stage_translated_locally() {
     let mut census = CENSUS.lock().unwrap_or_else(|error| error.into_inner());
     census.stages_translated_locally = census.stages_translated_locally.saturating_add(1);
+}
+
+/// Counts one stage whose real program came from the container's native program
+/// index (`XDAT`/`FSPX`), the only "library" source a console container carries.
+pub fn note_stage_resolved_from_library() {
+    let mut census = CENSUS.lock().unwrap_or_else(|error| error.into_inner());
+    census.stages_resolved_from_library = census.stages_resolved_from_library.saturating_add(1);
+}
+
+/// Counts one compute PSO kept alive by the host's no-op placeholder. Its
+/// dispatches are counted separately as no-ops; this is never a created or
+/// executed pipeline.
+pub fn note_stage_placeholder() {
+    let mut census = CENSUS.lock().unwrap_or_else(|error| error.into_inner());
+    census.stages_placeholder = census.stages_placeholder.saturating_add(1);
 }
 
 /// The process-wide pipeline-attempt census (session totals; never reset by a
@@ -3293,6 +3327,17 @@ pub fn carries_usable_dxil(container: &[u8]) -> bool {
     declared_bitcode_size(container).is_some()
 }
 
+/// Whether a container's `DXIL` part is only the documented 4-byte placeholder
+/// (or is absent). A stage translated from such a container can only have got
+/// its real program from the container's native-program index (`XDAT`/`FSPX`),
+/// so this is the test for the "library resolve" source.
+fn carries_stub_bitcode(container: &[u8]) -> bool {
+    match declared_bitcode_size(container) {
+        Some(bytes) => bytes <= 4,
+        None => true,
+    }
+}
+
 /// Whether a translated mesh container's declared outputs exceed Metal's
 /// budget ([`victory_shader::emit::METAL_MESH_OUTPUT_BYTES`]).
 ///
@@ -3724,6 +3769,9 @@ pub fn select_stage_program(
         merge_constants_layout(console_constants_layout(raw), emitted),
     );
     remember_stage_user_data_dwords(&program, emitted_dwords);
+    if carries_stub_bitcode(raw) {
+        note_stage_resolved_from_library();
+    }
     note_stage_translated_locally();
     Ok(program)
 }
@@ -4394,6 +4442,54 @@ fn attempt_kind_of_stages(stages: &[(PipelineStage, &[u8], &str)]) -> AttemptKin
     } else {
         AttemptKind::Graphics
     }
+}
+
+/// The stage program of the host's no-op compute placeholder.
+///
+/// A real `DXIL` module from [`victory_shader::emit::placeholder_compute_module`],
+/// selected and validated by the same [`stage_program`] path as every other
+/// stage. It exists so a compute PSO whose console program the lowering refuses
+/// can still name a pipeline the host actually registered; its dispatch is
+/// counted as a no-op and never claims the title's work ran.
+#[cfg(any(windows, test))]
+pub fn placeholder_compute_program() -> Result<StageProgram, PipelineError> {
+    let dxil = victory_shader::emit::placeholder_compute_module()
+        .map_err(|error| PipelineError::Translation(error.to_string()))?;
+    stage_program(PipelineStage::Compute, &dxil)
+}
+
+/// Whether a compute registration refusal is covered by the no-op placeholder.
+///
+/// Only a compute stage the *lowering* refused (`Translation`) qualifies: the
+/// container carried a console program this host cannot express, so no exact
+/// pipeline exists. A missing converter, transport failure or an unsupported
+/// stage is not covered — those are named refusals, never silently replaced.
+pub fn placeholder_covers(kind: AttemptKind, class: RefusalClass) -> bool {
+    kind == AttemptKind::Compute && class == RefusalClass::Translation
+}
+
+/// Registers (once) the host's no-op compute placeholder and returns its id.
+///
+/// The id is a real native pipeline the host made from the placeholder module;
+/// repeated calls answer the same id without a second round trip. A refusal
+/// here is returned to the caller, which keeps the original named refusal.
+#[cfg(windows)]
+pub fn placeholder_compute_pipeline() -> Result<u64, PipelineError> {
+    static PIPE: std::sync::OnceLock<Result<u64, String>> = std::sync::OnceLock::new();
+    PIPE.get_or_init(|| {
+        let program = placeholder_compute_program().map_err(|error| error.to_string())?;
+        // Register without the attempt census: this is infrastructure, not a
+        // title pipeline. The title attempt was already counted as a refusal.
+        let (id, _, _) = register_with_details_inner(
+            std::slice::from_ref(&program),
+            &PipelineDetails::default(),
+            &[],
+        )
+        .map_err(|error| error.to_string())?;
+        Ok(id)
+    })
+    .clone()
+    .map_err(PipelineError::Translation)
 }
 
 /// The kind a program set is counted under.
@@ -7608,6 +7704,169 @@ mod tests {
             (0, 0),
             "a refused stage is not counted as selected"
         );
+    }
+
+    /// A compute stage with a stub console payload and no translation is the
+    /// world's refusal; the placeholder program is the real module the native
+    /// path binds instead. Selecting it through the placeholder is counted as
+    /// both a local emit and a library resolve, never as a pass-through or a
+    /// placeholder that claims it ran.
+    #[test]
+    fn a_stub_compute_stage_can_select_the_placeholder_program() {
+        use victory_shader::FourCC;
+
+        reset_census();
+        let stub = dxbc_container(&[(FourCC::DXIL, &[0u8; 4])]);
+        let placeholder =
+            placeholder_compute_program().expect("the placeholder is a valid compute program");
+        assert_eq!(placeholder.stage, PipelineStage::Compute);
+        assert_eq!(placeholder.entry, "main");
+        assert!(
+            carries_real_dxil(&placeholder.dxil),
+            "the placeholder is a real module, not the 4-byte stub"
+        );
+        let program = select_stage_program(
+            PipelineStage::Compute,
+            &stub,
+            Some(&placeholder.dxil),
+        )
+        .expect("the placeholder fills the missing translation");
+        assert_eq!(program.dxil, placeholder.dxil);
+        let census = census();
+        assert_eq!(census.stages_translated_locally, 1);
+        assert_eq!(
+            census.stages_resolved_from_library, 1,
+            "the stub container's program came from its native index"
+        );
+        assert_eq!(census.stages_passed_through, 0);
+        assert_eq!(
+            census.stages_placeholder, 0,
+            "selecting the program is not the same as binding the placeholder"
+        );
+    }
+
+    /// The exact path the world's compute refusal takes: a stub console
+    /// container with no translation is a named `Translation` refusal that the
+    /// placeholder covers, and both the refusal and the placeholder stay in
+    /// their own census buckets.
+    #[test]
+    fn a_stub_compute_refusal_is_a_named_countable_placeholder_case() {
+        use victory_shader::FourCC;
+
+        reset_census();
+        let stub = dxbc_container(&[(FourCC::DXIL, &[0u8; 4])]);
+        let error = select_stage_program(PipelineStage::Compute, &stub, None)
+            .expect_err("a compute stub with no translation is refused");
+        let class = RefusalClass::of(&error);
+        assert_eq!(class, RefusalClass::Translation);
+        assert!(
+            placeholder_covers(AttemptKind::Compute, class),
+            "the placeholder covers exactly this compute lowering refusal"
+        );
+        note_refused(AttemptKind::Compute, class, &error.to_string());
+        note_stage_placeholder();
+        let census = census();
+        assert_eq!(
+            census.stages_placeholder, 1,
+            "the PSO is counted as a survivable placeholder"
+        );
+        assert_eq!(
+            census.refusals.get(&("compute", "translation")),
+            Some(&1),
+            "the underlying refusal remains counted and named"
+        );
+    }
+
+    /// The placeholder is only for compute stages whose lowering refused. A
+    /// missing converter, a graphics stage or a host refusal keeps its named
+    /// refusal and never becomes a placeholder.
+    #[test]
+    fn only_a_compute_translation_refusal_is_covered_by_the_placeholder() {
+        assert!(placeholder_covers(
+            AttemptKind::Compute,
+            RefusalClass::Translation
+        ));
+        assert!(!placeholder_covers(
+            AttemptKind::Graphics,
+            RefusalClass::Translation
+        ));
+        assert!(!placeholder_covers(
+            AttemptKind::MeshObject,
+            RefusalClass::Translation
+        ));
+        assert!(!placeholder_covers(
+            AttemptKind::Compute,
+            RefusalClass::ConverterUnavailable
+        ));
+        assert!(!placeholder_covers(
+            AttemptKind::Compute,
+            RefusalClass::HostTranslation
+        ));
+    }
+
+    /// The placeholder counter names a kept-alive compute PSO; it is separate
+    /// from the stage counters and never moves the refusal or executed counts.
+    #[test]
+    fn the_placeholder_counter_is_its_own_bucket() {
+        reset_census();
+        let before = census();
+        note_stage_placeholder();
+        let after = census();
+        assert_eq!(after.stages_placeholder, before.stages_placeholder + 1);
+        assert_eq!(after.stages_passed_through, before.stages_passed_through);
+        assert_eq!(
+            after.stages_translated_locally,
+            before.stages_translated_locally
+        );
+        assert_eq!(
+            after.stages_resolved_from_library,
+            before.stages_resolved_from_library
+        );
+    }
+
+    /// A compute stage whose console container already carries a real DXIL
+    /// module keeps its byte-for-byte pass-through: the placeholder never
+    /// replaces a program the converter can use.
+    #[test]
+    fn a_real_dxil_compute_stage_is_still_passed_through() {
+        reset_census();
+        let raw = fixture(PipelineStage::Compute);
+        let program = select_stage_program(PipelineStage::Compute, &raw, None)
+            .expect("a real compute module is selected");
+        assert_eq!(program.dxil, raw);
+        let census = census();
+        assert_eq!(census.stages_passed_through, 1);
+        assert_eq!(census.stages_translated_locally, 0);
+        assert_eq!(census.stages_resolved_from_library, 0);
+        assert_eq!(census.stages_placeholder, 0);
+    }
+
+    /// Pixel stages are unchanged: a real module is passed through and a stub
+    /// selects the translated container, neither taking the compute placeholder
+    /// path.
+    #[test]
+    fn pixel_stages_are_unchanged_by_the_compute_placeholder() {
+        use victory_shader::FourCC;
+
+        reset_census();
+        let raw = fixture(PipelineStage::Pixel);
+        let program = select_stage_program(PipelineStage::Pixel, &raw, None)
+            .expect("a real pixel module is selected");
+        assert_eq!(program.dxil, raw);
+        assert_eq!(census().stages_passed_through, 1);
+
+        reset_census();
+        let stub = dxbc_container(&[(FourCC::DXIL, &[0u8; 4])]);
+        let translated = dxbc_container(&[(
+            FourCC::DXIL,
+            &dxil_part_with_bitcode(0, 6, 6, &vec![0x7e; 600]),
+        )]);
+        let program = select_stage_program(PipelineStage::Pixel, &stub, Some(&translated))
+            .expect("the translated pixel module is selected");
+        assert_eq!(program.dxil, translated);
+        let census = census();
+        assert_eq!(census.stages_translated_locally, 1);
+        assert_eq!(census.stages_placeholder, 0);
     }
 
     /// A mesh `OSG1` part with `rows` register-bearing 4-component rows.

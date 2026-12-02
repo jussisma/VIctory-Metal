@@ -517,6 +517,55 @@ pub fn native_programs(part: &[u8]) -> Result<Vec<NativeProgram>, ShaderError> {
     Ok(out)
 }
 
+/// The `ACCC` part of a real, minimal compute program: one thread and
+/// `s_endpgm`.
+///
+/// This is the program behind the host's no-op compute placeholder. The
+/// emitter translates it to a real `DXIL` module, so the converter registers a
+/// genuine (if empty) pipeline; it is never a fabricated container or a stub.
+/// The layout is the observed `FSPX` one ([`fspx_program`]): a pipeline packet
+/// with a `1 x 1 x 1` wave32 group, the code, and metadata with no resource
+/// records, so the program reads and writes nothing.
+pub(crate) fn noop_compute_part() -> Vec<u8> {
+    let words = |w: &[u32]| w.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
+    let code = 0xBF81_0000u32.to_le_bytes(); // s_endpgm
+    let packet = words(&[
+        0,
+        0,
+        0,
+        1 | 1 << 16,                    // thread group x, y
+        u32::from(PACKET_WAVE32) << 16, // thread group z, wave32
+        0,                              // COMPUTE_PGM_RSRC1: one granule of 8 VGPRs
+        0,                              // COMPUTE_PGM_RSRC2: no user SGPRs, no LDS
+    ]);
+    // The 0x403 program record then the user-data header: no 0x41 resource
+    // records follow, so nothing is read. `meta[4]` is the record size, as the
+    // observed layout states it.
+    let mut meta = words(&[0x403, 4, 1, 0, 0]);
+    meta.extend_from_slice(&[0x40, 4, 0, 0]);
+    let blobs: [(u32, &[u8]); 3] = [
+        (FSPX_PACKET, &packet),
+        (FSPX_CODE, &code),
+        (FSPX_METADATA, &meta),
+    ];
+    let mut out = vec![0u8; FSPX_HEADER + 16 * blobs.len()];
+    for (i, (kind, blob)) in blobs.iter().enumerate() {
+        let at = out.len().next_multiple_of(16);
+        out.resize(at, 0);
+        let entry = words(&[*kind, at as u32, blob.len() as u32, 0]);
+        out[FSPX_HEADER + 16 * i..FSPX_HEADER + 16 * (i + 1)].copy_from_slice(&entry);
+        out.extend_from_slice(blob);
+    }
+    let header = words(&[
+        u32::from_le_bytes(*b"FSPX"),
+        FSPX_VERSION,
+        blobs.len() as u32,
+        out.len() as u32,
+    ]);
+    out[..16].copy_from_slice(&header);
+    out
+}
+
 /// The compute program of an `ACCC` part, which a container carries in place
 /// of `DXIL` when another compiler made the native code (the AMD
 /// FidelityFX upscaler's shaders). Layout as observed (offsets from "FSPX"):

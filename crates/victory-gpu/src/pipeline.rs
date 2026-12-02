@@ -759,6 +759,63 @@ fn link_mesh_outputs() -> bool {
     })
 }
 
+/// Whether a compute PSO whose lowering refused may bind the host's no-op
+/// placeholder instead of refusing `SetPipelineState`.
+///
+/// On by default: the world's compute programs are wave64 shapes the 32-lane
+/// host cannot express exactly, and a titled bind that never fails is more
+/// survivable than a dropped dispatch. `VICTORY_COMPUTE_PLACEHOLDER=0` restores
+/// the named refusal for an A/B boot. The placeholder is counted separately and
+/// its dispatches never run, so neither setting can claim the title's work ran.
+#[cfg(windows)]
+fn compute_placeholder_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| match std::env::var_os("VICTORY_COMPUTE_PLACEHOLDER") {
+        Some(v) => crate::switch::value_is_on(Some(&v)),
+        None => true,
+    })
+}
+
+/// Turns an eligible compute refusal into the host's no-op placeholder.
+///
+/// `counted` says the pipeline-attempt census already recorded `refusal` (the
+/// registrant did); when it has not, this records it before the placeholder
+/// replaces the state, so the refusal is still counted exactly once. Returns
+/// `None` when the refusal is not eligible or the placeholder itself cannot be
+/// registered, leaving the caller's named refusal intact.
+#[cfg(windows)]
+fn placeholder_for_compute(
+    registration: &mut Registration,
+    kind: crate::native_metal::pso::AttemptKind,
+    class: crate::native_metal::pso::RefusalClass,
+    refusal: Refusal,
+    counted: bool,
+) -> Option<NativePipeline> {
+    if !compute_placeholder_enabled()
+        || !crate::native_metal::pso::placeholder_covers(kind, class)
+    {
+        return None;
+    }
+    let id = crate::native_metal::pso::placeholder_compute_pipeline().ok()?;
+    if !counted {
+        crate::native_metal::pso::note_refused(kind, class, refusal.reason());
+    }
+    crate::native_metal::pso::note_stage_placeholder();
+    crate::native_metal::telemetry::note_registration_failure();
+    tracing::warn!(
+        error = refusal.reason(),
+        placeholder = id,
+        "compute PSO replaced with the counted no-op placeholder"
+    );
+    let pipeline = NativePipeline {
+        id,
+        user_data: Arc::from(Vec::new()),
+        placeholder: true,
+    };
+    registration.placeholder(pipeline.clone(), refusal);
+    Some(pipeline)
+}
+
 /// Whether a mesh pipeline whose outputs are still over Metal's 32 KiB after
 /// linking is refused rather than made. On by default under Wine: on
 /// D3DMetal (3.0 and 4.0 beta 3) such a pipeline hangs the queue for good,
@@ -1098,6 +1155,10 @@ fn container_of(shader: &Shader) -> Vec<u8> {
 pub(crate) struct NativePipeline {
     pub id: u64,
     pub user_data: Arc<[crate::native_metal::producer::StageUserData]>,
+    /// The host id is the pre-registered no-op compute placeholder, not this
+    /// title PSO's program. `set_native_pipeline` binds it as a placeholder and
+    /// every dispatch to it is a counted no-op; no work is claimed.
+    pub placeholder: bool,
 }
 
 /// Why a title PSO has no native host pipeline: the bounded reason, the stable
@@ -1150,6 +1211,14 @@ pub(crate) enum Registration {
     Unasked,
     /// The host registered it under `NativePipeline::id`.
     Ready(NativePipeline),
+    /// The host registered the no-op placeholder for a compute PSO whose own
+    /// program the lowering refused. The refusal is kept (it is why this state
+    /// exists and is already counted), and the pipeline's dispatches are
+    /// counted no-ops.
+    Placeholder {
+        pipeline: NativePipeline,
+        refusal: Refusal,
+    },
     /// The host refused it; every later bind names this refusal instead of
     /// registering again.
     Refused(Refusal),
@@ -1160,14 +1229,17 @@ impl Registration {
     pub(crate) fn ready(&self) -> Option<&NativePipeline> {
         match self {
             Self::Ready(pipeline) => Some(pipeline),
+            Self::Placeholder { pipeline, .. } => Some(pipeline),
             Self::Unasked | Self::Refused(_) => None,
         }
     }
 
-    /// The refusal, if this PSO has one.
+    /// The refusal, if this PSO has one. A placeholder keeps the refusal that
+    /// caused it, even though the bind itself succeeded.
     pub(crate) fn refusal(&self) -> Option<&Refusal> {
         match self {
             Self::Refused(refusal) => Some(refusal),
+            Self::Placeholder { refusal, .. } => Some(refusal),
             Self::Unasked | Self::Ready(_) => None,
         }
     }
@@ -1175,6 +1247,14 @@ impl Registration {
     /// Whether the host refused this PSO.
     pub(crate) fn is_refused(&self) -> bool {
         matches!(self, Self::Refused(_))
+    }
+
+    /// Stores the placeholder registration. The refusal was already counted by
+    /// the registrant, so this adds no second census entry.
+    pub(crate) fn placeholder(&mut self, pipeline: NativePipeline, refusal: Refusal) {
+        if matches!(self, Self::Unasked) {
+            *self = Self::Placeholder { pipeline, refusal };
+        }
     }
 
     /// Stores `refusal` and counts it in the pipeline-attempt census exactly
@@ -1248,6 +1328,7 @@ pub(crate) fn native_pipeline(this: This) -> Result<NativePipeline, Refusal> {
     if let Ok(registration) = p.native.try_lock() {
         match &*registration {
             Registration::Ready(known) => return Ok(known.clone()),
+            Registration::Placeholder { pipeline, .. } => return Ok(pipeline.clone()),
             Registration::Refused(refusal) => return Err(refusal.clone()),
             Registration::Unasked => owned = true,
         }
@@ -1726,6 +1807,7 @@ fn register_once(
     let mut registration = native.lock().unwrap_or_else(|e| e.into_inner());
     match &*registration {
         Registration::Ready(known) => Ok(known.clone()),
+        Registration::Placeholder { pipeline, .. } => Ok(pipeline.clone()),
         Registration::Refused(refusal) => Err(refusal.clone()),
         Registration::Unasked => register(&mut registration),
     }
@@ -1768,11 +1850,16 @@ fn register_native_inner(
     let (programs, translations) = match native_stages(shaders) {
         Ok(stages) => stages,
         Err(error) => {
-            let refusal = Refusal::new(
-                kind,
-                crate::native_metal::pso::RefusalClass::of(&error),
-                error.to_string(),
-            );
+            let class = crate::native_metal::pso::RefusalClass::of(&error);
+            let refusal = Refusal::new(kind, class, error.to_string());
+            // The refusal is not counted yet on this path: count it before the
+            // placeholder takes the state, so the attempt census still names
+            // what the title's program needed.
+            if let Some(pipeline) =
+                placeholder_for_compute(registration, kind, class, refusal.clone(), false)
+            {
+                return Ok(pipeline);
+            }
             registration.refuse(refusal.clone());
             crate::native_metal::telemetry::note_registration_failure();
             tracing::warn!( %error, "native pipeline stage selection failed");
@@ -2003,7 +2090,11 @@ fn register_native_inner(
                 warm = serving.warm,
                 "native pipeline registered"
             );
-            let pipeline = NativePipeline { id, user_data };
+            let pipeline = NativePipeline {
+                id,
+                user_data,
+                placeholder: false,
+            };
             registration.register(pipeline.clone());
             Ok(pipeline)
         }
@@ -2011,11 +2102,19 @@ fn register_native_inner(
             // The registrant (`pso::register_with_stage_signatures`) already
             // recorded this attempt and its class; store the same refusal
             // without counting it a second time.
-            let refusal = Refusal::new(
-                kind,
-                crate::native_metal::pso::RefusalClass::of(&error),
-                error.to_string(),
-            );
+            let class = crate::native_metal::pso::RefusalClass::of(&error);
+            let refusal = Refusal::new(kind, class, error.to_string());
+            // A compute PSO whose console program cannot be lowered keeps the
+            // title alive: bind the host's pre-registered no-op placeholder
+            // instead of refusing `SetPipelineState`. The refusal above stays
+            // counted (the attempt census already has it), and every dispatch
+            // to the placeholder is a counted no-op, so nothing claims the
+            // title's work ran.
+            if let Some(pipeline) =
+                placeholder_for_compute(registration, kind, class, refusal.clone(), true)
+            {
+                return Ok(pipeline);
+            }
             registration.refuse_counted(refusal.clone());
             crate::native_metal::telemetry::note_registration_failure();
             tracing::warn!(
@@ -2040,7 +2139,11 @@ fn first_bind_joins_background_native_registration() {
             register_once(state, |registration| {
                 entered.send(()).unwrap();
                 resume.recv().unwrap();
-                let pipeline = NativePipeline { id: 44, user_data: Arc::from([]) };
+                let pipeline = NativePipeline {
+                    id: 44,
+                    user_data: Arc::from([]),
+                    placeholder: false,
+                };
                 registration.register(pipeline.clone());
                 Ok(pipeline)
             }).unwrap().id
@@ -3993,6 +4096,7 @@ mod tests {
         state.register(NativePipeline {
             id: 0xC42_0007,
             user_data: Arc::from(Vec::new()),
+            placeholder: false,
         });
         assert_eq!(
             state.ready().map(|pipeline| pipeline.id),
@@ -4018,6 +4122,42 @@ mod tests {
         assert!(
             state.ready().is_some() && !state.is_refused(),
             "c42failsafe verdict: a registration must survive a later refusal"
+        );
+    }
+
+    /// A placeholder registration is a successful bind (ready) while keeping
+    /// the refusal that caused it: the refusal stays counted and dispatch code
+    /// can still name why the title's program did not run.
+    #[test]
+    fn a_placeholder_registration_is_ready_and_keeps_its_refusal() {
+        let before = refused_census();
+        let mut state = Registration::Unasked;
+        let refusal = Refusal::new(
+            crate::native_metal::pso::AttemptKind::Compute,
+            crate::native_metal::pso::RefusalClass::Translation,
+            "the console lowering refused",
+        );
+        state.placeholder(
+            NativePipeline {
+                id: 0xC70_0007,
+                user_data: Arc::from(Vec::new()),
+                placeholder: true,
+            },
+            refusal,
+        );
+        let ready = state.ready().expect("the placeholder bind is ready");
+        assert_eq!(ready.id, 0xC70_0007);
+        assert!(ready.placeholder);
+        assert!(!state.is_refused(), "the bind itself did not fail");
+        assert_eq!(
+            state.refusal().map(Refusal::class),
+            Some(crate::native_metal::pso::RefusalClass::Translation),
+            "the reason the title's program did not run is kept"
+        );
+        assert_eq!(
+            refused_census(),
+            before,
+            "the registrant already counted the refusal"
         );
     }
 

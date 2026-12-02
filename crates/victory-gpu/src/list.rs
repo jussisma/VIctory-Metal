@@ -5767,17 +5767,28 @@ fn set_native_pipeline(list: This, pipeline: This) {
     if stages.iter().all(|stage| *stage == "compute") {
         match crate::pipeline::native_pipeline(pipeline) {
             Ok(pipeline) => {
-                with_metal(list, |producer| {
-                    producer.bind_stage_user_data(
+                if pipeline.placeholder {
+                    // The host made the no-op placeholder for a compute PSO
+                    // whose own program the lowering refused. Binding it keeps
+                    // the title's state valid; every dispatch is a counted
+                    // no-op (see `MetalProducer::set_compute_placeholder`).
+                    with_metal(list, |producer| {
+                        producer.set_compute_placeholder(pipeline.id);
+                        Ok(())
+                    });
+                } else {
+                    with_metal(list, |producer| {
+                        producer.bind_stage_user_data(
+                            crate::native_metal::producer::RootSignatureStage::Compute,
+                            pipeline.user_data,
+                        );
+                        producer.set_compute_pipeline(pipeline.id)
+                    });
+                    note_translated_dirty(
+                        list,
                         crate::native_metal::producer::RootSignatureStage::Compute,
-                        pipeline.user_data,
                     );
-                    producer.set_compute_pipeline(pipeline.id)
-                });
-                note_translated_dirty(
-                    list,
-                    crate::native_metal::producer::RootSignatureStage::Compute,
-                );
+                }
             }
             Err(refusal) => {
                 // A PSO with no stage is counted as graphics by the census;

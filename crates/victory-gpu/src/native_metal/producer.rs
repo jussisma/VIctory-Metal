@@ -1761,6 +1761,14 @@ struct ComputeState {
     /// rather than anonymously. The host is the only place that decides whether
     /// such work executes; the guest never substitutes a different pipeline.
     pipeline_refused: bool,
+    /// Whether `pipeline` is the host's no-op placeholder rather than the
+    /// title PSO's own program.
+    ///
+    /// The placeholder is a real host pipeline (so `SetPipelineState` names an
+    /// id the host registered), but it runs one empty thread. Every dispatch to
+    /// it is counted as a no-op and never as encoded work: the title's program
+    /// did not run and nothing may say it did.
+    placeholder: bool,
     /// Local threads per threadgroup, from the registered pipeline or an
     /// explicit `set_compute_threadgroup_size`.
     local_size: Option<[u32; 3]>,
@@ -3828,6 +3836,7 @@ impl MetalProducer {
             RefusedStage::Compute => {
                 self.compute.pipeline = None;
                 self.compute.pipeline_refused = true;
+                self.compute.placeholder = false;
                 if self.compute.local_size_auto {
                     self.compute.local_size = None;
                     self.compute.local_size_auto = false;
@@ -3843,6 +3852,22 @@ impl MetalProducer {
         }
     }
 
+    /// `SetPipelineState` on a compute PSO whose own program the host cannot
+    /// express: bind the pre-registered no-op placeholder.
+    ///
+    /// The id is a pipeline the host actually made, so no command names an
+    /// unregistered id and the title sees a successful bind. Every dispatch to
+    /// it is counted as a no-op ([`dispatch`](Self::dispatch)); none is encoded
+    /// and none claims the title's work ran. The threadgroup size the title may
+    /// have set is kept: it belongs to the title's dispatch, not to this
+    /// pipeline.
+    pub fn set_compute_placeholder(&mut self, pipeline_id: u64) {
+        self.compute.pipeline = Some(pipeline_id);
+        self.compute.pipeline_refused = false;
+        self.compute.placeholder = true;
+        crate::native_metal::overlap::note_pipeline_bind("compute", pipeline_id);
+    }
+
     /// `SetPipelineState(NULL)`: no stage has a pipeline until the title binds
     /// one. An explicitly chosen compute threadgroup size survives, as it does
     /// through [`set_pipeline_refused`](Self::set_pipeline_refused).
@@ -3851,6 +3876,7 @@ impl MetalProducer {
         self.mesh_pipeline = None;
         self.compute.pipeline = None;
         self.compute.pipeline_refused = false;
+        self.compute.placeholder = false;
         if self.compute.local_size_auto {
             self.compute.local_size = None;
             self.compute.local_size_auto = false;
@@ -4685,6 +4711,13 @@ impl MetalProducer {
         arguments: IndirectArguments,
     ) -> Result<(), ProducerError> {
         Self::checked_indirect(&arguments, 12, OP_EXECUTE_INDIRECT_DISPATCH)?;
+        if self.compute.placeholder {
+            // The bound compute PSO is the no-op placeholder: the title's
+            // program cannot run, so this dispatch is a counted no-op and no
+            // command is encoded.
+            crate::native_metal::telemetry::note_compute_dispatch_placeholder();
+            return Ok(());
+        }
         let Some(pipeline_id) = self.compute.pipeline else {
             if self.compute.pipeline_refused {
                 return Err(ProducerError::unsupported_opcode(
@@ -4737,6 +4770,13 @@ impl MetalProducer {
     pub fn dispatch(&mut self, x: u32, y: u32, z: u32) -> Result<(), ProducerError> {
         use crate::native_metal::telemetry as telemetry;
         telemetry::note_compute_dispatch_attempted();
+        if self.compute.placeholder {
+            // The bound compute PSO is the host's no-op placeholder, so the
+            // title's program did not and cannot run. Count the dispatch where
+            // nothing can mistake it for encoded work, and encode nothing.
+            telemetry::note_compute_dispatch_placeholder();
+            return Ok(());
+        }
         if x == 0 || y == 0 || z == 0 {
             // No work: `D3D12` defines this as a no-op, and encoding nothing is
             // exactly the operation the title asked for. Counted, never silent.
@@ -4894,6 +4934,7 @@ impl MetalProducer {
         }
         self.compute.pipeline = Some(pipeline_id);
         self.compute.pipeline_refused = false;
+        self.compute.placeholder = false;
         crate::native_metal::overlap::note_pipeline_bind("compute", pipeline_id);
         match crate::native_metal::pso::compute_threadgroup_for(pipeline_id) {
             Some(size) => {
@@ -8128,6 +8169,72 @@ mod tests {
                     if dispatch.pipeline_id == pipeline && dispatch.threads_per_group == threads
             )
         }));
+    }
+
+    /// A dispatch bound to the host's no-op placeholder is accepted, counted
+    /// as a placeholder no-op, and encodes nothing: the title's program did not
+    /// run, and neither `encoded` nor a refusal may say it did.
+    #[test]
+    fn a_placeholder_dispatch_is_counted_as_a_noop_and_never_encoded() {
+        use crate::native_metal::telemetry;
+        let mut producer = MetalProducer::new(0xC70, 1).expect("producer");
+        producer.set_compute_placeholder(0xC70_0001);
+        let before = telemetry::compute_dispatch_counts();
+        let placeholder_before = telemetry::compute_dispatch_placeholder_count();
+        let empty_before = telemetry::compute_dispatch_empty_count();
+        let commands = producer.commands().len();
+        producer
+            .dispatch(4, 2, 1)
+            .expect("a placeholder dispatch is accepted");
+        assert_eq!(
+            producer.commands().len(),
+            commands,
+            "a placeholder dispatch encodes no command"
+        );
+        let after = telemetry::compute_dispatch_counts();
+        assert_eq!(after.0 - before.0, 1, "the dispatch is attempted");
+        assert_eq!(after.1 - before.1, 0, "no work was encoded");
+        assert_eq!(after.2 - before.2, 0, "a placeholder is not a refusal");
+        assert_eq!(
+            telemetry::compute_dispatch_placeholder_count() - placeholder_before,
+            1,
+            "the placeholder dispatch is its own bucket"
+        );
+        assert_eq!(
+            telemetry::compute_dispatch_empty_count(),
+            empty_before,
+            "a placeholder dispatch is not an empty group count"
+        );
+
+        let arguments = IndirectArguments {
+            allocation_id: 0xC700,
+            generation: 1,
+            offset: 0,
+            max_count: 1,
+            count: None,
+        };
+        producer
+            .execute_indirect_dispatch(arguments)
+            .expect("a placeholder indirect dispatch is a no-op");
+        assert_eq!(producer.commands().len(), commands);
+        assert_eq!(
+            telemetry::compute_dispatch_placeholder_count() - placeholder_before,
+            2
+        );
+
+        // A later real bind clears the placeholder: the same dispatch now
+        // refuses for the missing threadgroup, so the placeholder is not a
+        // sticky success.
+        producer
+            .set_compute_pipeline(0xC70_0002)
+            .expect("a real compute bind");
+        let error = producer
+            .dispatch(1, 1, 1)
+            .expect_err("the real pipeline has no threadgroup size");
+        assert!(
+            error.to_string().contains("compute threadgroup size not set"),
+            "{error}"
+        );
     }
 
     /// A refused `Dispatch` is counted as an attempt and a refusal, never as

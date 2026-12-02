@@ -860,6 +860,21 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     translate_with(container, Options::default())
 }
 
+/// The real `DXIL` module of the host's no-op compute placeholder.
+///
+/// A title compute PSO whose console program the lowering refuses still needs a
+/// pipeline the host can register: this module is a one-thread `s_endpgm`
+/// program, translated by the same emitter every other console compute stage
+/// uses, so it is a genuine converter input and never a stub. Its dispatch is
+/// never emitted for the title: the producer counts it as a no-op (see
+/// `MetalProducer::set_compute_placeholder`).
+pub fn placeholder_compute_module() -> Result<Vec<u8>, ShaderError> {
+    let container =
+        crate::dxbc::build(&[(FourCC::ACCC, &crate::native::noop_compute_part())]);
+    let translated = translate_shader(&container, Options::default())?;
+    Ok(translated.host.dxil)
+}
+
 /// [`translate`] made as `options` say.
 pub fn translate_with(container: &[u8], options: Options) -> Result<HostShader, ShaderError> {
     translate_with_row(container, options).map(|(shader, _)| shader)
@@ -4473,6 +4488,30 @@ mod tests {
         assert_eq!(
             inputs[1].interp, 2,
             "the non-flat float row keeps DXC's linear default"
+        );
+    }
+
+    /// The host's no-op placeholder is a real compute module, not a stub: the
+    /// emitter turns the one-thread `s_endpgm` console program into the same
+    /// kind of `DXIL` every converted pipeline uses.
+    #[test]
+    fn a_placeholder_compute_module_is_a_real_compute_program() {
+        let dxil = placeholder_compute_module().expect("the no-op compute program translates");
+        let c = crate::Container::parse(&dxil).expect("the emitter writes a container");
+        let part = c
+            .part(crate::FourCC::DXIL)
+            .expect("the translated placeholder carries a DXIL part");
+        let program =
+            crate::dxil::DxilProgram::parse(part.data).expect("a DXIL program header");
+        assert_eq!(
+            program.kind,
+            crate::dxil::ShaderKind::Compute,
+            "the placeholder is a compute program"
+        );
+        assert!(
+            program.bitcode.len() >= 512,
+            "a real module, not a 4-byte stub: {} bytes",
+            program.bitcode.len()
         );
     }
 }
