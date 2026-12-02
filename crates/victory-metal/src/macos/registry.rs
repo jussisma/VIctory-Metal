@@ -2503,7 +2503,8 @@ impl TextureRegistry {
         desc: &TextureDesc,
     ) -> Result<(u64, ObjcObject), RegistryError> {
         let _pool = AutoreleasePool::new();
-        let command_buffer = self.new_command_buffer()?;
+        let command_buffer =
+            self.new_command_buffer(crate::macos::gpu_fault::SiteKind::Blit, 0)?;
         // SAFETY: `command_buffer` is a live, uncommitted command buffer.
         let encoder = unsafe { objc::msg_send_id_0(command_buffer, objc::sel(c"blitCommandEncoder")) };
         if encoder.is_null() {
