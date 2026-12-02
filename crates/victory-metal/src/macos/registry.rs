@@ -3184,10 +3184,39 @@ pub struct StageLibrary<'a> {
 ///
 /// The key retains the canonical byte encoding as well as the BLAKE3 digest, so
 /// registry lookups compare exact bytes and never trust the digest alone.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+///
+/// Cycle 73: the canonical bytes are shared behind an [`Arc`], and [`Hash`]
+/// hashes only the stored 32-byte digest. The registry maps are consulted while
+/// the device state lock is held; the old derived `Hash` hashed the whole
+/// canonical blob (one library per stage, up to ~160 KB in the live world load)
+/// on every lookup and insert, extending that critical section. Equality still
+/// compares the exact canonical bytes, so a digest collision can bucket two
+/// different pipelines together but `Eq` always separates them — the digest is
+/// never trusted alone.
+#[derive(Debug, Clone)]
 pub struct PipelineKey {
-    canonical: Vec<u8>,
+    canonical: Arc<[u8]>,
     digest: [u8; 32],
+}
+
+impl PartialEq for PipelineKey {
+    fn eq(&self, other: &Self) -> bool {
+        // The digest is a cheap first comparison; the exact bytes decide.
+        self.digest == other.digest && self.canonical == other.canonical
+    }
+}
+
+impl Eq for PipelineKey {}
+
+impl std::hash::Hash for PipelineKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        // The BLAKE3 digest over the canonical bytes is already stored, so a
+        // map operation hashes 32 bytes instead of the whole pipeline blob.
+        // Equal keys always carry equal digests, so this stays consistent with
+        // `PartialEq`; unequal keys that share a digest still compare their
+        // exact canonical bytes in `Eq`.
+        std::hash::Hash::hash(&self.digest, state);
+    }
 }
 
 impl PipelineKey {
@@ -3201,7 +3230,10 @@ impl PipelineKey {
         push_length_prefixed(&mut canonical, entry.as_bytes());
         push_length_prefixed(&mut canonical, state);
         let digest = *blake3::hash(&canonical).as_bytes();
-        Self { canonical, digest }
+        Self {
+            canonical: canonical.into(),
+            digest,
+        }
     }
 
     /// Exact canonical bytes hashed by [`Self::digest`].
@@ -3237,7 +3269,86 @@ impl PipelineKey {
         }
         push_length_prefixed(&mut canonical, state);
         let digest = *blake3::hash(&canonical).as_bytes();
-        Self { canonical, digest }
+        Self {
+            canonical: canonical.into(),
+            digest,
+        }
+    }
+
+    /// Whether this key is exactly the single-library encoding of these inputs.
+    ///
+    /// Cycle 73: the registration path validates the caller's key before using
+    /// it. Re-deriving the key with [`Self::from_stages`]/[`Self::from_parts`]
+    /// re-allocated and re-hashed every stage blob *under the device state
+    /// lock*; this walk compares the stored canonical bytes in place and never
+    /// hashes or allocates the blob. It is exact: a key built by the
+    /// constructors is accepted iff its canonical bytes are the same encoding.
+    pub(crate) fn matches_parts(
+        &self,
+        metallib: &[u8],
+        entry: &str,
+        stage: PipelineStage,
+        state: &[u8],
+    ) -> bool {
+        let canonical = &self.canonical;
+        let mut cursor = 0usize;
+        if !take_part(canonical, &mut cursor, b"VPSO") {
+            return false;
+        }
+        if !take_part(canonical, &mut cursor, &1u16.to_le_bytes()) {
+            return false;
+        }
+        if !take_part(canonical, &mut cursor, &[stage.code()]) {
+            return false;
+        }
+        if !take_length_prefixed(canonical, &mut cursor, metallib) {
+            return false;
+        }
+        if !take_length_prefixed(canonical, &mut cursor, entry.as_bytes()) {
+            return false;
+        }
+        take_length_prefixed(canonical, &mut cursor, state) && cursor == canonical.len()
+    }
+
+    /// Whether this key is exactly the one-library-per-stage encoding of these
+    /// inputs; see [`Self::matches_parts`].
+    pub(crate) fn matches_stages(
+        &self,
+        stages: &[StageLibrary<'_>],
+        stage: PipelineStage,
+        state: &[u8],
+    ) -> bool {
+        let mut ordered: Vec<&StageLibrary<'_>> = stages.iter().collect();
+        ordered.sort_by_key(|entry| entry.role.code());
+        let canonical = &self.canonical;
+        let mut cursor = 0usize;
+        if !take_part(canonical, &mut cursor, b"VPS2") {
+            return false;
+        }
+        if !take_part(canonical, &mut cursor, &2u16.to_le_bytes()) {
+            return false;
+        }
+        if !take_part(canonical, &mut cursor, &[stage.code()]) {
+            return false;
+        }
+        let Ok(count) = u8::try_from(ordered.len()) else {
+            return false;
+        };
+        if !take_part(canonical, &mut cursor, &[count]) {
+            return false;
+        }
+        for entry in ordered {
+            if !take_part(canonical, &mut cursor, &[entry.role.code()]) {
+                return false;
+            }
+            if !take_length_prefixed(canonical, &mut cursor, entry.metallib) {
+                return false;
+            }
+            if !take_length_prefixed(canonical, &mut cursor, entry.entry.as_bytes()) {
+                return false;
+            }
+        }
+        take_length_prefixed(canonical, &mut cursor, state) && cursor == canonical.len()
     }
 
     /// BLAKE3 digest of the canonical bytes.
@@ -3254,6 +3365,36 @@ impl PipelineKey {
         }
         out
     }
+}
+
+/// Takes `expected` from `canonical` at `*cursor`, advancing only on a match.
+fn take_part(canonical: &[u8], cursor: &mut usize, expected: &[u8]) -> bool {
+    let end = match cursor.checked_add(expected.len()) {
+        Some(end) => end,
+        None => return false,
+    };
+    if canonical.get(*cursor..end) != Some(expected) {
+        return false;
+    }
+    *cursor = end;
+    true
+}
+
+/// Takes a `u32` little-endian length and then exactly that many bytes.
+fn take_length_prefixed(canonical: &[u8], cursor: &mut usize, expected: &[u8]) -> bool {
+    let length_end = match cursor.checked_add(4) {
+        Some(end) => end,
+        None => return false,
+    };
+    let Some(length) = canonical.get(*cursor..length_end) else {
+        return false;
+    };
+    let length = u32::from_le_bytes([length[0], length[1], length[2], length[3]]) as usize;
+    if length != expected.len() {
+        return false;
+    }
+    *cursor = length_end;
+    take_part(canonical, cursor, expected)
 }
 
 fn push_length_prefixed(out: &mut Vec<u8>, bytes: &[u8]) {
@@ -4513,7 +4654,7 @@ impl PipelineRegistry {
         stage: PipelineStage,
     ) -> Result<PipelineId, RegistryError> {
         let layout = StagedPipelineLayout::validate(stages, state, stage)?;
-        if key != PipelineKey::from_stages(stages, stage, state) {
+        if !key.matches_stages(stages, stage, state) {
             return Err(RegistryError::KeyMismatch);
         }
         // An exact raw-key hit already carries its canonical digest, so the
@@ -4531,6 +4672,8 @@ impl PipelineRegistry {
 
     /// Reuses an exact raw key without recomputing its canonical digest.
     pub(crate) fn reuse_by_key(&mut self, key: &PipelineKey) -> Option<PipelineId> {
+        let _registry =
+            crate::pipeline_timing::Scope::new(crate::pipeline_timing::Bucket::Registry);
         let canonical = self.pipelines.get(key)?.canonical;
         self.reuse_with(key, canonical)
     }
@@ -4566,6 +4709,8 @@ impl PipelineRegistry {
         layout: &StagedPipelineLayout,
         state: &[u8],
     ) -> Option<PipelineId> {
+        let _registry =
+            crate::pipeline_timing::Scope::new(crate::pipeline_timing::Bucket::Registry);
         self.reuse_canonical_common(
             canonical,
             key,
@@ -4641,8 +4786,7 @@ impl PipelineRegistry {
         if entry.is_empty() {
             return Err(RegistryError::EntryPointNotFound(String::new()));
         }
-        let expected = PipelineKey::from_parts(metallib, entry, stage, state);
-        if key != expected {
+        if !key.matches_parts(metallib, entry, stage, state) {
             return Err(RegistryError::KeyMismatch);
         }
         if let Some(id) = self.reuse_by_key(&key) {
@@ -4744,6 +4888,8 @@ impl PipelineRegistry {
     }
 
     pub(crate) fn insert_entry(&mut self, mut entry: PipelineEntry) -> PipelineId {
+        let _registry =
+            crate::pipeline_timing::Scope::new(crate::pipeline_timing::Bucket::Registry);
         let id = PipelineId(self.next_id);
         self.next_id = self.next_id.wrapping_add(1).max(1);
         self.created += 1;
@@ -9824,5 +9970,90 @@ fragment float4 fs_main() { return float4(1.0, 0.0, 0.0, 1.0); }
         let part_at = 0x20 + 4;
         no_psv[part_at..part_at + 4].copy_from_slice(b"NOPE");
         assert_eq!(compute_threadgroup_from_dxil_container(&no_psv), None);
+    }
+
+    /// Cycle 73: the state-lock hold is narrowed by hashing the stored digest
+    /// instead of the whole canonical blob, and by validating a caller's key
+    /// against the inputs in place instead of re-deriving it. Both changes must
+    /// stay exact: a key never matches different inputs, and equal keys still
+    /// compare equal.
+    #[test]
+    fn the_cheap_pipeline_key_still_validates_exact_inputs() {
+        let vertex = vec![0xA5u8; 4096];
+        let fragment = vec![0x5Au8; 4096];
+        let stages = [
+            StageLibrary {
+                role: FunctionRole::Vertex,
+                metallib: &vertex,
+                entry: "vs_main",
+            },
+            StageLibrary {
+                role: FunctionRole::Fragment,
+                metallib: &fragment,
+                entry: "ps_main",
+            },
+        ];
+        let state = b"VPS1state";
+        let key = PipelineKey::from_stages(&stages, PipelineStage::Graphics, state);
+        assert!(key.matches_stages(&stages, PipelineStage::Graphics, state));
+
+        // The same stage set in the other order is the same key and matches.
+        let reordered = [
+            StageLibrary {
+                role: FunctionRole::Fragment,
+                metallib: &fragment,
+                entry: "ps_main",
+            },
+            StageLibrary {
+                role: FunctionRole::Vertex,
+                metallib: &vertex,
+                entry: "vs_main",
+            },
+        ];
+        assert_eq!(
+            key,
+            PipelineKey::from_stages(&reordered, PipelineStage::Graphics, state)
+        );
+        assert!(key.matches_stages(&reordered, PipelineStage::Graphics, state));
+
+        // Any changed input is a mismatch, never a silent acceptance.
+        assert!(!key.matches_stages(&stages, PipelineStage::Graphics, b"VPS1stafe"));
+        assert!(!key.matches_stages(&stages, PipelineStage::Mesh, state));
+        assert!(!key.matches_stages(&stages[..1], PipelineStage::Graphics, state));
+        let renamed = [
+            StageLibrary {
+                role: FunctionRole::Vertex,
+                metallib: &vertex,
+                entry: "vs_other",
+            },
+            StageLibrary {
+                role: FunctionRole::Fragment,
+                metallib: &fragment,
+                entry: "ps_main",
+            },
+        ];
+        assert!(!key.matches_stages(&renamed, PipelineStage::Graphics, state));
+
+        // The single-library constructor validates the same way.
+        let single = PipelineKey::from_parts(&vertex, "cs_main", PipelineStage::Compute, state);
+        assert!(single.matches_parts(&vertex, "cs_main", PipelineStage::Compute, state));
+        assert!(!single.matches_parts(&vertex, "cs_other", PipelineStage::Compute, state));
+        assert!(!single.matches_parts(&fragment, "cs_main", PipelineStage::Compute, state));
+
+        // Equal keys hash equal; a different key has a different digest, so a
+        // digest-only hash cannot merge them in a map bucket.
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+        let same = PipelineKey::from_stages(&stages, PipelineStage::Graphics, state);
+        let mut a = DefaultHasher::new();
+        key.hash(&mut a);
+        let mut b = DefaultHasher::new();
+        same.hash(&mut b);
+        assert_eq!(a.finish(), b.finish());
+        assert_eq!(key, same);
+        assert_ne!(
+            key,
+            PipelineKey::from_stages(&stages, PipelineStage::Graphics, b"VPS1statf")
+        );
     }
 }

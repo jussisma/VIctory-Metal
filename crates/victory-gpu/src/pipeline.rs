@@ -1339,6 +1339,8 @@ pub(crate) fn native_pipeline(this: This) -> Result<NativePipeline, Refusal> {
     #[cfg(feature = "diagnostics")]
     let start = std::time::Instant::now();
     #[cfg(feature = "diagnostics")]
+    bind_stage::reset();
+    #[cfg(feature = "diagnostics")]
     let (slot_before_us, ipc_before_us) = crate::native_metal::client::pipeline_timing();
     let result = register_native(&p.native, &p.host, &p.shaders);
     #[cfg(feature = "diagnostics")]
@@ -1537,6 +1539,70 @@ pub(crate) mod timeline {
     }
 }
 
+/// Per-bind stage ledger for the slow first-bind line (Cycle 73).
+///
+/// The host's `pipeline_slowest_bind` names the host term, but a guest bind also
+/// spends time translating, building the render-state blob, deriving the root
+/// signature and waiting for a background registration. This ledger records
+/// those four terms on the registering thread so one live boot names the
+/// dominant guest term instead of inferring it from `total - ipc`. It is
+/// O(1) per bind and diagnostics-only; a non-slow bind still pays one
+/// thread-local reset and four `Instant` reads.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) mod bind_stage {
+    use std::cell::Cell;
+    use std::time::Duration;
+
+    /// `native_stages`: the stage translations this bind needed.
+    pub(crate) const STAGES: usize = 0;
+    /// Render-state blob, guest input layout and position tail.
+    pub(crate) const STATE: usize = 1;
+    /// Translated root-signature witness for the stage set.
+    pub(crate) const SIGNATURE: usize = 2;
+    /// `pso::register_with_stage_signatures`: upload, IPC and host reply.
+    pub(crate) const UPLOAD: usize = 3;
+
+    const SLOTS: usize = 4;
+    const NAMES: [&str; SLOTS] = ["stages", "state", "signature", "upload"];
+
+    thread_local! {
+        static LEDGER: Cell<[u64; SLOTS]> = const { Cell::new([0; SLOTS]) };
+    }
+
+    /// Clears the ledger before one bind starts on this thread.
+    pub(crate) fn reset() {
+        LEDGER.with(|ledger| ledger.set([0; SLOTS]));
+    }
+
+    /// Adds one measured step to `slot`.
+    pub(crate) fn add(slot: usize, elapsed: Duration) {
+        let us: u64 = elapsed.as_micros().try_into().unwrap_or(u64::MAX);
+        LEDGER.with(|ledger| {
+            let mut totals = ledger.get();
+            totals[slot] = totals[slot].saturating_add(us);
+            ledger.set(totals);
+        });
+    }
+
+    /// Takes the accumulated microseconds as milliseconds and clears the ledger.
+    pub(crate) fn take_ms() -> [u64; SLOTS] {
+        LEDGER
+            .with(|ledger| ledger.replace([0; SLOTS]))
+            .map(|us| us / 1_000)
+    }
+
+    /// The largest term and its milliseconds, or `("none", 0)`.
+    pub(crate) fn dominant(terms: [u64; SLOTS]) -> (&'static str, u64) {
+        let mut dominant = ("none", 0u64);
+        for (slot, value) in terms.iter().enumerate() {
+            if *value > dominant.1 {
+                dominant = (NAMES[slot], *value);
+            }
+        }
+        dominant
+    }
+}
+
 /// A first bind this slow is named individually, not just counted.
 #[cfg(all(windows, feature = "diagnostics"))]
 const FIRST_BIND_SLOW_MS: u128 = 100;
@@ -1570,6 +1636,9 @@ fn note_first_bind(
     let (gap_ms, gap_cpu_ms) =
         crate::guest_timing::bind_gap(timeline::now_ms());
     crate::guest_timing::note_gap(frame, thread, gap_ms, gap_cpu_ms);
+    // Cycle 73: the per-bind stage ledger this thread filled while registering.
+    let terms = bind_stage::take_ms();
+    let (dominant, dominant_ms) = bind_stage::dominant(terms);
     if elapsed.as_millis() >= FIRST_BIND_SLOW_MS {
         tracing::info!(
             thread,
@@ -1579,6 +1648,12 @@ fn note_first_bind(
             total_ms = elapsed.as_millis() as u64,
             slot_ms = slot_wait_us / 1_000,
             ipc_ms = ipc_us / 1_000,
+            stages_ms = terms[bind_stage::STAGES],
+            state_ms = terms[bind_stage::STATE],
+            signature_ms = terms[bind_stage::SIGNATURE],
+            upload_ms = terms[bind_stage::UPLOAD],
+            dominant,
+            dominant_ms,
             ok,
             lazy,
             "first_bind slow"
@@ -1847,6 +1922,8 @@ fn register_native_inner(
     // Each program carries a complete DXBC container: the raw one when it
     // already holds a real DXIL module, otherwise the locally translated one
     // (never a console container whose DXIL is a 4-byte placeholder).
+    #[cfg(feature = "diagnostics")]
+    let stages_started = std::time::Instant::now();
     let (programs, translations) = match native_stages(shaders) {
         Ok(stages) => stages,
         Err(error) => {
@@ -1866,6 +1943,8 @@ fn register_native_inner(
             return Err(refusal);
         }
     };
+    #[cfg(feature = "diagnostics")]
+    bind_stage::add(bind_stage::STAGES, stages_started.elapsed());
     // The guest render state is part of the content-hashed state blob, so a
     // pipeline that differs only in blending, depth/stencil or rasterizer is a
     // different host PSO instead of colliding on one key. A pipeline with no
@@ -1884,6 +1963,8 @@ fn register_native_inner(
     let mesh = programs
         .iter()
         .any(|program| program.stage == PipelineStage::Mesh);
+    #[cfg(feature = "diagnostics")]
+    let state_started = std::time::Instant::now();
     let state_blob = match host.graphics.as_deref() {
         Some(graphics) => match graphics.pipeline_state(pixel_entry, object_entry, mesh) {
             Ok(mut state) => {
@@ -1943,6 +2024,8 @@ fn register_native_inner(
         },
         None => None,
     };
+    #[cfg(feature = "diagnostics")]
+    bind_stage::add(bind_stage::STATE, state_started.elapsed());
     use crate::native_metal::producer::StageUserData;
     use victory_shader::emit::{SignatureFlags, translated_pipeline_root_signature};
 
@@ -2015,6 +2098,8 @@ fn register_native_inner(
             );
         }
     }
+    #[cfg(feature = "diagnostics")]
+    let signature_started = std::time::Instant::now();
     let signatures = (|| -> Result<_, victory_shader::ShaderError> {
         let stages = hosts
             .iter()
@@ -2052,6 +2137,8 @@ fn register_native_inner(
             return Err(refusal);
         }
     };
+    #[cfg(feature = "diagnostics")]
+    bind_stage::add(bind_stage::SIGNATURE, signature_started.elapsed());
     let user_data: Arc<[StageUserData]> = programs
         .iter()
         .zip(&translations)
@@ -2074,7 +2161,12 @@ fn register_native_inner(
     };
     let registered = {
         let _upload = crate::guest_timing::guard(crate::guest_timing::Bucket::StageUpload);
-        pso::register_with_stage_signatures(&programs, &details, &signatures)
+        #[cfg(feature = "diagnostics")]
+        let upload_started = std::time::Instant::now();
+        let result = pso::register_with_stage_signatures(&programs, &details, &signatures);
+        #[cfg(feature = "diagnostics")]
+        bind_stage::add(bind_stage::UPLOAD, upload_started.elapsed());
+        result
     };
     match registered {
         Ok((id, serving)) => {

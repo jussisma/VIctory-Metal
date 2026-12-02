@@ -56,9 +56,15 @@ pub enum Bucket {
     /// wait, state lock, library, function and PSO creation together), so the
     /// tail of a request is measured instead of folded into `translate`.
     Register,
+    /// Cycle 73: the registry work performed while the device state lock is
+    /// held (content-key lookup, canonical reuse and entry insert). Before this
+    /// bucket existed the state-lock wait was measured but the work that
+    /// extends the hold was not, so a slow bind could not say whether it waited
+    /// or held. Counts nested calls too; it is attribution, not a total.
+    Registry,
 }
 
-const BUCKETS: usize = 16;
+const BUCKETS: usize = 17;
 
 /// Number of buckets in a per-request breakdown (`[u64; BUCKET_COUNT]`).
 pub const BUCKET_COUNT: usize = BUCKETS;
@@ -85,6 +91,7 @@ const NAMES: [&str; BUCKETS] = [
     "compile_wait",
     "reply",
     "register",
+    "registry",
 ];
 
 static TOTAL_US: [AtomicU64; BUCKETS] = [const { AtomicU64::new(0) }; BUCKETS];
@@ -176,6 +183,7 @@ pub fn slowest_report() -> Option<String> {
     let waiting = [
         Bucket::ShardWait,
         Bucket::StateLock,
+        Bucket::Registry,
         Bucket::Translate,
         Bucket::CompileWait,
         Bucket::Pso,
@@ -188,7 +196,7 @@ pub fn slowest_report() -> Option<String> {
         .unwrap_or(("none", 0));
     Some(format!(
         "pipeline_slowest_bind sequence={} inflight_at_enter={} total_ms={} \
-         request_ms={} shard_wait_ms={} state_lock_ms={} translate_ms={} \
+         request_ms={} shard_wait_ms={} state_lock_ms={} registry_ms={} translate_ms={} \
          compile_wait_ms={} pso_ms={} reply_ms={} dominant={dominant} dominant_ms={}",
         slowest.sequence,
         slowest.inflight,
@@ -196,6 +204,7 @@ pub fn slowest_report() -> Option<String> {
         slowest.elapsed_us / 1_000,
         ms(index(Bucket::ShardWait)),
         ms(index(Bucket::StateLock)),
+        ms(index(Bucket::Registry)),
         ms(index(Bucket::Translate)),
         ms(index(Bucket::CompileWait)),
         ms(index(Bucket::Pso)),
@@ -253,6 +262,12 @@ pub fn report() -> String {
 mod tests {
     use super::*;
 
+    /// Clears the process-wide slowest-request slot, which the whole crate
+    /// shares, so one test's request cannot hide another's.
+    fn clear_slowest() {
+        *SLOWEST.lock().unwrap_or_else(|poison| poison.into_inner()) = None;
+    }
+
     #[test]
     fn records_total_max_and_count() {
         record(Bucket::Library, Duration::from_micros(1_500));
@@ -268,6 +283,7 @@ mod tests {
 
     #[test]
     fn the_slowest_request_names_its_dominant_waiting_bucket() {
+        clear_slowest();
         let trace = begin_request();
         record(Bucket::ShardWait, Duration::from_millis(900));
         record(Bucket::Pso, Duration::from_millis(40));
@@ -286,13 +302,37 @@ mod tests {
 
     #[test]
     fn registration_has_its_own_bucket_after_reply() {
-        // Cycle 59: `register` is appended, so every earlier index (and the
-        // log line's field order) is unchanged.
-        assert_eq!(BUCKET_COUNT, 16);
+        // Cycle 59: `register` is appended after `reply`, so every earlier
+        // index (and the log line's field order) is unchanged. Cycle 73
+        // appends `registry` after it for the state-lock hold attribution.
+        assert_eq!(BUCKET_COUNT, 17);
         assert_eq!(bucket_name(index(Bucket::Reply)), "reply");
         assert_eq!(bucket_name(index(Bucket::Register)), "register");
-        assert_eq!(index(Bucket::Register), BUCKET_COUNT - 1);
+        assert_eq!(bucket_name(index(Bucket::Registry)), "registry");
+        assert_eq!(index(Bucket::Register), BUCKET_COUNT - 2);
+        assert_eq!(index(Bucket::Registry), BUCKET_COUNT - 1);
         record(Bucket::Register, Duration::from_micros(250));
+        record(Bucket::Registry, Duration::from_micros(120));
         assert!(report().contains("; register="), "{}", report());
+        assert!(report().contains("; registry="), "{}", report());
+    }
+
+    #[test]
+    fn the_slowest_request_can_name_the_registry_hold() {
+        // Cycle 73: the registry work that extends the state-lock hold is a
+        // named term, so a bind that held the lock says so instead of only
+        // reporting the wait.
+        clear_slowest();
+        let trace = begin_request();
+        record(Bucket::StateLock, Duration::from_millis(4));
+        record(Bucket::Registry, Duration::from_millis(180));
+        let buckets = trace.finish();
+        note_request(Duration::from_millis(200), 9, 1, buckets);
+        let line = slowest_report().expect("one slowest request");
+        assert!(line.contains("registry_ms=180"), "{line}");
+        assert!(
+            line.contains("dominant=registry"),
+            "the registry hold must be named when it is the largest term: {line}"
+        );
     }
 }
