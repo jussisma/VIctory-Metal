@@ -29,6 +29,7 @@ mod mesh;
 mod two_slot;
 use barriers::{in_step, in_step_one_wave, split_wave_barriers};
 pub(crate) use mesh::KeptOutputs;
+pub use two_slot::two_slot_read_family_counts;
 use mesh::{pack_rows, prune_signature, row_order};
 
 type Why = &'static str;
@@ -1366,6 +1367,13 @@ impl<'a> Lower<'a> {
             two_slot = Self::two_slot_wanted(x, needs_wave);
             if two_slot {
                 two_slot_refused = Self::two_slot_refusal(x);
+                // A lane-local program shares no LDS dword between the slots,
+                // so it needs no wave fence; the halves placement compares
+                // exact access places (not windows) and would fence a lane's
+                // own write/read at different offsets.
+                if two_slot::lds_is_lane_local(x) {
+                    split_barriers.clear();
+                }
             }
             halves = !two_slot && Self::halves_wanted(x, needs_wave);
             if halves && !synced {
@@ -2321,7 +2329,11 @@ impl<'a> Lower<'a> {
                     self.has_discard = true;
                 }
                 if self.split_barriers.contains(&(b, i)) {
-                    self.group_barrier();
+                    if self.two_slot {
+                        self.simdgroup_barrier();
+                    } else {
+                        self.group_barrier();
+                    }
                 }
                 self.level = self.cur;
                 self.inst(b, i)?;
@@ -2359,7 +2371,11 @@ impl<'a> Lower<'a> {
                 i += 1;
             }
             if self.split_barriers.contains(&(b, p.blocks[b].insts.len())) {
-                self.group_barrier();
+                if self.two_slot {
+                    self.simdgroup_barrier();
+                } else {
+                    self.group_barrier();
+                }
             }
             self.mask_ok = self.mask_data == MaskData::Console;
             self.tail[b] = Some(self.cur);

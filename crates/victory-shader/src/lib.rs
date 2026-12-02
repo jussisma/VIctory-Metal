@@ -22,6 +22,7 @@ pub mod xbox_helpers;
 
 pub use dxbc::{Container, FourCC, Part};
 pub use dxil::{DxilProgram, ShaderKind, XboxExtras};
+pub use emit::two_slot_read_family_counts;
 pub use native::{
     AmplificationIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, UsedResource,
     native_programs,

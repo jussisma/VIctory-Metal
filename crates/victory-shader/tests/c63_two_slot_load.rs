@@ -420,29 +420,37 @@ fn a_lane_local_lds_access_is_admitted() {
     println!("c63 verdict: class=lds rule=lane-local stride=8 window=2 two-slot=admitted");
 }
 
-/// Every LDS shape outside that proof keeps its named refusal.
+/// Every LDS shape outside that proof that stays refused keeps its named
+/// refusal; the cross-lane shapes Cycle 65 proves with a wave fence are
+/// admitted (their fence is asserted in `c65_two_slot_lds`).
 #[test]
 fn the_lds_shapes_outside_the_proof_refuse_by_name() {
-    // The dword of the lane 32 away: the other slot's, at an address the pass
-    // cannot derive as this lane's own.
+    // The dword of the lane 32 away: a cross-lane *read* with no write before
+    // it has no write/read pair to order, so it is exact with no fence.
     let mut body = POISON.to_vec();
     body.extend(store(1, 24));
     body.extend(V_OTHER_HALF);
     body.extend(DS_READ_V3_V2);
     body.push(S_WAITCNT_LGKM);
     body.extend(store(3, 0));
-    assert_eq!(outcome(&program(&body), 64, 512), exact(LDS));
+    let host = translate_with(&program(&body), 64, 512, two_slot())
+        .expect("a cross-lane read with no write lowers");
+    assert_eq!(calls(&host.dxil, BARRIER), 0, "no write, no fence");
 
-    // A broadcast: one dword every lane reads (no lane term).
+    // A broadcast: one dword every lane reads (no lane term), again with no
+    // write, so no order is observable.
     let mut body = POISON.to_vec();
     body.extend(store(1, 24));
     body.push(V_MOV_V2_0);
     body.extend(DS_READ_V3_V2);
     body.push(S_WAITCNT_LGKM);
     body.extend(store(3, 0));
-    assert_eq!(outcome(&program(&body), 64, 512), exact(LDS));
+    let host = translate_with(&program(&body), 64, 512, two_slot())
+        .expect("a broadcast read with no write lowers");
+    assert_eq!(calls(&host.dxil, BARRIER), 0, "no write, no fence");
 
-    // Two strides: no common per-lane window.
+    // Two strides: the wave fence separates the write from the read, so the
+    // shape is admitted with one fence.
     let mut body = POISON.to_vec();
     body.extend(store(1, 24));
     body.push(V_LSHLREV_V2_3_V0);
@@ -452,7 +460,9 @@ fn the_lds_shapes_outside_the_proof_refuse_by_name() {
     body.extend(DS_READ_V3_V2);
     body.push(S_WAITCNT_LGKM);
     body.extend(store(3, 0));
-    assert_eq!(outcome(&program(&body), 64, 512), exact(LDS));
+    let host = translate_with(&program(&body), 64, 512, two_slot())
+        .expect("two strides lower with a wave fence");
+    assert_eq!(calls(&host.dxil, BARRIER), 1, "one write/read pair, one fence");
 
     // A byte access: the emitter reads and writes the dword around it, which
     // a neighbouring lane or the other slot may own.
@@ -463,6 +473,15 @@ fn the_lds_shapes_outside_the_proof_refuse_by_name() {
     body.push(S_WAITCNT_LGKM);
     body.extend(store(3, 0));
     assert_eq!(outcome(&program(&body), 64, 512), exact(LDS));
+
+    // A 64-lane permutation through LDS.
+    let mut body = POISON.to_vec();
+    body.extend(store(1, 24));
+    body.push(V_LSHLREV_V2_2_V0);
+    body.extend(DS_BPERMUTE);
+    body.push(S_WAITCNT_LGKM);
+    body.extend(store(3, 0));
+    assert_eq!(outcome(&program(&body), 64, 512), exact(PERMUTE));
 
     // A 64-lane permutation through LDS.
     let mut body = POISON.to_vec();

@@ -105,9 +105,11 @@
 //! * [`CONTROL`] — an indirect (computed) jump, which has no structured form
 //!   to lay out per slot, or a stage that is not a compute program. A branch,
 //!   loop or join is lowered (see "Structured control flow").
-//! * [`LDS`] — LDS one console wave shares in a shape that is not lane-local
-//!   ("Memory", below): a read of another lane's dword would need a value from
-//!   the other slot's *thread*.
+//! * [`LDS`] — LDS one console wave shares in a shape whose write/read pairs
+//!   the one-console-wave barrier placement cannot separate ("Memory", below):
+//!   a read of what another lane wrote in a block `barriers::in_step_one_wave`
+//!   does not prove every lane runs. A cross-lane shape the placement *does*
+//!   separate is admitted with a wave-scoped barrier.
 //! * [`ATOMIC`] — an atomic whose update or result the two passes' order could
 //!   make observable ("Memory").
 //! * [`LOAD`] — a per-lane buffer/image/raw read the program's writes are not
@@ -123,13 +125,16 @@
 //!
 //! # Memory: when the two passes are one console instruction
 //!
-//! The whole console body runs once for slot 0 (console lanes 0..32) and then
-//! again for slot 1 (lanes 32..64), in that order, inside one host thread, so
-//! **every memory effect of slot 0's pass is visible to an access of slot 1's
-//! pass**. The console's single 64-lane instruction has no such order. A
-//! memory class is therefore admitted only when the order cannot be observed;
-//! everything else keeps its named refusal. (Concurrency between the two
-//! 32-lane passes is not the issue — they are sequential by construction.)
+//! The console body is emitted **instruction by instruction**: each IR
+//! instruction is lowered once for slot 0 (console lanes 0..32) and then
+//! immediately for slot 1 (lanes 32..64), in that order, inside one host
+//! thread, at the same host program point. So every memory effect of a write
+//! instruction's two slot copies is visible to a later read instruction's two
+//! copies, just as the console's single 64-lane instruction is. A memory class
+//! is therefore admitted only when that order cannot be observed, or when a
+//! wave fence restores the order the console got from lockstep; everything
+//! else keeps its named refusal. (Concurrency between the two slots is not the
+//! issue — they are sequential by construction.)
 //!
 //! ## A per-lane read ([`LOAD`])
 //!
@@ -195,23 +200,52 @@
 //!
 //! ## LDS one console wave shares ([`LDS`], [`PERMUTE`])
 //!
-//! Exact only when every access is **lane-local**: each lane touches dwords no
-//! other lane and no other slot touches, so nothing crosses a pass. Proven
-//! shape: every `ds_*` in the program is a plain `ds_read_b32`/`b64`/`b96`/
-//! `b128` or `ds_write_b32`/`b64`/`b96`/`b128`, and every address is
-//! `U + c + S * lane`, where `U` is one value proven the same in every console
-//! lane ([`halves::lane_uniform`] or a scalar), `c` is the constant part
-//! (including the instruction's `offset0`/`offset1`), `lane` is the console
-//! thread id (`v0`) or `v0 & 63`, `S` is one stride shared by every access,
-//! and each access's bytes `[c, c + width)` lie inside `[0, S)`. Then lane `L`
-//! owns `U + S * (64 w + L) + [0, S)`: a host thread's two slots are `32 S`
-//! apart, no other lane's window overlaps, and slot 1's copy sits at
-//! [`lds_slot_dword`]`(U + S * L, 1, 32 S)`. Everything else keeps a refusal:
-//! a cross-lane address, a broadcast (no lane term), two bases or two
-//! strides, a byte or half access (the emitter reads and writes the whole
-//! dword around it), `ds_read2`/`ds_write2` (two addresses), `ds_bpermute`/
-//! `ds_swizzle` ([`PERMUTE`]), and every LDS atomic, `ds_append`/`ds_consume`
-//! and `ds_ordered_count` ([`LDS`]).
+//! The console runs a wave's LDS accesses in lockstep: a write by one lane and
+//! a later read by another are ordered by program order alone. The two slots
+//! are *interleaved per instruction*, not one whole pass after the other (the
+//! instruction loop emits each instruction for slot 0 and then immediately for
+//! slot 1 at the same host program point), so all of a write instruction's 64
+//! lane effects precede all of a later read instruction's. What is missing is
+//! the memory ordering inside one host wave: two host lanes of the same
+//! 32-lane wave need a wave-scoped fence between a threadgroup store and a
+//! later threadgroup load.
+//!
+//! Exact for two shapes:
+//!
+//! * **Lane-local.** Every access is a plain `ds_read_b32`/`b64`/`b96`/
+//!   `b128` or `ds_write_b32`/`b64`/`b96`/`b128` whose address is
+//!   `U + c + S * lane` with one `U`, one `S` and every byte window inside
+//!   `[0, S)`. Then lane `L` owns `U + S * (64 w + L) + [0, S)`: a host
+//!   thread's two slots are `32 S` apart, no other lane's window overlaps,
+//!   and slot 1's copy sits at [`lds_slot_dword`]`(U + S * L, 1, 32 S)`.
+//!   Nothing crosses a lane or a slot, so no barrier is needed. This is the
+//!   [`Memory::lds_lane_local`] proof, unchanged.
+//! * **Shared in one console wave.** The same plain access shapes, but the
+//!   addresses differ (a cross-lane base, a broadcast, two bases or strides):
+//!   the addresses themselves are exact because the emitter evaluates each
+//!   slot's copy with that slot's console lane (`v0 = n` or `n + 32`), which
+//!   is the console's own address for the lane. What the two interleaved
+//!   passes lack is the console's lockstep memory order, so the lowering
+//!   inserts a **wave-scoped** barrier with a threadgroup memory fence
+//!   (`simdgroup_barrier(mem_threadgroup)`, DXIL `dx.op.barrier(4 | 8)`) at
+//!   every point [`barriers::split_wave_barriers`] places one. That placement
+//!   is the halves transport's: a read of what another lane may have written,
+//!   or a write over what another lane may yet read, needs a fence before it.
+//!   The fence is emitted once before both slot copies of the instruction, so
+//!   every prior access of both slots precedes it and both copies follow it.
+//!   Unlike a threadgroup barrier it is legal in every block, and unlike a
+//!   lane shuffle it exchanges nothing: it only orders the host wave's own
+//!   threadgroup accesses, which is exactly the console instruction's order.
+//!   The group must be one console wave: a group of several console waves has
+//!   one placement per wave, and `split_wave_barriers`' one-wave proof
+//!   (`in_step_one_wave`) is not group-uniform there, so the LDS class keeps
+//!   [`LDS`].
+//!
+//! If the placement returns no proof for a block (a read of another lane's
+//! written dword in a per-lane region or a per-lane-count loop), the shape
+//! keeps [`LDS`]. `ds_bpermute`/`ds_swizzle` keep [`PERMUTE`]; byte and half
+//! accesses, `ds_read2`/`ds_write2`, every LDS atomic, `ds_append`/
+//! `ds_consume` and `ds_ordered_count` keep [`LDS`].
 //!
 //! # The module-level contract
 //!
@@ -219,11 +253,15 @@
 //! with the per-slot values and predicates in two register files, and merges
 //! the control flow of the two slots with the OR of their conditions at loop
 //! edges and per-slot selects at joins. For the four families it never emits a
-//! barrier, LDS access or extra thread. The family builders depend only on the
-//! two slots' registers and predicates, never on a block, so they are exact in
-//! a branch's region, a loop and a join as well as the entry block.
+//! barrier, an LDS exchange or an extra thread. Shared LDS is the one class
+//! that does take a barrier: a wave-scoped one at the placement the console
+//! needed none (see "Memory"). The family builders depend only on the two
+//! slots' registers and predicates, never on a block, so they are exact in a
+//! branch's region, a loop and a join as well as the entry block.
 
 #![allow(dead_code)]
+
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use super::*;
 
@@ -1116,6 +1154,28 @@ pub(super) enum ReadRefusal {
 }
 
 impl ReadRefusal {
+    /// The number of families: one histogram bucket each.
+    pub(super) const COUNT: usize = 10;
+
+    /// Every family, in discriminant (= histogram index) order.
+    const ALL: [Self; Self::COUNT] = [
+        Self::ReadWithAtomic,
+        Self::WriteFormUnproven,
+        Self::WriteBaseDiffers,
+        Self::WindowOverlaps,
+        Self::TwoReadsDiffer,
+        Self::IdxenScaleUnknown,
+        Self::SpaceMismatch,
+        Self::DescriptorNotRoot,
+        Self::ReadFormUnproven,
+        Self::WindowUnproven,
+    ];
+
+    /// This family's index in the histogram.
+    const fn index(self) -> usize {
+        self as usize
+    }
+
     /// The stable family name the live diagnostic prints.
     pub(super) const fn name(self) -> &'static str {
         match self {
@@ -1131,6 +1191,33 @@ impl ReadRefusal {
             Self::WindowUnproven => "window-unproven",
         }
     }
+}
+
+/// Process-global counts of refused two-slot per-lane reads, indexed by
+/// [`ReadRefusal::index`]. Bounded and allocation-free: a boot's diagnostic can
+/// read it at any time, and `eprintln!` never reaches the guest log. No payload
+/// bytes, addresses or title strings are stored.
+static READ_FAMILY_COUNTS: [AtomicU32; ReadRefusal::COUNT] =
+    [const { AtomicU32::new(0) }; ReadRefusal::COUNT];
+
+/// Count one refused read family (once per refused read of a program).
+fn count_read_refusal(reason: ReadRefusal) {
+    READ_FAMILY_COUNTS[reason.index()].fetch_add(1, Ordering::Relaxed);
+}
+
+/// The process-global histogram of refused two-slot per-lane read families:
+/// `(family, count)` per [`ReadRefusal`], in a stable order. A boot's host
+/// telemetry reads this to rank the live read families; the names are the
+/// stable ones [`ReadRefusal::name`] prints, never title input.
+pub fn two_slot_read_family_counts() -> [(&'static str, u32); ReadRefusal::COUNT] {
+    let mut out = [("", 0u32); ReadRefusal::COUNT];
+    for (slot, reason) in out.iter_mut().zip(ReadRefusal::ALL) {
+        *slot = (
+            reason.name(),
+            READ_FAMILY_COUNTS[reason.index()].load(Ordering::Relaxed),
+        );
+    }
+    out
 }
 
 /// Whether the descriptor at a buffer `site` falls in a used-resource entry:
@@ -1159,8 +1246,9 @@ struct Memory {
     /// Whether every atomic is a commutative update with an unused result,
     /// all of the same operation.
     atomics_ok: bool,
-    /// Whether every LDS access is lane-local (one base, one stride, every
-    /// access inside its lane's own window).
+    /// Whether every LDS access is exact for the two slots: lane-local, or a
+    /// cross-lane shape whose write/read pairs the one-console-wave barrier
+    /// placement separates.
     lds_ok: bool,
     /// Whether every per-lane memory read is exact: the program writes no
     /// memory at all, or every write (and every admitted atomic) is proven
@@ -1172,7 +1260,11 @@ struct Memory {
 }
 
 impl Memory {
-    fn of(x: &Parts<'_>) -> Self {
+    /// The memory classes of `x`. `count`: record every refused read family in
+    /// [`READ_FAMILY_COUNTS`]. The gate passes `true` once per program; the
+    /// diagnostic helpers pass `false`, so a program's refusals are counted
+    /// once, not once per census.
+    fn of(x: &Parts<'_>, count: bool) -> Self {
         let p = x.p;
         let mut writes = Vec::new();
         let mut loads = Vec::new();
@@ -1232,17 +1324,25 @@ impl Memory {
         } else {
             HashSet::new()
         };
-        let lds_ok = !permutes && Self::lds_lane_local(x, &lds, &uniform);
+        let lds_ok = !permutes && Self::lds_exact(x, &lds, &uniform);
         let atomics_ok = Self::atomics_commute(x, &atomics);
         // A read may be admitted beside an atomic when every atomic's own
         // update window is proven disjoint from it (Cycle 64), and beside a
         // write whose base and form agree but whose constant window differs.
         // Both are the same address-disjointness proof, so an unproven
-        // atomic or write still refuses the read.
-        let loads_ok = write_free
-            || loads
-                .iter()
-                .all(|&site| Self::read_refusal(x, site, &writes, &uniform).is_none());
+        // atomic or write still refuses the read. Every refused read is
+        // counted, not only the first: the gate's histogram ranks them all.
+        let mut loads_ok = true;
+        if !write_free {
+            for &site in &loads {
+                if let Some(reason) = Self::read_refusal(x, site, &writes, &uniform) {
+                    loads_ok = false;
+                    if count {
+                        count_read_refusal(reason);
+                    }
+                }
+            }
+        }
         Self {
             atomics_ok,
             lds_ok,
@@ -1250,6 +1350,63 @@ impl Memory {
             loads,
             writes,
         }
+    }
+
+    /// Every `ds_*` is a plain one-address dword access of a proven width:
+    /// `b32`/`b64`/`b96`/`b128`, with a VGPR address and no GDS.
+    fn lds_plain(x: &Parts<'_>, lds: &[Site]) -> bool {
+        lds.iter().all(|&(b, i)| {
+            let inst = &x.p.blocks[b].insts[i];
+            lds_width(inst.name()).is_some()
+                && matches!(
+                    inst.fields,
+                    Fields::Ds {
+                        addr: Some(Operand::Vector { .. }),
+                        gds: false,
+                        ..
+                    }
+                )
+        })
+    }
+
+    /// Where the two slots' LDS sharing is exact.
+    ///
+    /// Lane-local is exact with no barrier: each lane touches dwords no other
+    /// lane and no other slot touches ([`Memory::lds_lane_local`]).
+    ///
+    /// A cross-lane shape is exact when the group is **one console wave** and
+    /// [`barriers::split_wave_barriers`] proves a barrier placement for every
+    /// write/read pair: the emitter evaluates each slot's address with that
+    /// slot's console lane, so the addresses are the console's; the barrier is
+    /// emitted wave-scoped (`simdgroup_barrier(mem_threadgroup)`) at the same
+    /// program point of both slot passes, restoring the console's lockstep
+    /// order inside the host wave. `split_wave_barriers` returning `None` (a
+    /// read of another lane's write in a block it cannot prove every lane
+    /// runs) keeps the named refusal. A group of several console waves has one
+    /// such placement per wave and is not group-uniform, so it keeps [`LDS`].
+    fn lds_exact(x: &Parts<'_>, lds: &[Site], uniform: &HashSet<Value>) -> bool {
+        if lds.is_empty() {
+            return true;
+        }
+        if !Self::lds_plain(x, lds) {
+            return false;
+        }
+        if Self::lds_lane_local(x, lds, uniform) {
+            return true;
+        }
+        let Some(cs) = (match &x.native.io {
+            StageIo::Cs(cs) => Some(cs),
+            _ => None,
+        }) else {
+            return false;
+        };
+        // One whole console wave, with its own LDS allocated: the one-wave
+        // placement proof is group-uniform and `Lower::new` computes the same
+        // set for the emitter.
+        if cs.threads.iter().product::<u32>() != CONSOLE_WAVE || cs.lds_bytes() == 0 {
+            return false;
+        }
+        super::barriers::split_wave_barriers(x.p, x.st, uniform).is_some()
     }
 
     /// Every `ds_*` is lane-local: one per-wave base, one stride, and each
@@ -1533,7 +1690,7 @@ fn read_family(x: &Parts<'_>, site: Site) -> &'static str {
 /// refusal diagnostic: one entry per distinct family, in first-seen order.
 #[cfg(test)]
 pub(super) fn refused_read_families(x: &Parts<'_>) -> Vec<(&'static str, usize)> {
-    let mem = Memory::of(x);
+    let mem = Memory::of(x, false);
     let uniform = super::halves::lane_uniform(x);
     let mut out: Vec<(&'static str, usize)> = Vec::new();
     for &site in &mem.loads {
@@ -1554,7 +1711,7 @@ pub(super) fn refused_read_families(x: &Parts<'_>) -> Vec<(&'static str, usize)>
 /// [`refused_read_families`] this names *why* the address proof stopped
 /// (`read-with-atomic`, `write-form-unproven`, ...), not the read instruction.
 pub(super) fn refused_read_reasons(x: &Parts<'_>) -> Vec<(&'static str, usize)> {
-    let mem = Memory::of(x);
+    let mem = Memory::of(x, false);
     if mem.loads.is_empty() {
         return Vec::new();
     }
@@ -1597,6 +1754,28 @@ pub(super) fn emit_refused_read_diagnostic(x: &Parts<'_>) {
     }
 }
 
+/// Whether every `ds_*` in `x` is lane-local ([`Memory::lds_lane_local`]): a
+/// program whose LDS the two slots share in no dword needs no wave fence, and
+/// the halves placement (which compares exact access *places*, so a write at
+/// offset 0 and a read at offset 4 of the same lane's window look different)
+/// must not add one.
+pub(super) fn lds_is_lane_local(x: &Parts<'_>) -> bool {
+    let mut lds = Vec::new();
+    for (b, block) in x.p.blocks.iter().enumerate() {
+        for (i, inst) in block.insts.iter().enumerate() {
+            if matches!(inst.fields, Fields::Ds { .. }) {
+                let name = inst.name();
+                if name.starts_with("ds_swizzle") || name.contains("permute") {
+                    return false;
+                }
+                lds.push((b, i));
+            }
+        }
+    }
+    let uniform = super::halves::lane_uniform(x);
+    Memory::lds_lane_local(x, &lds, &uniform)
+}
+
 impl Lower<'_> {
     /// Whether an instruction's value is the same for both slots, so it is
     /// emitted once and shared: work that writes no VGPR and reads none is
@@ -1634,8 +1813,10 @@ impl Lower<'_> {
             return Some(CONTROL);
         }
         // The memory classes: which of LDS, atomics and per-lane reads the
-        // program's own shape proves exact for the two passes.
-        let mem = Memory::of(x);
+        // program's own shape proves exact for the two passes. This is the one
+        // census per program: it fills the process-global read-family
+        // histogram.
+        let mem = Memory::of(x, true);
         for block in &p.blocks {
             for inst in &block.insts {
                 let name = inst.name();
@@ -1686,6 +1867,21 @@ impl Lower<'_> {
             return Some(NO_STAGE);
         }
         None
+    }
+
+    /// A wave-scoped barrier with a threadgroup memory fence,
+    /// `simdgroup_barrier(mem_threadgroup)` (DXIL `dx.op.barrier(4 | 8)`):
+    /// mode 4 is a group (wave) sync, mode 8 the threadgroup memory fence.
+    ///
+    /// The two-slot lowering uses this for an LDS write/read pair the console
+    /// ordered by lockstep: it is legal in every block of a program, unlike the
+    /// threadgroup barrier the halves transport places, because a multi-wave
+    /// group's console waves need not reach a loop the same number of times.
+    pub(super) fn simdgroup_barrier(&mut self) {
+        let mode = self.s.m.i32(4 | 8);
+        let void = self.s.t.void;
+        self.s
+            .op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
     }
 
     /// This lane's console index in its wave, for the slot being lowered: the
@@ -2904,9 +3100,9 @@ mod refusal_tests {
         let text = refusal(&program(&mask_body()), 32);
         assert!(text.contains("several console waves"), "{text}");
 
-        // LDS shared within one console wave, beside a cross-half op.
+        // An LDS byte access is not the proven shape.
         let mut lds = mask_body();
-        lds.extend_from_slice(&DS_READ);
+        lds.extend_from_slice(&[0xD8E8_0000, 0x0300_0002]); // ds_read_u8 v3, v2
         let text = refusal(&program(&lds), 64);
         assert!(text.contains("LDS one console wave64"), "{text}");
 
@@ -3177,43 +3373,58 @@ mod memory_tests {
         assert_eq!(super::tests::calls(&l.dxil, "dx.op.barrier"), 0);
     }
 
-    /// A read of the other slot's dword (the lane 32 away) is a cross-lane
-    /// address the pass cannot derive: it keeps [`LDS`].
+    /// A cross-lane read is exact beside a write the one-wave barrier
+    /// placement separates: the emitter's addresses are each slot's console
+    /// lane, and the wave fence orders the write before the read. One fence.
     #[test]
-    fn a_cross_lane_lds_address_refuses_by_name() {
-        let mut body = V_OTHER_HALF.to_vec();
+    fn a_cross_lane_lds_access_is_admitted_with_a_wave_fence() {
+        let mut body = vec![V_LSHLREV_V2_2_V0];
+        body.extend(DS_WRITE_V2_V1);
+        body.push(S_WAITCNT_LGKM);
+        body.extend(V_OTHER_HALF);
         body.extend(DS_READ_V3_V2);
         body.push(S_WAITCNT_LGKM);
         body.extend(store(3, 0));
-        assert_eq!(refusal(&program(&body), 512), Some(exact(LDS)));
+        let l = lowered(&program(&body), 512).expect("a cross-lane share lowers");
+        assert_eq!(l.wave_size, Some(32), "the host wave is 32 lanes");
+        assert_eq!(l.split_barriers, 1, "one write/read pair, one wave fence");
+        assert_eq!(super::tests::calls(&l.dxil, "dx.op.barrier"), 1);
     }
 
-    /// A broadcast — one dword every lane reads, with no lane term at all —
-    /// keeps [`LDS`]: two lanes reading one dword is not a per-lane layout.
+    /// A broadcast — one dword every lane reads — is exact beside a write when
+    /// the wave fence orders the write before the read: the address is the
+    /// console's same dword in both slots. One fence.
     #[test]
-    fn a_broadcast_lds_address_refuses_by_name() {
-        let mut body = vec![V_MOV_V2_0];
+    fn a_broadcast_lds_access_is_admitted_with_a_wave_fence() {
+        let mut body = vec![V_LSHLREV_V2_2_V0];
+        body.extend(DS_WRITE_V2_V1);
+        body.push(S_WAITCNT_LGKM);
+        body.push(V_MOV_V2_0);
         body.extend(DS_READ_V3_V2);
         body.push(S_WAITCNT_LGKM);
         body.extend(store(3, 0));
-        assert_eq!(refusal(&program(&body), 512), Some(exact(LDS)));
+        let l = lowered(&program(&body), 512).expect("a broadcast read lowers");
+        assert_eq!(l.split_barriers, 1, "the read of the written dword is fenced");
+        assert_eq!(super::tests::calls(&l.dxil, "dx.op.barrier"), 1);
     }
 
     /// One stride, both accesses inside the lane's own window: a write at 0
-    /// and a read at 4 of an 8-byte stride are admitted. A second *stride*
-    /// has no common window, so `LDS` stays.
+    /// and a read at 4 of an 8-byte stride are admitted with no fence. A
+    /// second *stride* is not lane-local, but the wave fence orders the write
+    /// before the read, so it is admitted too.
     #[test]
-    fn two_lds_strides_refuse_by_name() {
+    fn a_second_lds_stride_is_admitted_with_a_wave_fence() {
         let mut body = vec![V_LSHLREV_V2_3_V0];
         body.extend(DS_WRITE_V2_V1);
         body.push(S_WAITCNT_LGKM);
         body.extend(DS_READ_V3_V2_4);
         body.push(S_WAITCNT_LGKM);
         body.extend(store(3, 0));
-        assert_eq!(refusal(&program(&body), 512), None, "one stride, in-window");
+        let l = lowered(&program(&body), 512).expect("one stride, in-window");
+        assert_eq!(l.split_barriers, 0, "a lane's own dword needs no fence");
 
         // The write is at this lane's 8-byte window and the read at a stride
-        // of 32: two windows, so the two-slot proof stops.
+        // of 32: two windows, one write/read pair, so one wave fence.
         let mut body = vec![V_LSHLREV_V2_3_V0];
         body.extend(DS_WRITE_V2_V1);
         body.push(S_WAITCNT_LGKM);
@@ -3221,7 +3432,9 @@ mod memory_tests {
         body.extend(DS_READ_V3_V2);
         body.push(S_WAITCNT_LGKM);
         body.extend(store(3, 0));
-        assert_eq!(refusal(&program(&body), 512), Some(exact(LDS)));
+        let l = lowered(&program(&body), 512).expect("two strides, one fence");
+        assert_eq!(l.split_barriers, 1);
+        assert_eq!(super::tests::calls(&l.dxil, "dx.op.barrier"), 1);
     }
 
     /// A byte LDS access is not the proven shape (the emitter reads and
@@ -3313,6 +3526,65 @@ mod memory_tests {
 
     fn reasons(words: &[u32], lds_bytes: u32) -> Vec<(&'static str, usize)> {
         reason_families(&native(words, 64, lds_bytes))
+    }
+
+    /// The process-global read-family histogram is filled once per refused read
+    /// by the gate's `Memory::of(_, true)`, and a later census
+    /// (`Memory::of(_, false)`) does not count the same refusal again.
+    #[test]
+    fn the_read_family_histogram_counts_each_refusal_once() {
+        let mut body = load(2, 0).to_vec();
+        body.push(S_WAITCNT_LGKM);
+        body.push(0x4A04_0482); // v2 = 2 + v2 (publish the read)
+        body.extend(store(1, 0)); // a write over the read's own dword
+        let n = native(&program(&body), 64, 0);
+        let p = ir::build(&n.code, n.wave64, n.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &n.layout, n.stage, Some(&st)).expect("track");
+        let raised = io::raise(&p, &n).expect("io::raise");
+        let parts = Parts {
+            native: &n,
+            p: &p,
+            st: &st,
+            io: &raised,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+            view_marks: false,
+            atomic_locks: false,
+            atomic_lock_rounds: false,
+            atomic_umax: false,
+            bias_as_gradients: false,
+            narrow_waves: false,
+            host_wave32: true,
+            two_slot: true,
+            bvh_no_hit: false,
+        };
+        let count = |counts: &[(&'static str, u32)]| {
+            counts
+                .iter()
+                .find(|(name, _)| *name == "window-overlaps")
+                .map(|&(_, n)| n)
+                .expect("the family is named")
+        };
+        let before = super::two_slot_read_family_counts();
+        let mem = super::Memory::of(&parts, true);
+        assert!(!mem.loads_ok, "the overlapping write refuses the read");
+        let after = super::two_slot_read_family_counts();
+        assert_eq!(
+            count(&after) - count(&before),
+            1,
+            "one refused read counts once"
+        );
+        let _ = super::Memory::of(&parts, false);
+        let after_census = super::two_slot_read_family_counts();
+        assert_eq!(
+            count(&after_census) - count(&before),
+            1,
+            "a census does not count the same refusal again"
+        );
     }
 
     /// The live diagnostic names each remaining refused-read shape once:

@@ -314,7 +314,7 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use lower::{
     POSITION_CHANNEL_UNSOURCED, POSITION_CHANNEL_UNSTORED, POSITION_W_FILL, PositionRow,
-    PositionSource,
+    PositionSource, two_slot_read_family_counts,
 };
 pub use sampler::StaticSampler;
 pub use stats::{

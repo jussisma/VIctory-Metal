@@ -2559,3 +2559,161 @@ fn a_two_slot_atomic_read_runs_lane_tagged_on_metal() {
         );
     }
 }
+
+// ----- Cycle 65: LDS one console wave shares, two slots ---------------------
+
+/// A console program whose LDS one wave shares: every lane writes its own
+/// lane tag to `4 * lane`, then reads the dword of the console lane 32 away
+/// (the other slot's lane) from `4 * (lane ^ 32)`. Both tags are stored to
+/// the lane's UAV row at offsets 0 and 4. `two_slot_poison_region` makes
+/// halves refuse (a mask read inside a per-lane region), so the two-slot
+/// lowering is what emits this program, with its wave-scoped fence.
+fn two_slot_lds_cross_fixture() -> Vec<u32> {
+    let mut w = PROLOGUE.to_vec();
+    w.push(0x3420_0085); // v_lshlrev_b32 v16, 5, v0 (this lane's UAV row)
+    w.extend(two_slot_poison_region());
+    w.extend([
+        0x7E02_0300, // v_mov_b32 v1, v0 (the lane tag)
+        0x3404_0082, // v_lshlrev_b32 v2, 2, v0 (this lane's LDS dword)
+        0xD834_0000,
+        0x0000_0102, // ds_write_b32 v2, v1
+        S_WAITCNT_LGKM,
+        0x3A08_00A0, // v_xor_b32 v4, 32, v0 (the lane 32 away)
+        0x3408_0882, // v_lshlrev_b32 v4, 2, v4
+        0xD8D8_0000,
+        0x0500_0004, // ds_read_b32 v5, v4
+        S_WAITCNT_LGKM,
+    ]);
+    w.extend(store(0, 0)); // the lane tag
+    w.extend(store(5, 4)); // the lane 32 away's tag
+    w.push(S_ENDPGM);
+    w
+}
+
+/// A console program whose LDS one wave shares by broadcast: every lane
+/// writes its own tag, then every lane reads the dword at address 0 (console
+/// lane 0's tag). The read has no lane term, and its fence orders the write.
+fn two_slot_lds_broadcast_fixture() -> Vec<u32> {
+    let mut w = PROLOGUE.to_vec();
+    w.push(0x3420_0085); // v_lshlrev_b32 v16, 5, v0 (this lane's UAV row)
+    w.extend(two_slot_poison_region());
+    w.extend([
+        0x7E02_0300, // v_mov_b32 v1, v0 (the lane tag)
+        0x3404_0082, // v_lshlrev_b32 v2, 2, v0 (this lane's LDS dword)
+        0xD834_0000,
+        0x0000_0102, // ds_write_b32 v2, v1
+        S_WAITCNT_LGKM,
+        0x7E08_0280, // v_mov_b32 v4, 0 (the broadcast address)
+        0xD8D8_0000,
+        0x0500_0004, // ds_read_b32 v5, v4
+        S_WAITCNT_LGKM,
+    ]);
+    w.extend(store(0, 0)); // the lane tag
+    w.extend(store(5, 4)); // console lane 0's tag
+    w.push(S_ENDPGM);
+    w
+}
+
+/// Lowers an LDS-sharing fixture as two slots, asserts the halves lowering
+/// refuses it and that the emitted program carries the wave fence, converts
+/// and dispatches **32** host threads (64 console lanes), and returns the
+/// lanes' UAV rows.
+fn run_two_slot_lds(words: &[u32], lds_bytes: u32) -> Vec<u32> {
+    let halves = emitted_dxil(
+        words,
+        64,
+        lds_bytes,
+        Options {
+            host_wave32: true,
+            ..Options::default()
+        },
+    );
+    assert!(
+        halves.is_err(),
+        "the LDS fixture must be halves-refused so two slots emits it"
+    );
+    let dxil = emitted_dxil(
+        words,
+        64,
+        lds_bytes,
+        Options {
+            host_wave32: true,
+            wave64_two_slot: true,
+            ..Options::default()
+        },
+    )
+    .expect("the LDS-sharing fixture lowers as two slots");
+    assert!(
+        names(&dxil, "dx.op.barrier"),
+        "the wave-scoped LDS fence is emitted"
+    );
+    println!("c65 lds: emitted {} bytes, converting", dxil.len());
+    let converted = convert(&dxil).expect("IRConverter conversion");
+    dispatch_filled(&converted, 32, 32, 64, None)
+}
+
+/// The CPU guard for the hardware fixtures: each is halves-refused and the
+/// two-slot lowering emits a fence (the wave-scoped `dx.op.barrier`).
+#[test]
+fn two_slot_lds_fixtures_emit_the_wave_fence() {
+    for (name, words) in [
+        ("cross-lane", two_slot_lds_cross_fixture()),
+        ("broadcast", two_slot_lds_broadcast_fixture()),
+    ] {
+        let halves = emitted_dxil(
+            &words,
+            64,
+            256,
+            Options {
+                host_wave32: true,
+                ..Options::default()
+            },
+        );
+        assert!(halves.is_err(), "{name}: halves must refuse the poison");
+        let dxil = emitted_dxil(
+            &words,
+            64,
+            256,
+            Options {
+                host_wave32: true,
+                wave64_two_slot: true,
+                ..Options::default()
+            },
+        )
+        .unwrap_or_else(|e| panic!("{name}: two-slot LDS refused: {e}"));
+        assert!(names(&dxil, "dx.op.barrier"), "{name}: no wave fence");
+    }
+}
+
+/// Cycle 65's hardware proof: all 64 console lanes run one threadgroup of
+/// **32 host threads**; each writes its lane tag to LDS, then reads a dword
+/// another lane wrote. The cross-lane fixture reads the lane 32 away (the
+/// other slot of the same host thread), the broadcast fixture reads console
+/// lane 0. Every lane must see the exact console array.
+#[test]
+#[ignore = "GPU: run with --ignored --test-threads=1"]
+fn a_two_slot_shared_lds_runs_lane_tagged_on_metal() {
+    let _ = converter().expect("IRConverter worker and library");
+
+    let got = run_two_slot_lds(&two_slot_lds_cross_fixture(), 256);
+    let want: Vec<u32> = (0..64u32).flat_map(|l| [l, l ^ 32]).collect();
+    assert_lanes("c65 two-slot LDS cross-lane", &got, &want, 2);
+    for lane in [0u32, 1, 31, 32, 63] {
+        println!(
+            "c65 gpu two-slot LDS cross: lane={lane} tag={} other={}",
+            got[lane as usize * 8],
+            got[lane as usize * 8 + 1]
+        );
+    }
+
+    let got = run_two_slot_lds(&two_slot_lds_broadcast_fixture(), 256);
+    let want: Vec<u32> = (0..64u32).flat_map(|l| [l, 0]).collect();
+    assert_lanes("c65 two-slot LDS broadcast", &got, &want, 2);
+    for lane in [0u32, 1, 31, 32, 63] {
+        println!(
+            "c65 gpu two-slot LDS broadcast: lane={lane} tag={} first={}",
+            got[lane as usize * 8],
+            got[lane as usize * 8 + 1]
+        );
+    }
+}
