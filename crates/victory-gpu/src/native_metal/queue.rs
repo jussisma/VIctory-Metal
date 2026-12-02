@@ -41,7 +41,7 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use victory_metal::wire::{ListIdentity, MAGIC, ReplyStatus, WireError};
 use victory_metal::wire_v3::{CommandV3, SubmissionV3, encode_submission_v3};
@@ -925,6 +925,36 @@ pub fn dispatch_measured_with_root_arguments<S: V3Sink>(
 /// The last submission sequence handed to the host in this session.
 static LAST_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
+/// Bounded wait a guest `ID3D12CommandQueue::Wait` may spend holding its
+/// submission until the shared page proves the waited value.
+///
+/// A queue wait is a real dependency: submitting the work that follows it
+/// while the waited GPU work is unfinished is exactly how a guest buffer is
+/// read after it was overwritten. The wait only blocks when the fence has not
+/// been reached, and it is bounded so a lost completion channel surfaces as a
+/// counted diagnostic instead of an unbounded stall on the submit thread.
+const NATIVE_QUEUE_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Poll interval of a queue wait: a sleep, never a busy spin.
+const NATIVE_QUEUE_WAIT_POLL: Duration = Duration::from_micros(250);
+
+/// Queue waits that had to block until the shared page caught up.
+static NATIVE_QUEUE_WAITS: AtomicU64 = AtomicU64::new(0);
+/// Queue waits that reached [`NATIVE_QUEUE_WAIT_TIMEOUT`] without the value.
+static NATIVE_QUEUE_WAIT_TIMEOUTS: AtomicU64 = AtomicU64::new(0);
+/// Longest observed queue wait, microseconds.
+static NATIVE_QUEUE_WAIT_MICROS_MAX: AtomicU64 = AtomicU64::new(0);
+/// Polls that had to hold a signal because a live session has no shared page.
+static COMPLETION_CHANNEL_ABSENT_POLLS: AtomicU64 = AtomicU64::new(0);
+/// Signals held (across those polls) rather than retired at CPU reply time.
+static COMPLETION_CHANNEL_ABSENT_SIGNALS: AtomicU64 = AtomicU64::new(0);
+/// Set after the first named warning for an absent completion channel.
+static COMPLETION_CHANNEL_ABSENT_WARNED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+/// Successful submissions that polled the shared page before returning, so a
+/// completion observed during the submission retires without waiting for the
+/// title's next fence call.
+static POST_SUBMIT_POLLS: AtomicU64 = AtomicU64::new(0);
+
 /// A fence signal waiting for the host to complete `sequence`.
 #[derive(Debug)]
 struct PendingSignal {
@@ -949,11 +979,14 @@ fn pending_signals() -> std::sync::MutexGuard<'static, Vec<PendingSignal>> {
 /// Records a queue `Signal` and completes it as soon as the host has run the
 /// submission it follows.
 ///
-/// With no shared page the kind 5 transport is synchronous (the reply is
-/// written after the host executed the batch), so the signal completes now.
-/// With a page the value moves only once `completed_fence` has reached the
-/// sequence submitted before the signal: this is the zero-IPC path ADR-019
+/// With a shared page the value moves only once `completed_fence` has reached
+/// the sequence submitted before the signal: this is the zero-IPC path ADR-019
 /// asks for, and `GetCompletedValue` never waits.
+///
+/// With **no** page and a live host the signal stays pending instead: the
+/// kind 5 reply is written after `commit`, not after completion (ADR-017), so
+/// it cannot retire a fence. Only a disconnected session (no host work at all)
+/// completes immediately. See [`poll_native_fence`].
 #[cfg(any(windows, test, target_os = "macos"))]
 pub fn signal_native(fence: crate::object::This, value: u64) {
     let sequence = LAST_SEQUENCE.load(Ordering::Acquire);
@@ -969,13 +1002,23 @@ pub fn signal_native(fence: crate::object::This, value: u64) {
 /// Advances every fence whose host submission has completed.
 ///
 /// One atomic load of the shared page per call; no blocking wait and no IPC.
-/// Without a registered page every pending signal is completed immediately
-/// because the transport reply already followed host execution.
+/// A session with no host at all (the queue is disconnected) completes every
+/// pending signal immediately: no GPU work can still be reading anything.
+///
+/// A **live** session with no shared page is different: since ADR-017 the host
+/// commits without waiting, so its kind 5 reply proves the batch was accepted,
+/// not that the GPU finished it. Retiring a fence on that reply is the early
+/// completion that lets the title overwrite a buffer the GPU still reads, so
+/// every such signal stays pending and the degradation is counted and named
+/// once instead of being silently reported as completion.
 #[cfg(any(windows, test, target_os = "macos"))]
 pub fn poll_native_fence() {
-    let completion = {
+    let (completion, live_sequence) = {
         let queue = native_queue();
-        queue.sink().client_completed_fence()
+        (
+            queue.sink().client_completed_fence(),
+            queue.sink().last_wire_sequence(),
+        )
     };
     let mut pending = pending_signals();
     match completion {
@@ -989,12 +1032,109 @@ pub fn poll_native_fence() {
                 }
             });
         }
+        None if live_sequence.is_some() => {
+            let held = pending.len();
+            if held != 0 {
+                COMPLETION_CHANNEL_ABSENT_POLLS.fetch_add(1, Ordering::Relaxed);
+                COMPLETION_CHANNEL_ABSENT_SIGNALS
+                    .fetch_add(u64::try_from(held).unwrap_or(u64::MAX), Ordering::Relaxed);
+                if !COMPLETION_CHANNEL_ABSENT_WARNED.swap(true, Ordering::Relaxed) {
+                    tracing::error!(
+                        held,
+                        "the live native session has no shared completion page; fence signals \
+                         stay pending because a kind 5 reply is written after commit, not after \
+                         GPU completion"
+                    );
+                }
+            }
+        }
         None => {
             for signal in pending.drain(..) {
                 crate::fence::set(signal.fence as crate::object::This, signal.value);
             }
         }
     }
+}
+
+/// Blocks a guest `ID3D12CommandQueue::Wait` until its value is completed.
+///
+/// `D3D12` requires the work submitted after `Wait(fence, value)` to observe
+/// the waited GPU work. On the native path there is no held-work queue: the
+/// later submission goes straight to the host, and the host executes it in
+/// wire order, which is only correct if the waited work was already submitted
+/// *and completed* before it. This helper is the seam
+/// `crate::queue::wait` uses to preserve that dependency: it polls the shared
+/// completion page (the same one-atomic-load path as `GetCompletedValue`) and
+/// returns as soon as the fence reaches `value`.
+///
+/// Returns `true` when the value was reached. A wait that exceeds
+/// [`NATIVE_QUEUE_WAIT_TIMEOUT`] is counted and logged once and returns
+/// `false`, so a lost completion channel is a named diagnostic rather than an
+/// unbounded stall. The caller is expected to warn (never silently continue)
+/// on `false`.
+#[cfg(any(windows, test, target_os = "macos"))]
+pub fn wait_native(fence: crate::object::This, value: u64) -> bool {
+    if value == 0 || crate::fence::value(fence) >= value {
+        return true;
+    }
+    let started = Instant::now();
+    loop {
+        poll_native_fence();
+        if crate::fence::value(fence) >= value {
+            let micros = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+            NATIVE_QUEUE_WAITS.fetch_add(1, Ordering::Relaxed);
+            NATIVE_QUEUE_WAIT_MICROS_MAX.fetch_max(micros, Ordering::Relaxed);
+            return true;
+        }
+        if started.elapsed() >= NATIVE_QUEUE_WAIT_TIMEOUT {
+            NATIVE_QUEUE_WAIT_TIMEOUTS.fetch_add(1, Ordering::Relaxed);
+            tracing::error!(
+                value,
+                observed = crate::fence::value(fence),
+                timeout_ms = NATIVE_QUEUE_WAIT_TIMEOUT.as_millis(),
+                "a queue wait was not reached by the shared completion page; the guest is \
+                 continuing after a named timeout instead of blocking forever"
+            );
+            return false;
+        }
+        std::thread::sleep(NATIVE_QUEUE_WAIT_POLL);
+    }
+}
+
+/// Queue waits that blocked until the shared page caught up.
+#[cfg(any(windows, test, target_os = "macos"))]
+pub fn native_queue_wait_count() -> u64 {
+    NATIVE_QUEUE_WAITS.load(Ordering::Relaxed)
+}
+
+/// Queue waits that timed out without the waited value.
+#[cfg(any(windows, test, target_os = "macos"))]
+pub fn native_queue_wait_timeout_count() -> u64 {
+    NATIVE_QUEUE_WAIT_TIMEOUTS.load(Ordering::Relaxed)
+}
+
+/// Longest observed queue wait, microseconds.
+#[cfg(any(windows, test, target_os = "macos"))]
+pub fn native_queue_wait_max_micros() -> u64 {
+    NATIVE_QUEUE_WAIT_MICROS_MAX.load(Ordering::Relaxed)
+}
+
+/// Polls that refused to retire a signal on a kind 5 reply alone.
+#[cfg(any(windows, test, target_os = "macos"))]
+pub fn completion_channel_absent_count() -> u64 {
+    COMPLETION_CHANNEL_ABSENT_POLLS.load(Ordering::Relaxed)
+}
+
+/// Signals held (cumulative) because the live session has no shared page.
+#[cfg(any(windows, test, target_os = "macos"))]
+pub fn completion_channel_held_signal_count() -> u64 {
+    COMPLETION_CHANNEL_ABSENT_SIGNALS.load(Ordering::Relaxed)
+}
+
+/// Successful submissions that polled the shared page before returning.
+#[cfg(any(windows, test, target_os = "macos"))]
+pub fn post_submit_poll_count() -> u64 {
+    POST_SUBMIT_POLLS.load(Ordering::Relaxed)
 }
 
 /// The session's native queue. It starts disconnected and connects lazily.
@@ -1037,6 +1177,13 @@ pub fn native_queue_reset() {
     drop(abandoned);
     deferred_batches_reset();
     reset_terminal_counting();
+    NATIVE_QUEUE_WAITS.store(0, Ordering::Relaxed);
+    NATIVE_QUEUE_WAIT_TIMEOUTS.store(0, Ordering::Relaxed);
+    NATIVE_QUEUE_WAIT_MICROS_MAX.store(0, Ordering::Relaxed);
+    COMPLETION_CHANNEL_ABSENT_POLLS.store(0, Ordering::Relaxed);
+    COMPLETION_CHANNEL_ABSENT_SIGNALS.store(0, Ordering::Relaxed);
+    COMPLETION_CHANNEL_ABSENT_WARNED.store(false, Ordering::Relaxed);
+    POST_SUBMIT_POLLS.store(0, Ordering::Relaxed);
     TEXTURE_FORMATS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -3187,6 +3334,13 @@ pub fn submit_recorded_batch_with_root_arguments(
             if fence_sequence != 0 {
                 LAST_SEQUENCE.fetch_max(u64::from(fence_sequence), Ordering::AcqRel);
             }
+            // Retire anything the GPU finished while this batch was in flight.
+            // The queue lock is released above, so this is one atomic load on
+            // the caller's thread, never a wait: a title that waits on the
+            // previous frame's fence sees it move on the next submission even
+            // if it never calls GetCompletedValue.
+            POST_SUBMIT_POLLS.fetch_add(1, Ordering::Relaxed);
+            poll_native_fence();
             if let Some(timing) = timing {
                 // `gpu_us` is 0: the kind 5 reply carries a status only. The
                 // host's completion still advances the shared fence page
@@ -4990,6 +5144,194 @@ mod tests {
         (format!("127.0.0.1:{port}"), handle)
     }
 
+    /// A loopback host that accepts one session and acknowledges the
+    /// authentication **without** a fence page (registration was configured
+    /// but could not map a usable page). It then hands the stream to `serve`.
+    fn no_page_host<F>(ready: mpsc::Sender<()>, serve: F) -> (String, JoinHandle<()>)
+    where
+        F: FnOnce(&mut std::net::TcpStream) + Send + 'static,
+    {
+        let listener =
+            TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).expect("bind loopback");
+        let port = listener.local_addr().expect("listener address").port();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept the guest");
+            stream
+                .set_read_timeout(Some(TEST_TIMEOUT))
+                .expect("server read timeout");
+            let (kind, payload) = read_frame(&mut stream);
+            assert_eq!(kind, KIND_AUTH, "the first frame authenticates");
+            assert_eq!(payload, SECRET);
+            write_frame(&mut stream, KIND_ACK, &[0]);
+            ready.send(()).expect("report ready");
+            serve(&mut stream);
+        });
+        (format!("127.0.0.1:{port}"), handle)
+    }
+
+    /// A live host session with no shared page must not retire a fence on its
+    /// kind 5 reply: since ADR-017 the reply follows `commit`, not GPU
+    /// completion, so retiring there would let the title overwrite a buffer
+    /// the GPU still reads. The degraded channel is counted and named instead.
+    #[test]
+    fn a_live_session_without_a_page_keeps_signals_pending() {
+        let _serial = serialized();
+        native_queue_reset();
+        telemetry::global().reset();
+        let refused_page = test_page("absent-completion-page");
+        // A page file of the wrong length is unusable: registration is
+        // attempted and fails, leaving the live client with no page.
+        std::fs::write(&refused_page, [0u8; 32]).expect("write a refused page");
+        let (ready, ready_rx) = mpsc::channel();
+        let (endpoint, handle) = no_page_host(ready, |stream| {
+            let (kind, payload) = read_frame(stream);
+            assert_eq!(kind, KIND_SUBMISSION_V3);
+            let reply = victory_metal::wire::encode_reply(&victory_metal::wire::Reply {
+                sequence: u32::from_le_bytes([payload[6], payload[7], payload[8], payload[9]]),
+                status: ReplyStatus::Ok,
+            })
+            .expect("reply encodes");
+            write_frame(stream, KIND_SUBMISSION_V3, &reply);
+            let mut byte = [0u8; 1];
+            let _ = stream.read(&mut byte);
+        });
+        let client = WireV3Client::connect_with_fence_page(
+            &endpoint,
+            &SECRET,
+            TEST_TIMEOUT,
+            Some(refused_page.clone()),
+        )
+        .expect("an authenticated client");
+        assert_eq!(
+            client.completed_fence(),
+            None,
+            "an unusable page is genuinely absent"
+        );
+        native_queue_install_client(client);
+        ready_rx.recv_timeout(TEST_TIMEOUT).expect("host ready");
+
+        // One accepted batch numbers the session, so the live sink reports a
+        // wire sequence a fence would wait on.
+        let status = submit_recorded_batch(&[submission(1, 303, 7)], 0)
+            .expect("the host accepts the batch");
+        assert!(matches!(status, NativeDispatch::Native { .. }));
+        assert!(
+            super::LAST_SEQUENCE.load(Ordering::Acquire) >= 1,
+            "the accepted batch must be the sequence the fence waits on"
+        );
+
+        let mut fence = std::ptr::null();
+        assert_eq!(
+            crate::fence::create(
+                std::ptr::null(),
+                0,
+                0,
+                &crate::fence::FENCE_IIDS[0],
+                &mut fence
+            ),
+            S_OK
+        );
+        signal_native(fence, 9);
+        assert_eq!(
+            crate::fence::value(fence),
+            0,
+            "a live session without a page cannot prove GPU completion at reply time"
+        );
+        assert!(
+            completion_channel_absent_count() >= 1,
+            "the absent completion channel must be counted"
+        );
+        assert!(
+            completion_channel_held_signal_count() >= 1,
+            "the pending signal must be counted, not silently skipped"
+        );
+
+        // Teardown drops the pending signal and releases the reference it keeps
+        // (a real session restart completes it explicitly instead).
+        native_queue_reset();
+        assert_eq!(crate::object::refs(fence), 1);
+        drop(handle);
+        let _ = std::fs::remove_file(&refused_page);
+        // SAFETY: the fence is one of ours; drop the test reference.
+        assert_eq!(
+            crate::object::slot::<extern "system" fn(crate::object::This) -> u32>(fence, 0x10)(
+                fence
+            ),
+            0
+        );
+    }
+
+    /// A queue `Wait` blocks until the shared page proves the value, so the
+    /// work submitted after it cannot read a buffer the waited work still owns.
+    #[test]
+    fn a_native_queue_wait_blocks_until_the_page_completes_the_value() {
+        let _serial = serialized();
+        native_queue_reset();
+        telemetry::global().reset();
+        let path = test_page("wait");
+        let (ready, ready_rx) = mpsc::channel();
+        let (endpoint, handle) = page_host(ready, |stream| {
+            let mut byte = [0u8; 1];
+            let _ = stream.read(&mut byte);
+        });
+        let client = WireV3Client::connect_with_fence_page(
+            &endpoint,
+            &SECRET,
+            TEST_TIMEOUT,
+            Some(path.clone()),
+        )
+        .expect("an authenticated client with a page");
+        native_queue_install_client(client);
+        ready_rx.recv_timeout(TEST_TIMEOUT).expect("page registered");
+        super::LAST_SEQUENCE.store(1, Ordering::Release);
+
+        let mut fence = std::ptr::null();
+        assert_eq!(
+            crate::fence::create(
+                std::ptr::null(),
+                0,
+                0,
+                &crate::fence::FENCE_IIDS[0],
+                &mut fence
+            ),
+            S_OK
+        );
+        signal_native(fence, 9);
+
+        // The host completes sequence 1 only after the waiter has started, so
+        // a wait that returned immediately would complete the fence at 0.
+        let host_page = crate::native_metal::fence_page_guest::GuestFencePage::open(&path)
+            .expect("the host's own mapping");
+        let publisher = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            host_page.publish(1);
+        });
+        let started = Instant::now();
+        assert!(
+            wait_native(fence, 9),
+            "the wait must reach the completed value"
+        );
+        assert!(
+            started.elapsed() >= Duration::from_millis(10),
+            "the wait returned before the host completed the value"
+        );
+        assert_eq!(crate::fence::value(fence), 9);
+        assert_eq!(native_queue_wait_count(), 1);
+        assert_eq!(native_queue_wait_timeout_count(), 0);
+        publisher.join().expect("publisher");
+
+        native_queue_reset();
+        drop(handle);
+        let _ = std::fs::remove_file(&path);
+        // SAFETY: the fence is one of ours; drop the test reference.
+        assert_eq!(
+            crate::object::slot::<extern "system" fn(crate::object::This) -> u32>(fence, 0x10)(
+                fence
+            ),
+            0
+        );
+    }
+
     /// `GetCompletedValue` reads the shared page once: a signal stays pending
     /// until the host publishes the submission's sequence, then moves with no
     /// IPC round trip.
@@ -5073,8 +5415,89 @@ mod tests {
         );
     }
 
-    /// With no shared page the synchronous kind 5 reply means the host has
-    /// already run the batch, so a signal completes immediately.
+    /// A signal waits for the sequence recorded at signal time, not for a
+    /// submission another queue sends later. `LAST_SEQUENCE` is global, so a
+    /// later queue only raises the value a signal waits on; it can never retire
+    /// the signal early, and a page value below the recorded sequence keeps it
+    /// pending even when a different queue has submitted since.
+    #[test]
+    fn a_signal_waits_for_its_own_recorded_sequence_not_a_later_queue() {
+        let _serial = serialized();
+        native_queue_reset();
+        telemetry::global().reset();
+        super::LAST_SEQUENCE.store(4, Ordering::Release);
+        let path = test_page("sequence");
+        let (ready, ready_rx) = mpsc::channel();
+        let (endpoint, handle) = page_host(ready, |stream| {
+            let mut byte = [0u8; 1];
+            let _ = stream.read(&mut byte);
+        });
+        let client = WireV3Client::connect_with_fence_page(
+            &endpoint,
+            &SECRET,
+            TEST_TIMEOUT,
+            Some(path.clone()),
+        )
+        .expect("an authenticated client with a page");
+        native_queue_install_client(client);
+        ready_rx.recv_timeout(TEST_TIMEOUT).expect("page registered");
+        // Installation rebases the fence bookkeeping; this session's queue A
+        // had submitted sequence 4 when the signal was recorded.
+        super::LAST_SEQUENCE.store(4, Ordering::Release);
+
+        let mut fence = std::ptr::null();
+        assert_eq!(
+            crate::fence::create(
+                std::ptr::null(),
+                0,
+                0,
+                &crate::fence::FENCE_IIDS[0],
+                &mut fence
+            ),
+            S_OK
+        );
+        signal_native(fence, 11);
+        let host_page = crate::native_metal::fence_page_guest::GuestFencePage::open(&path)
+            .expect("the host's own mapping");
+
+        // Queue A's own work (sequence 4) is not complete yet.
+        host_page.publish(3);
+        poll_native_fence();
+        assert_eq!(crate::fence::value(fence), 0);
+
+        // A later submission on another queue raises the process-wide value;
+        // the pending signal must still wait for what it recorded, not complete
+        // because that other queue's submission was accepted.
+        super::LAST_SEQUENCE.store(9, Ordering::Release);
+        poll_native_fence();
+        assert_eq!(
+            crate::fence::value(fence),
+            0,
+            "a later queue submission retired a signal that recorded sequence 4"
+        );
+
+        host_page.publish(4);
+        poll_native_fence();
+        assert_eq!(
+            crate::fence::value(fence),
+            11,
+            "the recorded sequence completing must retire the signal"
+        );
+
+        native_queue_reset();
+        drop(handle);
+        let _ = std::fs::remove_file(&path);
+        // SAFETY: the fence is one of ours; drop the test reference.
+        assert_eq!(
+            crate::object::slot::<extern "system" fn(crate::object::This) -> u32>(fence, 0x10)(
+                fence
+            ),
+            0
+        );
+    }
+
+    /// With a disconnected queue no host work exists, so every pending signal
+    /// completes immediately.
     #[test]
     fn without_a_page_a_signal_completes_after_the_synchronous_reply() {
         let _serial = serialized();
