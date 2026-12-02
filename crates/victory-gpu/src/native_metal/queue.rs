@@ -48,7 +48,9 @@ use victory_metal::wire_v3::{CommandV3, SubmissionV3, encode_submission_v3};
 
 use crate::backend::GpuBackend;
 #[cfg(any(windows, test, target_os = "macos"))]
-use crate::native_metal::bindings::{self, GuestRange, GuestRangeResolver, ResolveError};
+use crate::native_metal::bindings::{
+    self, GuestMapping, GuestRange, GuestRangeResolver, ResolveError,
+};
 use crate::native_metal::client::{LiveConfig, WireV3Client};
 #[cfg(feature = "diagnostics")]
 use crate::native_metal::present::guard_native_only;
@@ -2792,6 +2794,66 @@ pub(crate) mod created_range_refusals {
     }
 }
 
+/// Why a bound heap's resolved share allocation could not be registered.
+///
+/// Distinct from [`created_range_refusals`]: the resolver proved the heap's
+/// backing here, so the refusal happened at the kind-2 registration seam. The
+/// kind-2 ledger accepts only increasing ids, so an older id (below the
+/// watermark) is refused by name and counted; the watermark is not worked
+/// around.
+#[cfg(any(windows, test, target_os = "macos"))]
+pub(crate) mod heap_registration_refusals {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    use super::BufferRegistrationError;
+
+    /// The ledger's last accepted id is above this allocation's id.
+    pub(crate) const BELOW_KIND2_WATERMARK: usize = 0;
+    /// The id names no share file (or an empty one), so no length exists.
+    pub(crate) const NO_SHARE_BACKING: usize = 1;
+    /// Another named refusal (missing resolver, invalid range, transport).
+    pub(crate) const OTHER: usize = 2;
+
+    /// The static counter names, in the order of the constants above.
+    pub(crate) const NAMES: [&str; 3] = [
+        "below-kind2-watermark",
+        "no-share-backing",
+        "other",
+    ];
+
+    static COUNTS: [AtomicU64; NAMES.len()] = [const { AtomicU64::new(0) }; NAMES.len()];
+
+    /// The class of one heap registration refusal.
+    pub(crate) fn class(error: &BufferRegistrationError) -> usize {
+        match error {
+            BufferRegistrationError::Decreasing { .. } => BELOW_KIND2_WATERMARK,
+            BufferRegistrationError::MissingShareBacking { .. }
+            | BufferRegistrationError::EmptyShareBacking { .. } => NO_SHARE_BACKING,
+            _ => OTHER,
+        }
+    }
+
+    /// Counts one refusal class.
+    pub(crate) fn note(class: usize) {
+        if let Some(count) = COUNTS.get(class) {
+            count.fetch_add(1, Relaxed);
+        }
+    }
+
+    /// The counters, in [`NAMES`] order.
+    pub(crate) fn counts() -> [u64; NAMES.len()] {
+        std::array::from_fn(|index| COUNTS[index].load(Relaxed))
+    }
+
+    /// Zeroes every counter: tests start from a known state.
+    #[cfg(test)]
+    pub(crate) fn reset() {
+        for count in &COUNTS {
+            count.store(0, Relaxed);
+        }
+    }
+}
+
 /// The created-range refusals by class, with zeroes omitted, for the
 /// cumulative command census line.
 ///
@@ -2923,8 +2985,16 @@ pub(crate) mod null_handle_refusals {
 /// table resolves untouched and only renames the refusal of a range this
 /// backend's tables cover (see [`crate::resource::guest_range_branch`]).
 #[cfg(any(windows, test, target_os = "macos"))]
-struct CreatedRangeResolver {
+pub struct CreatedRangeResolver {
     inner: std::sync::Arc<dyn GuestRangeResolver>,
+}
+
+#[cfg(any(windows, test, target_os = "macos"))]
+impl CreatedRangeResolver {
+    /// Wraps `inner`, the provider the process resolver was installed with.
+    pub fn new(inner: std::sync::Arc<dyn GuestRangeResolver>) -> Self {
+        Self { inner }
+    }
 }
 
 #[cfg(any(windows, test, target_os = "macos"))]
@@ -2970,7 +3040,12 @@ impl GuestRangeResolver for CreatedRangeResolver {
     /// failure once with the buffer's own length, and a probe that succeeds
     /// after a gap elsewhere in the resource is not a refusal at all.
     fn resolve_prefix(&self, guest_address: u64) -> Result<GuestRange, ResolveError> {
-        self.inner.resolve(guest_address, 1)
+        // Delegate the probe itself: the inner provider overrides this when
+        // its one-byte resolution would cross a gap the allocation identity
+        // does not (the share provider's page walk). Calling `inner.resolve`
+        // here was the C71B seam that turned a resolvable allocation probe
+        // into a refusal.
+        self.inner.resolve_prefix(guest_address)
     }
 
     fn retain(&self, range: &GuestRange) -> Result<u64, ResolveError> {
@@ -2979,6 +3054,17 @@ impl GuestRangeResolver for CreatedRangeResolver {
 
     fn retire(&self, token: u64) -> Result<(), ResolveError> {
         self.inner.retire(token)
+    }
+
+    /// Every host-visible mapping the inner provider enumerates.
+    ///
+    /// The trait default is empty, so leaving this out made
+    /// [`sync_title_memory_map`] see zero mappings and send
+    /// `TITLE_MAP_NO_MAPPINGS` on every call even when the share provider had
+    /// ranges to send. The wrapper has no mappings of its own; it must not
+    /// hide the inner ones.
+    fn mappings(&self) -> Vec<GuestMapping> {
+        self.inner.mappings()
     }
 }
 
@@ -7027,6 +7113,65 @@ mod tests {
         let (named, counted, overflow, total) = guest_range_refusal_counts();
         assert_eq!((named, counted, overflow, total), (1, 1, 0, 1));
         reset_guest_range_refusals();
+    }
+
+    /// A resolved heap whose kind-2 registration lands below the ledger's
+    /// watermark is its own counted class, never worked around.
+    #[test]
+    fn a_heap_registration_below_the_watermark_is_counted_by_class() {
+        heap_registration_refusals::reset();
+        let cases = [
+            (
+                BufferRegistrationError::Decreasing {
+                    allocation_id: 3,
+                    last_registered: 9,
+                },
+                heap_registration_refusals::BELOW_KIND2_WATERMARK,
+                "below-kind2-watermark",
+            ),
+            (
+                BufferRegistrationError::MissingShareBacking {
+                    allocation_id: 4,
+                    path: "/nonexistent/0000000000000004.bin".to_owned(),
+                },
+                heap_registration_refusals::NO_SHARE_BACKING,
+                "no-share-backing",
+            ),
+            (
+                BufferRegistrationError::EmptyShareBacking {
+                    allocation_id: 5,
+                    path: "/nonexistent/0000000000000005.bin".to_owned(),
+                },
+                heap_registration_refusals::NO_SHARE_BACKING,
+                "no-share-backing",
+            ),
+            (
+                BufferRegistrationError::NoResolver,
+                heap_registration_refusals::OTHER,
+                "other",
+            ),
+        ];
+        for (error, expected, name) in cases {
+            let class = heap_registration_refusals::class(&error);
+            assert_eq!(class, expected, "{error:?}");
+            assert_eq!(heap_registration_refusals::NAMES[class], name);
+            heap_registration_refusals::note(class);
+        }
+        let counts = heap_registration_refusals::counts();
+        assert_eq!(
+            counts[heap_registration_refusals::BELOW_KIND2_WATERMARK], 1,
+            "one below-watermark refusal"
+        );
+        assert_eq!(
+            counts[heap_registration_refusals::NO_SHARE_BACKING], 2,
+            "two missing/empty backing refusals"
+        );
+        assert_eq!(counts[heap_registration_refusals::OTHER], 1);
+        heap_registration_refusals::reset();
+        assert_eq!(
+            heap_registration_refusals::counts(),
+            [0; heap_registration_refusals::NAMES.len()]
+        );
     }
 
     /// The created-range resolver's refusals are counted by class: a
