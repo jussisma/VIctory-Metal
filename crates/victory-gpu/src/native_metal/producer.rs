@@ -1797,6 +1797,17 @@ struct ComputeState {
     /// it is counted as a no-op and never as encoded work: the title's program
     /// did not run and nothing may say it did.
     placeholder: bool,
+    /// Whether `pipeline` was carried from the previous list generation by a
+    /// guest `Reset` rather than bound in this generation.
+    ///
+    /// `D3D12` leaves command-list state undefined after `Reset`; a title that
+    /// reuses one list for hundreds of generations may dispatch on a generation
+    /// where it never binds a compute PSO. The producer carries only the
+    /// compute binding across the reset, and only until the title binds or
+    /// clears compute again. This flag is provenance for the
+    /// `compute_dispatch_carried` counter; it does not change what the
+    /// pipeline is or how much work runs.
+    carried: bool,
     /// Local threads per threadgroup, from the registered pipeline or an
     /// explicit `set_compute_threadgroup_size`.
     local_size: Option<[u32; 3]>,
@@ -1817,6 +1828,19 @@ struct ComputeState {
     emitted_user_data_dwords: u32,
     views: BTreeMap<u16, RootBufferView>,
     tables: BTreeMap<(u16, u16), DescriptorTableV3>,
+}
+
+/// The compute binding a guest `Reset` carries into the next generation.
+///
+/// Only compute state is captured: a reset never carries graphics or mesh
+/// state, so no draw can observe a stale pipeline. A generation with no compute
+/// binding captures nothing, so the carry can never invent one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CarriedCompute {
+    pipeline: u64,
+    placeholder: bool,
+    local_size: Option<[u32; 3]>,
+    local_size_auto: bool,
 }
 
 /// Which parts of [`GraphicsState`] still need a command in the current pass.
@@ -3866,6 +3890,8 @@ impl MetalProducer {
                 self.compute.pipeline_refused = true;
                 self.compute.pipeline_refusal_operation = None;
                 self.compute.placeholder = false;
+                // An explicit refused bind replaces any carried binding.
+                self.compute.carried = false;
                 if self.compute.local_size_auto {
                     self.compute.local_size = None;
                     self.compute.local_size_auto = false;
@@ -3907,6 +3933,8 @@ impl MetalProducer {
         self.compute.pipeline_refused = false;
         self.compute.pipeline_refusal_operation = None;
         self.compute.placeholder = true;
+        // An explicit placeholder bind replaces any carried binding.
+        self.compute.carried = false;
         crate::native_metal::overlap::note_pipeline_bind("compute", pipeline_id);
     }
 
@@ -3920,6 +3948,9 @@ impl MetalProducer {
         self.compute.pipeline_refused = false;
         self.compute.pipeline_refusal_operation = None;
         self.compute.placeholder = false;
+        // `SetPipelineState(NULL)` clears the stage; a later reset has nothing
+        // to carry.
+        self.compute.carried = false;
         if self.compute.local_size_auto {
             self.compute.local_size = None;
             self.compute.local_size_auto = false;
@@ -4781,6 +4812,9 @@ impl MetalProducer {
         self.flush_pending_clears()?;
         self.close_pass_split()?;
         self.begin_compute_dispatch(pipeline_id)?;
+        if self.compute.carried {
+            crate::native_metal::telemetry::note_compute_dispatch_carried(pipeline_id, true);
+        }
         self.note_unbound_dispatch();
         self.push(CommandV3::ExecuteIndirectDispatch(ExecuteIndirectDispatch {
             pipeline_id,
@@ -4897,6 +4931,9 @@ impl MetalProducer {
         self.flush_pending_clears()?;
         self.close_pass_split()?;
         self.begin_compute_dispatch(pipeline_id)?;
+        if self.compute.carried {
+            crate::native_metal::telemetry::note_compute_dispatch_carried(pipeline_id, false);
+        }
         let bindings = self.compute_bindings();
         self.note_unbound_dispatch();
         self.push(CommandV3::Dispatch3d(Dispatch3d {
@@ -5002,6 +5039,8 @@ impl MetalProducer {
         self.compute.pipeline_refused = false;
         self.compute.pipeline_refusal_operation = None;
         self.compute.placeholder = false;
+        // An explicit compute bind replaces any binding carried across reset.
+        self.compute.carried = false;
         crate::native_metal::overlap::note_pipeline_bind("compute", pipeline_id);
         match crate::native_metal::pso::compute_threadgroup_for(pipeline_id) {
             Some(size) => {
@@ -5023,6 +5062,42 @@ impl MetalProducer {
             }
         }
         Ok(())
+    }
+
+    /// The compute binding a `Reset` may carry into the next generation.
+    ///
+    /// `D3D12` leaves command-list state undefined after `Reset`. This snapshot
+    /// is the compatibility decision: only a compute pipeline that was actually
+    /// bound (registered or placeholder) is carried, together with the
+    /// threadgroup size that belongs to it. A generation with no compute
+    /// binding, or one cleared by `SetPipelineState(NULL)`, captures nothing.
+    fn carried_compute(&self) -> Option<CarriedCompute> {
+        let pipeline = self.compute.pipeline?;
+        Some(CarriedCompute {
+            pipeline,
+            placeholder: self.compute.placeholder,
+            local_size: self.compute.local_size,
+            local_size_auto: self.compute.local_size_auto,
+        })
+    }
+
+    /// Applies a compute binding captured by
+    /// [`carried_compute`](Self::carried_compute) to a fresh generation.
+    ///
+    /// The binding is marked carried so dispatches can count and name it. It
+    /// never touches graphics or mesh state, and the next explicit compute bind
+    /// or `SetPipelineState(NULL)` replaces or clears it.
+    fn adopt_carried_compute(&mut self, carried: Option<CarriedCompute>) {
+        let Some(carried) = carried else {
+            return;
+        };
+        self.compute.pipeline = Some(carried.pipeline);
+        self.compute.pipeline_refused = false;
+        self.compute.pipeline_refusal_operation = None;
+        self.compute.placeholder = carried.placeholder;
+        self.compute.local_size = carried.local_size;
+        self.compute.local_size_auto = carried.local_size_auto;
+        self.compute.carried = true;
     }
 
     /// Records `SetGraphicsRootSignature`/`SetComputeRootSignature`.
@@ -6670,6 +6745,14 @@ impl MetalList {
     /// The dropped submissions are still unassigned: `Close` never takes a
     /// sequence, the queue does at enqueue, so a reset before execution cannot
     /// desynchronise the host's ledger.
+    ///
+    /// The **compute** binding carries into the new generation. `D3D12` leaves
+    /// command-list state undefined after `Reset`, and the title reuses one
+    /// list for hundreds of generations, dispatching indirect compute on
+    /// generations where it never binds a compute PSO. Carrying only compute
+    /// (never graphics or mesh state) keeps every draw exactly as it was, and
+    /// the carry ends at the next explicit compute bind or
+    /// `SetPipelineState(NULL)`.
     pub fn reset(&mut self) -> Result<(), ProducerError> {
         if !self.pending.is_empty() {
             tracing::debug!(
@@ -6688,7 +6771,9 @@ impl MetalList {
         self.last_table_binds = [Vec::new(), Vec::new()];
         let generation = self.generation.wrapping_add(1).max(1);
         self.generation = generation;
+        let carried = self.producer.carried_compute();
         self.producer = MetalProducer::new(self.list_id, generation)?;
+        self.producer.adopt_carried_compute(carried);
         Ok(())
     }
 

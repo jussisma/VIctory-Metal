@@ -130,6 +130,23 @@ static COMPUTE_DISPATCH_EMPTY: AtomicU64 = AtomicU64::new(0);
 /// encoded and the title's program did not run; the count exists so a boot can
 /// never mistake them for executed work.
 static COMPUTE_DISPATCH_PLACEHOLDER: AtomicU64 = AtomicU64::new(0);
+/// Dispatches resolved by the compute PSO carried across a guest `Reset`.
+///
+/// `D3D12` leaves command-list state undefined after `Reset`; the title reuses
+/// one list for many generations and issues compute dispatches on generations
+/// where it never binds a compute PSO. The native producer carries the last
+/// compute binding across the reset (never graphics/mesh state), so this
+/// counter names how often that compatibility carry decided a dispatch. It is
+/// provenance for encoded work only: a carried *placeholder* stays a
+/// `compute_dispatch_placeholder` and is never counted here, because no real
+/// work ran. A carried registered PSO is encoded exactly as an explicit bind of
+/// the same id would be.
+static COMPUTE_DISPATCH_CARRIED: AtomicU64 = AtomicU64::new(0);
+/// How many carried-dispatch lines have been logged this session.
+static COMPUTE_DISPATCH_CARRIED_LOGS: AtomicU64 = AtomicU64::new(0);
+
+/// How many "carried pipeline used" lines a session logs before staying quiet.
+const COMPUTE_DISPATCH_CARRIED_LOG_LIMIT: u64 = 8;
 
 /// Fixed words for the per-reason compute-dispatch refusal census.
 ///
@@ -193,6 +210,25 @@ pub fn note_compute_dispatch_placeholder() {
     COMPUTE_DISPATCH_PLACEHOLDER.fetch_add(1, Ordering::Relaxed);
 }
 
+/// Records one dispatch resolved by the compute PSO carried across a `Reset`.
+///
+/// `pipeline_id` is the carried host pipeline id the dispatch names, and
+/// `indirect` says which entry point consumed it. The first
+/// [`COMPUTE_DISPATCH_CARRIED_LOG_LIMIT`] uses log one bounded line naming the
+/// id, so a live boot shows the carry without a line per dispatch.
+pub fn note_compute_dispatch_carried(pipeline_id: u64, indirect: bool) {
+    let used = COMPUTE_DISPATCH_CARRIED.fetch_add(1, Ordering::Relaxed) + 1;
+    let before = COMPUTE_DISPATCH_CARRIED_LOGS.fetch_add(1, Ordering::Relaxed);
+    if before < COMPUTE_DISPATCH_CARRIED_LOG_LIMIT {
+        tracing::info!(
+            pipeline_id,
+            indirect,
+            carried_dispatches = used,
+            "compute dispatch used the PSO carried across a list reset"
+        );
+    }
+}
+
 /// Records one `Dispatch` the producer refused under `reason`, one of
 /// [`dispatch_refusals::NAMES`].
 ///
@@ -241,6 +277,11 @@ pub fn compute_dispatch_empty_count() -> u64 {
 /// `Dispatch` calls addressed to the no-op placeholder.
 pub fn compute_dispatch_placeholder_count() -> u64 {
     COMPUTE_DISPATCH_PLACEHOLDER.load(Ordering::Relaxed)
+}
+
+/// Dispatches resolved by the compute PSO carried across a list `Reset`.
+pub fn compute_dispatch_carried_count() -> u64 {
+    COMPUTE_DISPATCH_CARRIED.load(Ordering::Relaxed)
 }
 
 /// `Draw*` calls the producer refused because no graphics (or mesh) pipeline
@@ -2097,9 +2138,10 @@ impl std::fmt::Display for TelemetrySnapshot {
             f,
             ", compute_dispatch_attempted={attempted} compute_dispatch_encoded={encoded} \
              compute_dispatch_refused={refused} compute_dispatch_empty={} \
-             compute_dispatch_placeholder={} draws_refused={}",
+             compute_dispatch_placeholder={} compute_dispatch_carried={} draws_refused={}",
             compute_dispatch_empty_count(),
             compute_dispatch_placeholder_count(),
+            compute_dispatch_carried_count(),
             draws_refused_count()
         )?;
         write!(

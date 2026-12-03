@@ -9,14 +9,17 @@
 //!   compute segment is its own encoder, so the next indirect dispatch must
 //!   re-state `SetComputePipeline` ahead of `ExecuteIndirectDispatch`; the
 //!   producer must not lose the PSO itself;
-//! * a new list generation (`MetalList::reset`): the producer starts empty, so
-//!   an indirect dispatch with no bind is the named, counted drop
+//! * a new list generation (`MetalList::reset`): D3D12 leaves command-list
+//!   state undefined after `Reset`, so the producer carries only the compute
+//!   binding into the new generation. An indirect dispatch with no bind runs
+//!   with that carried PSO and is counted as `compute_dispatch_carried`; a
+//!   *fresh* list (never bound) still has no PSO and is the named drop
 //!   `ExecuteIndirect(dispatch): no compute pipeline was bound on this list
-//!   generation`. Nothing may be encoded, and no placeholder or empty-dispatch
-//!   counter may move.
+//!   generation`.
 //!
-//! The tests pin both sides so a future change that either loses the bind
-//! across a split or invents a pipeline across a reset fails here.
+//! The tests pin both sides so a future change that loses the bind across a
+//! split or loses/upgrades the carried compute binding across a reset fails
+//! here.
 
 #![cfg(target_os = "macos")]
 
@@ -24,7 +27,8 @@ use victory_gpu::native_metal::producer::{
     DepthTarget, MetalList, MetalProducer, ProducerError, RenderTarget, ResourceId,
 };
 use victory_gpu::native_metal::telemetry::{
-    compute_dispatch_empty_count, compute_dispatch_placeholder_count,
+    compute_dispatch_carried_count, compute_dispatch_empty_count,
+    compute_dispatch_placeholder_count,
 };
 use victory_metal::wire_v3::{
     CommandV3, IndirectArguments, LoadOp, StoreOp, MAX_COMMANDS_V3,
@@ -150,10 +154,13 @@ fn a_compute_bind_survives_a_render_pass_and_a_streamed_split() {
     );
 }
 
-/// A generation with no compute bind is the exact named drop; it is neither a
-/// placeholder nor an empty dispatch, and it encodes no command.
+/// A fresh list with no compute bind is the exact named drop, and a later
+/// `Reset` carries the last compute PSO instead of losing it.
+///
+/// The refusal side is unchanged for a list that never bound compute; the drop
+/// is neither a placeholder nor an empty dispatch and encodes no command.
 #[test]
-fn a_generation_without_a_compute_bind_is_a_named_drop() {
+fn a_fresh_list_without_a_compute_bind_is_a_named_drop_and_reset_carries_the_bind() {
     let mut list = MetalList::new(0xC77_2000).expect("list");
     list.producer_mut()
         .set_compute_threadgroup_size([4, 1, 1])
@@ -161,6 +168,7 @@ fn a_generation_without_a_compute_bind_is_a_named_drop() {
 
     let placeholders_before = compute_dispatch_placeholder_count();
     let empty_before = compute_dispatch_empty_count();
+    let carried_before = compute_dispatch_carried_count();
 
     let error = list
         .producer_mut()
@@ -185,6 +193,11 @@ fn a_generation_without_a_compute_bind_is_a_named_drop() {
         empty_before,
         "the refusal is not an empty dispatch"
     );
+    assert_eq!(
+        compute_dispatch_carried_count(),
+        carried_before,
+        "a fresh list carries nothing"
+    );
 
     // A real bind on the same generation encodes the dispatch.
     bind_compute(list.producer_mut());
@@ -199,27 +212,44 @@ fn a_generation_without_a_compute_bind_is_a_named_drop() {
         )),
         "the encoded dispatch names the bound PSO"
     );
+    assert_eq!(
+        compute_dispatch_carried_count(),
+        carried_before,
+        "an explicit bind on the same generation is not a carried dispatch"
+    );
 
-    // `Reset` starts the next generation empty: the bind does not leak, and the
-    // same call is the same named drop again.
-    list.reset().expect("reset");
+    // `Reset` carries the compute binding: the next generation dispatches with
+    // the same PSO, counted as carried. It is still not a placeholder and not
+    // an empty dispatch.
+    list.reset().expect("reset carries the compute binding");
     list.producer_mut()
         .set_compute_threadgroup_size([4, 1, 1])
         .expect("threadgroup");
-    let error = list
-        .producer_mut()
+    list.producer_mut()
         .execute_indirect_dispatch(arguments())
-        .expect_err("a new generation carries no compute PSO");
-    assert_eq!(error.operation(), Some(NO_PIPELINE_ON_GENERATION));
+        .expect("the carried compute PSO encodes the indirect dispatch");
+    assert!(
+        list.producer().commands().iter().any(|command| matches!(
+            command,
+            CommandV3::ExecuteIndirectDispatch(dispatch)
+                if dispatch.pipeline_id == PIPELINE
+        )),
+        "the carried dispatch names the PSO the list last bound"
+    );
+    assert_eq!(
+        compute_dispatch_carried_count(),
+        carried_before + 1,
+        "the dispatch after reset is counted as carried"
+    );
     assert_eq!(
         compute_dispatch_placeholder_count(),
         placeholders_before,
-        "the generation drop is still not a placeholder dispatch"
+        "the carried dispatch is not a placeholder dispatch"
     );
     assert_eq!(
         compute_dispatch_empty_count(),
         empty_before,
-        "the generation drop is still not an empty dispatch"
+        "the carried dispatch is not an empty dispatch"
     );
 }
 
