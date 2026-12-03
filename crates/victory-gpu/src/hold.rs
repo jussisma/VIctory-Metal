@@ -62,6 +62,125 @@ impl ValueWait {
     }
 }
 
+/// Guest backing tokens held until the host's completion page reaches the
+/// submission that recorded them.
+///
+/// Since ADR-017 the host's version-3 reply is written after `commit`, not
+/// after GPU completion. Anything the guest may recycle once a list has run —
+/// a descriptor table's lease and the resolved buffer/texture pins its record
+/// took — must therefore wait for the shared completion page, not for the
+/// reply. Each batch of tokens is stored behind the sequence of the submission
+/// that recorded it; [`RetainedPins::drain_upto`] hands back only the batches a
+/// contiguous completion value proves retired, in push order.
+///
+/// A batch whose sequence the completion watermark already covers is returned
+/// by [`RetainedPins::push`] directly, so an out-of-order push can never pin a
+/// token the page has already proved safe to release. The queue is a soft bound
+/// and never drops a live token: a stalled completion is a leak to diagnose,
+/// not a use-after-free to introduce.
+#[derive(Debug)]
+pub struct RetainedPins {
+    /// `(sequence, tokens)` in push order.
+    pending: VecDeque<(u64, Vec<u64>)>,
+    /// Highest completion value observed by a drain.
+    completed: u64,
+    /// Most batches held at once, so a stalled completion is measurable.
+    high_watermark: usize,
+    /// Batches whose sequence was already covered when pushed.
+    released_on_push: u64,
+}
+
+impl Default for RetainedPins {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RetainedPins {
+    /// Creates an empty hold.
+    pub const fn new() -> Self {
+        Self {
+            pending: VecDeque::new(),
+            completed: 0,
+            high_watermark: 0,
+            released_on_push: 0,
+        }
+    }
+
+    /// Batches still held.
+    pub fn len(&self) -> usize {
+        self.pending.len()
+    }
+
+    /// True when nothing is held.
+    pub fn is_empty(&self) -> bool {
+        self.pending.is_empty()
+    }
+
+    /// Highest completion value a drain has observed.
+    pub const fn completed(&self) -> u64 {
+        self.completed
+    }
+
+    /// Most batches held at once.
+    pub const fn high_watermark(&self) -> usize {
+        self.high_watermark
+    }
+
+    /// Batches released immediately because their sequence was already covered.
+    pub const fn released_on_push(&self) -> u64 {
+        self.released_on_push
+    }
+
+    /// Holds `tokens` until `sequence` completes.
+    ///
+    /// Returns the tokens to retire now when the completion watermark already
+    /// covers `sequence`; otherwise they are held and the result is empty.
+    pub fn push(&mut self, sequence: u64, tokens: &[u64]) -> Vec<u64> {
+        if tokens.is_empty() {
+            return Vec::new();
+        }
+        if sequence <= self.completed {
+            self.released_on_push = self.released_on_push.saturating_add(1);
+            return tokens.to_vec();
+        }
+        self.pending.push_back((sequence, tokens.to_vec()));
+        self.high_watermark = self.high_watermark.max(self.pending.len());
+        Vec::new()
+    }
+
+    /// Releases every batch whose sequence is `<= completed`, in push order.
+    ///
+    /// A batch behind an incomplete front batch stays held even if its own
+    /// sequence already completed, because release order is what the caller's
+    /// registry observes. The watermark never moves backwards.
+    pub fn drain_upto(&mut self, completed: u64) -> Vec<u64> {
+        self.completed = self.completed.max(completed);
+        let mut released = Vec::new();
+        while let Some((sequence, _)) = self.pending.front() {
+            if *sequence > self.completed {
+                break;
+            }
+            let (_, tokens) = self.pending.pop_front().expect("front exists");
+            released.extend(tokens);
+        }
+        released
+    }
+
+    /// Releases everything and returns it, for a lost session.
+    ///
+    /// A session that ended cannot still read the backing from a live command
+    /// buffer, so the caller retires the returned tokens at once.
+    pub fn clear(&mut self) -> Vec<u64> {
+        self.completed = 0;
+        let mut released = Vec::new();
+        while let Some((_, tokens)) = self.pending.pop_front() {
+            released.extend(tokens);
+        }
+        released
+    }
+}
+
 /// What a queue holds, in its order.
 pub(crate) enum Item<S> {
     /// A list segment and the waits at its start.
@@ -440,5 +559,67 @@ mod tests {
         assert_eq!(forced, [(2, vec![ge(0x100, 1)])]);
         pump(&mut held, &fake);
         assert_eq!(fake.borrow().log, ["q2: stuck"]);
+    }
+
+    /// A batch recorded at sequence 3 stays held until the completion
+    /// watermark reaches 3: a reply that only proves the host committed the
+    /// submission must not release the backing it still reads.
+    #[test]
+    fn retained_pins_wait_for_the_recorded_sequence() {
+        let mut pins = RetainedPins::new();
+        assert!(pins.push(3, &[10, 11]).is_empty());
+        assert_eq!(pins.len(), 1);
+        assert!(pins.drain_upto(2).is_empty(), "2 < 3");
+        assert_eq!(pins.len(), 1);
+        assert_eq!(pins.drain_upto(3), vec![10, 11]);
+        assert!(pins.is_empty());
+        assert_eq!(pins.completed(), 3);
+    }
+
+    /// Batches release in push order: an incomplete front batch holds a later
+    /// batch even when its own sequence is already covered.
+    #[test]
+    fn an_incomplete_front_batch_holds_later_ones() {
+        let mut pins = RetainedPins::new();
+        pins.push(9, &[90]);
+        pins.push(5, &[50]);
+        assert!(pins.drain_upto(8).is_empty());
+        assert_eq!(pins.len(), 2);
+        assert_eq!(pins.drain_upto(9), vec![90, 50]);
+    }
+
+    /// A batch pushed after its sequence was already observed complete is
+    /// returned at once, never pinned behind a future completion.
+    #[test]
+    fn a_late_batch_already_covered_is_released_on_push() {
+        let mut pins = RetainedPins::new();
+        pins.push(4, &[40]);
+        assert_eq!(pins.drain_upto(4), vec![40]);
+        assert_eq!(pins.push(2, &[20]), vec![20]);
+        assert!(pins.is_empty());
+        assert_eq!(pins.released_on_push(), 1);
+    }
+
+    /// An empty batch is never queued and the watermark never moves back.
+    #[test]
+    fn an_empty_batch_and_a_stale_drain_change_nothing() {
+        let mut pins = RetainedPins::new();
+        pins.push(7, &[]);
+        assert!(pins.is_empty());
+        pins.push(7, &[70]);
+        assert_eq!(pins.drain_upto(9), vec![70]);
+        assert!(pins.drain_upto(1).is_empty());
+        assert_eq!(pins.completed(), 9);
+    }
+
+    /// A lost session returns everything it held for immediate retirement.
+    #[test]
+    fn a_lost_session_releases_everything() {
+        let mut pins = RetainedPins::new();
+        pins.push(5, &[50]);
+        pins.push(6, &[60, 61]);
+        assert_eq!(pins.high_watermark(), 2);
+        assert_eq!(pins.clear(), vec![50, 60, 61]);
+        assert!(pins.is_empty());
     }
 }

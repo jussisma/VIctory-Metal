@@ -1167,6 +1167,11 @@ struct AsyncSubmitState {
     pins: HashMap<u64, u64>,
     /// Caller ids released since the last `drain_retired`.
     released: Vec<u64>,
+    /// Highest fence a drain has retired resources for. A completion is
+    /// published only after its fence is covered here, so the page a guest
+    /// reads never signals `complete` while the host still holds that fence's
+    /// staged objects or caller pins.
+    drained_through: u64,
     next_token: u64,
     /// Diagnostics-only fault injection: a stalled completion publication is
     /// never recorded, so the bounded retire backpressure path can be proven
@@ -1192,6 +1197,7 @@ impl AsyncSubmitState {
             staged: HashMap::new(),
             pins: HashMap::new(),
             released: Vec::new(),
+            drained_through: 0,
             next_token: 1,
             stall_publication: false,
             counters: AsyncCounters::default(),
@@ -1269,6 +1275,15 @@ impl AsyncSubmitState {
     /// the headless default. Publishing is `fetch_max`, so no replay or stale
     /// handler can lower a value a guest already read.
     fn publish_completed(&self, value: u64) {
+        // A fence's host-side resources are retired before its value is made
+        // visible: a guest that reacts to completion must never race the host
+        // still holding backing for that fence. Debug builds check the order.
+        debug_assert!(
+            value <= self.drained_through,
+            "completion {value} published before the fence's resources were retired \
+             (drained through {})",
+            self.drained_through
+        );
         match &self.shared_fence {
             Some(mapping) => {
                 mapping.page().publish(value);
@@ -1297,11 +1312,18 @@ impl AsyncSubmitState {
         let fence = self.reserve_fence(sequence);
         self.watermark.push(fence);
         let _ = self.watermark.mark_done(fence);
-        if let Some(advanced) = self.watermark.advance() {
-            self.publish_completed(advanced);
-            self.held.retain(|&held, _| held > advanced);
+        let advanced = self.watermark.advance();
+        if let Some(fence) = advanced {
+            self.held.retain(|&held, _| held > fence);
+            self.contexts.retain(|&held, _| held > fence);
         }
+        // Retire the fence's host-side resources before the guest can observe
+        // it complete: the page is a release signal, so what the host still
+        // holds for that fence must be gone when the value becomes visible.
         self.drain();
+        if let Some(fence) = advanced {
+            self.publish_completed(fence);
+        }
     }
 
     /// Marks `fence` complete and advances the contiguous watermark.
@@ -1323,17 +1345,26 @@ impl AsyncSubmitState {
         } else {
             self.counters.failed += 1;
         }
-        if let Some(advanced) = self.watermark.advance() {
-            self.publish_completed(advanced);
-            self.held.retain(|&fence, _| fence > advanced);
-            self.contexts.retain(|&fence, _| fence > advanced);
+        let advanced = self.watermark.advance();
+        if let Some(fence) = advanced {
+            self.held.retain(|&held, _| held > fence);
+            self.contexts.retain(|&held, _| held > fence);
         }
+        // Retire the fence's host-side resources before the guest can observe
+        // it complete: the completion page is a release signal, so a staged
+        // object or caller pin the fence still holds must be gone when the
+        // published value becomes visible. Publishing first would let a guest
+        // that reacts to the value recycle memory the host has not released.
         self.drain();
+        if let Some(fence) = advanced {
+            self.publish_completed(fence);
+        }
     }
 
     /// Releases every retired token at or below the observed watermark.
     fn drain(&mut self) -> usize {
         let completed = self.watermark.completed();
+        self.drained_through = self.drained_through.max(completed);
         let released = self.retire.drain_upto(completed);
         let count = released.len();
         for token in released {
@@ -31965,6 +31996,29 @@ mod async_pipeline_tests {
         assert!(state.watermark.advance().is_some());
         assert_eq!(state.drain(), 1);
         assert_eq!(state.released, vec![77]);
+        assert!(state.retire.is_empty());
+    }
+
+    /// The fence's host-side resources are retired before its completion value
+    /// is made visible. `publish_completed` debug-asserts this order, so a
+    /// regression that publishes first fails here instead of in a title.
+    #[test]
+    fn a_fence_is_drained_before_its_completion_is_published() {
+        let page = Arc::new(FencePage::new());
+        let mut state = AsyncSubmitState::new(Arc::clone(&page), 3, 64);
+        let fence = state.reserve_fence(1);
+        state.watermark.push(fence);
+        let token = state.stage_caller_pin(42);
+        state
+            .retire
+            .try_push(fence, token)
+            .expect("a fresh queue has room");
+
+        assert_eq!(page.completed(), 0, "nothing is published before the GPU");
+        state.note_completion(fence, true);
+        assert_eq!(state.released, vec![42], "the pin retired at completion");
+        assert_eq!(page.completed(), fence, "then the page advanced");
+        assert_eq!(state.drained_through, fence);
         assert!(state.retire.is_empty());
     }
 

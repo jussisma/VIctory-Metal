@@ -932,6 +932,76 @@ pub fn dispatch_measured_with_root_arguments<S: V3Sink>(
 /// The last submission sequence handed to the host in this session.
 static LAST_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
+/// Guest backing tokens (descriptor-table leases and resolved pins) held until
+/// the host's completion page reaches the submission that recorded them.
+///
+/// The version-3 reply is written after `commit`, not after GPU completion
+/// (ADR-017), so a list that resets or is released as soon as
+/// `ExecuteCommandLists` returns must not retire its backing yet: the page is
+/// the only proof the GPU finished reading it.
+#[cfg(any(windows, test, target_os = "macos"))]
+static RETAINED: std::sync::Mutex<crate::hold::RetainedPins> =
+    std::sync::Mutex::new(crate::hold::RetainedPins::new());
+
+#[cfg(any(windows, test, target_os = "macos"))]
+fn retained() -> std::sync::MutexGuard<'static, crate::hold::RetainedPins> {
+    RETAINED.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+/// Retires guest backing tokens the completion page proved safe.
+///
+/// Leases in the list's retained words are released here, after the completion
+/// that ran the list, so an evicted table's pins go exactly when the last list
+/// naming them is done.
+#[cfg(any(windows, test, target_os = "macos"))]
+fn retire_backing(words: Vec<u64>) {
+    if words.is_empty() {
+        return;
+    }
+    let tokens = crate::native_metal::table_cache::split_retained(words);
+    if let Some(resolver) = crate::native_metal::bindings::resolver() {
+        crate::native_metal::bindings::retire_all(&*resolver, &tokens);
+    }
+}
+
+/// Holds a finished list's retained words until `sequence` completes.
+///
+/// A word batch the page already covers is retired immediately, so a late
+/// reset can never pin backing behind a future completion.
+#[cfg(any(windows, test, target_os = "macos"))]
+pub(crate) fn hold_retained(sequence: u64, words: &[u64]) {
+    if words.is_empty() {
+        return;
+    }
+    let covered = retained().push(sequence, words);
+    retire_backing(covered);
+}
+
+/// [`hold_retained`] behind the newest submission the guest handed the host.
+///
+/// Conservative by construction: the list was recorded and submitted before it
+/// was reset or released, so waiting on the newest global sequence waits at
+/// least as long as waiting on the list's own submission.
+#[cfg(any(windows, test, target_os = "macos"))]
+pub(crate) fn hold_retained_after_last(words: &[u64]) {
+    hold_retained(LAST_SEQUENCE.load(Ordering::Acquire), words);
+}
+
+/// Releases every held batch the completion watermark covers.
+#[cfg(any(windows, test, target_os = "macos"))]
+fn drain_retained(completed: u64) {
+    let words = retained().drain_upto(completed);
+    retire_backing(words);
+}
+
+/// Releases everything held for a session that ended: no live command buffer of
+/// that session can still read the backing.
+#[cfg(any(windows, test, target_os = "macos"))]
+fn release_retained_on_restart() {
+    let words = retained().clear();
+    retire_backing(words);
+}
+
 /// Bounded wait a guest `ID3D12CommandQueue::Wait` may spend holding its
 /// submission until the shared page proves the waited value.
 ///
@@ -1061,39 +1131,51 @@ pub fn poll_native_fence() {
             }
         }
     };
-    let mut pending = pending_signals();
-    match completion {
-        Some(completed) => {
-            pending.retain(|signal| {
-                if signal.sequence <= completed {
+    {
+        let mut pending = pending_signals();
+        match completion {
+            Some(completed) => {
+                pending.retain(|signal| {
+                    if signal.sequence <= completed {
+                        crate::fence::set(signal.fence as crate::object::This, signal.value);
+                        false
+                    } else {
+                        true
+                    }
+                });
+            }
+            None if live_sequence.is_some() => {
+                let held = pending.len();
+                if held != 0 {
+                    COMPLETION_CHANNEL_ABSENT_POLLS.fetch_add(1, Ordering::Relaxed);
+                    COMPLETION_CHANNEL_ABSENT_SIGNALS
+                        .fetch_add(u64::try_from(held).unwrap_or(u64::MAX), Ordering::Relaxed);
+                    if !COMPLETION_CHANNEL_ABSENT_WARNED.swap(true, Ordering::Relaxed) {
+                        tracing::error!(
+                            held,
+                            "the live native session has no shared completion page; fence signals \
+                             stay pending because a kind 5 reply is written after commit, not after \
+                             GPU completion"
+                        );
+                    }
+                }
+            }
+            None => {
+                for signal in pending.drain(..) {
                     crate::fence::set(signal.fence as crate::object::This, signal.value);
-                    false
-                } else {
-                    true
-                }
-            });
-        }
-        None if live_sequence.is_some() => {
-            let held = pending.len();
-            if held != 0 {
-                COMPLETION_CHANNEL_ABSENT_POLLS.fetch_add(1, Ordering::Relaxed);
-                COMPLETION_CHANNEL_ABSENT_SIGNALS
-                    .fetch_add(u64::try_from(held).unwrap_or(u64::MAX), Ordering::Relaxed);
-                if !COMPLETION_CHANNEL_ABSENT_WARNED.swap(true, Ordering::Relaxed) {
-                    tracing::error!(
-                        held,
-                        "the live native session has no shared completion page; fence signals \
-                         stay pending because a kind 5 reply is written after commit, not after \
-                         GPU completion"
-                    );
                 }
             }
         }
-        None => {
-            for signal in pending.drain(..) {
-                crate::fence::set(signal.fence as crate::object::This, signal.value);
-            }
-        }
+    }
+    // The retained-pin lock is taken after the signal lock (and the signalling
+    // above releases nothing here), so no completion callback can wait on a
+    // list's backing bookkeeping while a signal is being retired.
+    match completion {
+        Some(completed) => drain_retained(completed),
+        // A live session with no page proved nothing: keep the backing held.
+        None if live_sequence.is_some() => {}
+        // No host at all (or a session that ended): nothing can still read it.
+        None => release_retained_on_restart(),
     }
 }
 
@@ -1402,6 +1484,7 @@ pub fn native_queue_reset() {
     LAST_SEQUENCE.store(0, Ordering::Release);
     let abandoned = std::mem::take(&mut *pending_signals());
     drop(abandoned);
+    release_retained_on_restart();
     deferred_batches_reset();
     reset_terminal_counting();
     NATIVE_QUEUE_WAITS.store(0, Ordering::Relaxed);
@@ -1442,6 +1525,10 @@ pub(crate) fn note_session_restarted(epoch: u64) {
             }
             released
         };
+        // The old session's command buffers can never complete the new page;
+        // releasing its backing here is the only leak-free choice, and nothing
+        // of the old session can still read it.
+        release_retained_on_restart();
         deferred_batches_reset();
         reset_terminal_counting();
         if released != 0 {
@@ -5914,6 +6001,106 @@ mod tests {
             ),
             0
         );
+    }
+
+    /// A resolver that records every retired token, for the held-backing test.
+    struct RecordingResolver {
+        retired: Mutex<Vec<u64>>,
+    }
+
+    impl RecordingResolver {
+        fn new() -> Self {
+            Self {
+                retired: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn retired(&self) -> Vec<u64> {
+            self.retired
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .clone()
+        }
+    }
+
+    impl GuestRangeResolver for RecordingResolver {
+        fn resolve(&self, address: u64, len: u64) -> Result<GuestRange, ResolveError> {
+            Err(ResolveError::Unmapped { address, len })
+        }
+
+        fn retain(&self, _range: &GuestRange) -> Result<u64, ResolveError> {
+            Ok(1)
+        }
+
+        fn retire(&self, token: u64) -> Result<(), ResolveError> {
+            self.retired
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .push(token);
+            Ok(())
+        }
+    }
+
+    /// The guest-backed pins a finished list holds are not retired when the
+    /// list is reset: since ADR-017 the kind 5 reply follows `commit`, not GPU
+    /// completion, so only the shared page proves the submission retired.
+    /// Before the hold queue existed this test's token was retired immediately
+    /// at the reply, freeing backing a committed command buffer still reads.
+    #[test]
+    fn guest_backing_is_held_until_the_page_completes_the_submission() {
+        let _serial = serialized();
+        native_queue_reset();
+        telemetry::global().reset();
+        let path = test_page("retained");
+        let (ready, ready_rx) = mpsc::channel();
+        let (endpoint, handle) = page_host(ready, |stream| {
+            let mut byte = [0u8; 1];
+            let _ = stream.read(&mut byte);
+        });
+        let client = WireV3Client::connect_with_fence_page(
+            &endpoint,
+            &SECRET,
+            TEST_TIMEOUT,
+            Some(path.clone()),
+        )
+        .expect("an authenticated client with a page");
+        native_queue_install_client(client);
+        ready_rx.recv_timeout(TEST_TIMEOUT).expect("page registered");
+
+        let recorder = Arc::new(RecordingResolver::new());
+        bindings::set_resolver_arc(recorder.clone());
+
+        // The list was recorded for submission 4; the host has already replied
+        // `Ok`, but its completion has not been observed.
+        hold_retained(4, &[0x1000]);
+        poll_native_fence();
+        assert!(
+            recorder.retired().is_empty(),
+            "the backing was released before the completion page proved the submission"
+        );
+
+        let host_page = crate::native_metal::fence_page_guest::GuestFencePage::open(&path)
+            .expect("the host's own mapping");
+        host_page.publish(3);
+        poll_native_fence();
+        assert!(
+            recorder.retired().is_empty(),
+            "a page value below the recorded sequence must keep the backing held"
+        );
+
+        host_page.publish(4);
+        poll_native_fence();
+        assert_eq!(
+            recorder.retired(),
+            vec![0x1000],
+            "the recorded sequence completing retires the backing exactly once"
+        );
+        assert_eq!(retained().len(), 0, "the hold queue drained");
+
+        let _ = bindings::clear_resolver();
+        native_queue_reset();
+        drop(handle);
+        let _ = std::fs::remove_file(&path);
     }
 
     /// A signal waits for the sequence recorded at signal time, not for a
