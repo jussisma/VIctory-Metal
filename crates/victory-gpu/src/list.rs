@@ -3245,23 +3245,21 @@ fn publish_translated_table_entries(
     });
 }
 
-/// The descriptor a root table already bound for the buffer whose first byte
-/// is `handle`, when a later entry of that same table reads exactly there.
+/// The descriptor a root table already bound for the buffer whose bytes cover
+/// `handle`, when a later entry of that same table reads there.
 ///
 /// A title may place a root table's first descriptor immediately before the
-/// constant buffer it names (its per-draw block), so the table's next entry
-/// is read at `handle + stride`, the buffer's own first byte. Those bytes are
-/// record data, not a descriptor: decoding them as an RDNA 2 buffer names an
-/// address outside the resource heap (the guest read of `record + 0x80`
-/// faulted as "reserved, never committed"). When the slot is the start of a
-/// buffer the same root table already enumerated, that bound descriptor *is*
-/// the one the program names — the console program's second descriptor is the
-/// per-draw constant block it wrote there — so return its kind and range
-/// instead of reading the block's first record as a descriptor. Any other
-/// slot is not this case and stays the caller's named gap; this never invents
-/// a descriptor from data bytes.
-#[cfg(any(windows, test))]
-fn bound_buffer_at(
+/// constant buffer it names (its per-draw block), so the table's next entry is
+/// read at `handle + stride`, a byte inside the block. Those bytes are record
+/// data, not a descriptor: decoding them as an RDNA 2 buffer can name the view
+/// registry page itself. When the slot lies inside a buffer the same root table
+/// already enumerated, that bound descriptor *is* the block the program names —
+/// the console program reads the per-draw constant block it wrote there — so
+/// return its kind and range instead of reading the block's bytes as a
+/// descriptor. A slot outside every bound buffer is not this case and stays the
+/// caller's named gap; this never invents a descriptor from data bytes.
+#[cfg(any(windows, test, target_os = "macos"))]
+pub fn bound_buffer_at(
     entries: &[crate::native_metal::bindings::DescriptorEntry],
     kind: victory_metal::wire_v3::DescriptorKind,
     handle: u64,
@@ -3271,7 +3269,11 @@ fn bound_buffer_at(
 )> {
     use crate::native_metal::bindings::DescriptorEntry;
     entries.iter().find_map(|entry| match entry {
-        DescriptorEntry::Buffer(binding) if binding.address == handle && binding.len != 0 => {
+        DescriptorEntry::Buffer(binding)
+            if binding.len != 0
+                && handle >= binding.address
+                && handle - binding.address < binding.len =>
+        {
             Some((kind, *binding))
         }
         _ => None,
@@ -3287,14 +3289,20 @@ pub type NamedTableEntry = (u16, u64);
 ///
 /// A console program may read a table entry past the run the guest enumerated:
 /// the indexed vector-glyph program reads entry 1 at byte `0x20` although the
-/// title committed one 32-byte descriptor. That slot can be the first byte of
-/// the per-draw constant block the same table bound, so reading it naively
-/// decodes record data as an RDNA 2 descriptor. This rule binds the committed
+/// title committed one 32-byte descriptor. That slot can lie inside the
+/// per-draw constant block the same table bound, so reading it naively decodes
+/// record data as an RDNA 2 descriptor. This rule binds the committed
 /// descriptor record at the named slot only when its own name proves it points
 /// into guest memory (`target_resolves`); otherwise it keeps the descriptor the
-/// table already bound for a buffer starting at that handle (`reuse`), and
+/// table already bound for a buffer covering that handle (`reuse`), and
 /// otherwise leaves the slot exactly as the committed bytes describe it. It
 /// never invents a descriptor from data bytes.
+///
+/// A committed record whose named range lands in the slot's own 4 KiB page is
+/// the view-registry page itself (a record's storage or a page table), not a
+/// resource view: its bytes are record data. The block `reuse` already bound
+/// for that slot wins there, while a record naming another page keeps the c77
+/// priority. Raw descriptors and ordinary buffer addresses are untouched.
 ///
 /// The reach is bounded twice: only `named` indices at or beyond `run_len` are
 /// inspected, and an index outside the active descriptor heap is skipped. No
@@ -3351,14 +3359,34 @@ where
             &committed,
             DescriptorSlot::Live(..) | DescriptorSlot::Texture(..) | DescriptorSlot::Sampler(_)
         ) && target_resolves(&committed);
+        // The buffer the same root table already bound at/around this slot.
+        let reused = match reuse(handle) {
+            Some((kind, binding)) if binding.address != 0 && binding.len != 0 => {
+                Some((kind, binding))
+            }
+            _ => None,
+        };
+        // A "record" whose named range lands in the slot's own 4 KiB page is
+        // the view registry page itself (the record's storage or a page table),
+        // not a resource view: its bytes are record data. The constant block
+        // the same table already bound for this slot is the one the program
+        // reads. A record naming a different page is a real committed
+        // descriptor and keeps its existing priority (the c74/c77 shape).
+        let record_names_own_page = match &committed {
+            DescriptorSlot::Live(_, binding) => (binding.address >> 12) == (handle >> 12),
+            _ => false,
+        };
         let slot = if is_record {
-            committed
-        } else {
-            match reuse(handle) {
-                Some((kind, binding)) if binding.address != 0 && binding.len != 0 => {
+            match reused {
+                Some((kind, binding)) if record_names_own_page => {
                     DescriptorSlot::Live(kind, binding)
                 }
                 _ => committed,
+            }
+        } else {
+            match reused {
+                Some((kind, binding)) => DescriptorSlot::Live(kind, binding),
+                None => committed,
             }
         };
         resolved.push((index, slot));
@@ -3429,9 +3457,27 @@ pub(crate) fn publish_translated_tables_locked(
             .map(|(heap, samplers)| (*samplers, heap.stride));
         let slot = if heaps.is_none() || bound.is_some() {
             // A tagged live record is the guest's own object; it is
-            // authoritative exactly as before.
+            // authoritative exactly as before — except when the range it names
+            // is its own page (the view registry page), which is record data,
+            // not the constant block the program reads. There the block this
+            // root table already bound for the slot is the one it names.
             if crate::descriptor::tagged(handle) {
-                read_descriptor_slot(bound, handle).slot
+                let committed = read_descriptor_slot(bound, handle).slot;
+                let stage = match domain {
+                    crate::native_metal::producer::RootSignatureStage::Graphics => 0,
+                    crate::native_metal::producer::RootSignatureStage::Compute => 1,
+                };
+                let reused = list
+                    .last_table_bind(stage, root)
+                    .and_then(|bind| bound_buffer_at(&bind.entries, bind.kind, handle));
+                match (committed, reused) {
+                    (DescriptorSlot::Live(_, named), Some((kind, block)))
+                        if (named.address >> 12) == (handle >> 12) =>
+                    {
+                        DescriptorSlot::Live(kind, block)
+                    }
+                    (committed, _) => committed,
+                }
             } else {
                 // The one index this requirement names, and nothing else: a
                 // slot that decodes to a record whose target is guest memory
@@ -3478,8 +3524,10 @@ pub(crate) fn publish_translated_tables_locked(
             };
             let fresh = {
                 let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-                if seen.len() >= 32
-                    || seen.iter().any(|(r, i, _)| *r == root && *i == index)
+                if seen.len() >= 512
+                    || seen
+                        .iter()
+                        .any(|(r, i, t)| *r == root && *i == index && *t == token)
                 {
                     false
                 } else {
@@ -3549,6 +3597,20 @@ pub(crate) fn publish_translated_tables_locked(
                             line.push_str(&format!(" rec{record}=[{}]", dwords.join(",")));
                         }
                     }
+                    // The projection window the translated text programs read
+                    // (`+0x160`): the dwords are the block's own bytes when the
+                    // binding names a constant block, and a view record when it
+                    // names a registry page.
+                    if read_address != 0 && view.len >= 0x1a0 {
+                        let at = read_address + 0x160;
+                        // SAFETY: the block spans `+0x1a0` by the length check.
+                        let bytes = unsafe { std::slice::from_raw_parts(at as *const u8, 64) };
+                        let dwords: Vec<String> = bytes
+                            .chunks_exact(4)
+                            .map(|w| format!("{:#010x}", u32::from_le_bytes([w[0], w[1], w[2], w[3]])))
+                            .collect();
+                        line.push_str(&format!(" proj=[{}]", dwords.join(",")));
+                    }
                 }
                 eprintln!("{line}");
             }
@@ -3597,6 +3659,33 @@ pub(crate) fn publish_translated_tables_locked(
             }
         };
         let (table, tokens) = resolved.into_parts();
+        // Diagnostic: the exact wire binding each named entry publishes. Off
+        // by default, bounded, no payload beyond the binding identity.
+        #[cfg(all(windows, feature = "diagnostics"))]
+        if std::env::var_os("VICTORY_METAL_HEAP_AUDIT").is_some() {
+            use std::sync::Mutex;
+            static SEEN: Mutex<Vec<(u16, u16, u64)>> = Mutex::new(Vec::new());
+            let fresh = {
+                let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+                if seen.len() >= 512 || seen.iter().any(|&(r, i, h)| r == root && i == index && h == handle) {
+                    false
+                } else {
+                    seen.push((root, index, handle));
+                    true
+                }
+            };
+            if fresh {
+                for (i, entry) in table.bindings.iter().enumerate() {
+                    if let Some(buffer) = entry.as_buffer() {
+                        eprintln!(
+                            "c39b1024 wire root={root} index={index} entry={i} \
+                             alloc={} gen={} offset={:#x} length={:#x}",
+                            buffer.allocation_id, buffer.generation, buffer.offset, buffer.length,
+                        );
+                    }
+                }
+            }
+        }
         if let Err(error) = bindings::require_registered_handles(
             &table,
             queue::texture_registered,
@@ -8235,9 +8324,9 @@ mod tests {
     };
     use tracing::{Event, Metadata, Subscriber, span};
 
-    /// Cycle 74: a table read that starts a buffer the same root table already
-    /// bound resolves to that bound descriptor, never to the record bytes at
-    /// the slot (which decoded to an address outside the resource heap).
+    /// Cycle 74/81: a table read that starts or lies inside a buffer the same
+    /// root table already bound resolves to that bound descriptor, never to the
+    /// record bytes at the slot (which can decode to the view registry page).
     #[test]
     fn a_table_slot_that_starts_a_bound_buffer_reuses_that_descriptor() {
         use crate::native_metal::bindings::{DescriptorEntry, GuestBinding};
@@ -8255,8 +8344,18 @@ mod tests {
         );
         assert_eq!(
             bound_buffer_at(&entries, DescriptorKind::Cbv, 0x2020),
+            Some((DescriptorKind::Cbv, block)),
+            "a slot inside the bound block reads the block the program names"
+        );
+        assert_eq!(
+            bound_buffer_at(&entries, DescriptorKind::Cbv, 0x2600),
             None,
-            "only the block's start aliases entry 1; a slot inside it is not reused"
+            "a slot past the block's end is not inside it"
+        );
+        assert_eq!(
+            bound_buffer_at(&entries, DescriptorKind::Cbv, 0x1fff),
+            None,
+            "a slot before the block's start is not inside it"
         );
         let textures = [DescriptorEntry::Texture(7)];
         assert_eq!(

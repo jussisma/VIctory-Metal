@@ -2680,9 +2680,20 @@ impl MetalProducer {
                 // below would drop. Off by default, bounded.
                 #[cfg(all(windows, feature = "diagnostics"))]
                 if std::env::var_os("VICTORY_METAL_HEAP_AUDIT").is_some() {
-                    use std::sync::atomic::{AtomicU32, Ordering};
-                    static LINES: AtomicU32 = AtomicU32::new(0);
-                    if LINES.fetch_add(1, Ordering::Relaxed) < 32 {
+                    use std::sync::Mutex;
+                    static SEEN: Mutex<Vec<(u16, u64)>> = Mutex::new(Vec::new());
+                    let fresh = {
+                        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+                        if seen.len() >= 256
+                            || seen.iter().any(|&(r, d)| r == root && d == byte_offset)
+                        {
+                            false
+                        } else {
+                            seen.push((root, byte_offset));
+                            true
+                        }
+                    };
+                    if fresh {
                         eprintln!(
                             "c39b1024 request root={root} table_slot={slot} dwords={dwords} \
                              byte_offset={byte_offset} stride={stride} index={index} \
