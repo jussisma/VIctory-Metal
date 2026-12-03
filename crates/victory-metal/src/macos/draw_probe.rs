@@ -1032,6 +1032,494 @@ pub fn reset() {
         .clear();
 }
 
+// ---------------------------------------------------------------------------
+// Cycle 78: bounded, opt-in byte capture of one vector-glyph draw.
+//
+// The published probe is numeric only. The capture is the one place that keeps
+// guest bytes, and it is deliberately separate from the published object:
+//
+// * off unless `VICTORY_METAL_GLYPH_PROBE` is set;
+// * at most [`MAX_GLYPH_CAPTURES`] draws, deduplicated per pipeline (an
+//   explicit pipeline arm may take several draws of that one pipeline);
+// * at most [`GLYPH_TABLE_BYTES`] per descriptor table and
+//   [`GLYPH_BUFFER_BYTES`] per buffer, with [`GLYPH_CAPTURE_BYTE_CAP`] for one
+//   capture;
+// * written under `VICTORY_METAL_GLYPH_DUMP_DIR` (default `$TMPDIR`), refused
+//   when that directory is inside a git repository;
+// * the log line names the path, the byte count, the pipeline and the draw,
+//   never a byte value.
+//
+// The caller supplies bytes it already copied through the existing
+// `copy_readable_bytes` window; this module only decides, bounds and formats.
+
+/// Environment variable that arms the capture: `auto` or a decimal pipeline id.
+pub const GLYPH_PROBE_ENV: &str = "VICTORY_METAL_GLYPH_PROBE";
+/// Environment variable naming the capture output directory.
+pub const GLYPH_DUMP_DIR_ENV: &str = "VICTORY_METAL_GLYPH_DUMP_DIR";
+/// Hard cap on captured draws.
+pub const MAX_GLYPH_CAPTURES: usize = 4;
+/// Descriptor bytes captured per bound table (the live table window).
+pub const GLYPH_TABLE_BYTES: usize = 0x80;
+/// Bytes captured from the start of each bound vertex buffer at the draw offset.
+pub const GLYPH_BUFFER_BYTES: usize = 256;
+/// Bytes captured from the index buffer.
+pub const GLYPH_INDEX_BYTES: usize = 512;
+/// Bytes captured from a bound table buffer entry (the per-draw block window).
+pub const GLYPH_CONSTANT_BYTES: usize = 256;
+/// Total bytes one capture may write (before hex expansion and headers).
+pub const GLYPH_CAPTURE_BYTE_CAP: usize = 64 * 1024;
+/// `auto` selects a draw whose decoded position extent exceeds this magnitude.
+///
+/// The live record transform can move a vertex far outside the clip volume; a
+/// sane draw keeps every decoded component within a few units.
+pub const GLYPH_AUTO_POSITION_BOUND: f32 = 4.0;
+
+/// How the capture was armed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GlyphProbeArm {
+    /// The environment variable is absent or empty.
+    Off,
+    /// Capture the first qualifying draw of each pipeline.
+    Auto,
+    /// Capture draws of this pipeline id.
+    Pipeline(u64),
+}
+
+/// Parses one `VICTORY_METAL_GLYPH_PROBE` value.
+///
+/// Pure so the accepted spellings are testable without touching the process
+/// environment. Anything that is not `auto` or a non-zero decimal id is `Off`:
+/// a malformed arm must not silently start writing guest bytes.
+pub fn glyph_probe_arm_from(value: Option<&str>) -> GlyphProbeArm {
+    let Some(value) = value else {
+        return GlyphProbeArm::Off;
+    };
+    let value = value.trim();
+    if value.is_empty() {
+        return GlyphProbeArm::Off;
+    }
+    if value.eq_ignore_ascii_case("auto") {
+        return GlyphProbeArm::Auto;
+    }
+    match value.parse::<u64>() {
+        Ok(id) if id != 0 => GlyphProbeArm::Pipeline(id),
+        _ => GlyphProbeArm::Off,
+    }
+}
+
+fn arm_cache() -> &'static Mutex<Option<GlyphProbeArm>> {
+    static CACHE: Mutex<Option<GlyphProbeArm>> = Mutex::new(None);
+    &CACHE
+}
+
+/// The arm this process was started with (parsed once).
+pub fn glyph_probe_arm() -> GlyphProbeArm {
+    let mut cache = arm_cache().lock().unwrap_or_else(|error| error.into_inner());
+    if let Some(arm) = *cache {
+        return arm;
+    }
+    let arm = glyph_probe_arm_from(std::env::var(GLYPH_PROBE_ENV).ok().as_deref());
+    *cache = Some(arm);
+    arm
+}
+
+/// Whether any glyph capture is armed. A cheap gate for the encode path.
+pub fn glyph_probe_armed() -> bool {
+    glyph_probe_arm() != GlyphProbeArm::Off
+}
+
+#[derive(Default)]
+struct GlyphCaptureState {
+    captured: usize,
+    pipelines: Vec<u64>,
+}
+
+fn capture_state() -> &'static Mutex<GlyphCaptureState> {
+    static STATE: Mutex<GlyphCaptureState> = Mutex::new(GlyphCaptureState {
+        captured: 0,
+        pipelines: Vec::new(),
+    });
+    &STATE
+}
+
+/// Whether one draw's decoded extent is the "far right" shape `auto` looks for.
+///
+/// `bounds` is the probe's own decode of the position attribute; `overrun` says
+/// the draw reaches past the byte length the guest declared for its bound view.
+/// Both are measured values; a draw that is merely full-screen is not selected
+/// unless its extent actually leaves the sane bound.
+pub fn glyph_auto_selects(bounds: Option<VertexBounds>, overrun: bool) -> bool {
+    if overrun {
+        return true;
+    }
+    let Some(bounds) = bounds else {
+        return false;
+    };
+    let finite = bounds
+        .min
+        .iter()
+        .chain(bounds.max.iter())
+        .all(|value| value.is_finite());
+    if !finite {
+        return true;
+    }
+    let out_of_bound = bounds
+        .min
+        .iter()
+        .chain(bounds.max.iter())
+        .any(|value| value.abs() > GLYPH_AUTO_POSITION_BOUND);
+    let wide = (bounds.max[0] - bounds.min[0]).abs() > GLYPH_AUTO_POSITION_BOUND;
+    out_of_bound || wide
+}
+
+/// Reserves a capture slot for one draw, or returns `None`.
+///
+/// `auto` takes the first qualifying draw of a pipeline, at most one per
+/// pipeline. An explicit pipeline arm takes the first [`MAX_GLYPH_CAPTURES`]
+/// draws of that pipeline, because the operator named the pipeline that must be
+/// documented. The returned value is the capture ordinal, used in the file name
+/// and the one-line summary.
+pub fn select_glyph_capture(
+    pipeline_id: u64,
+    bounds: Option<VertexBounds>,
+    overrun: bool,
+) -> Option<u32> {
+    let arm = glyph_probe_arm();
+    let wants = match arm {
+        GlyphProbeArm::Off => false,
+        GlyphProbeArm::Auto => glyph_auto_selects(bounds, overrun),
+        GlyphProbeArm::Pipeline(id) => id == pipeline_id,
+    };
+    if !wants || pipeline_id == 0 {
+        return None;
+    }
+    let mut state = capture_state()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if state.captured >= MAX_GLYPH_CAPTURES {
+        return None;
+    }
+    if arm == GlyphProbeArm::Auto && state.pipelines.contains(&pipeline_id) {
+        return None;
+    }
+    let ordinal = u32::try_from(state.captured).ok()?;
+    state.captured += 1;
+    if !state.pipelines.contains(&pipeline_id) {
+        state.pipelines.push(pipeline_id);
+    }
+    Some(ordinal)
+}
+
+/// One bound descriptor heap window.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GlyphCaptureTable {
+    /// Numeric label, e.g. `heap-cbv-srv-uav` or `table-ff00`.
+    pub label: String,
+    /// Guest GPU address of descriptor 0 (or the table base).
+    pub base: u64,
+    /// Descriptor stride.
+    pub stride: u32,
+    /// Descriptor count.
+    pub count: u32,
+    /// Bounded descriptor bytes.
+    pub bytes: Vec<u8>,
+}
+
+/// One bound buffer window.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GlyphCaptureBuffer {
+    /// Numeric label, e.g. `vb-slot3` or `index`.
+    pub label: String,
+    /// Buffer/scene slot, `0` when the label has no slot.
+    pub slot: u32,
+    /// Byte offset the draw bound.
+    pub offset: u64,
+    /// Wire stride, `0` when the binding carries none.
+    pub stride: u32,
+    /// Wire length the guest declared.
+    pub length: u64,
+    /// Bounded bytes at `offset`.
+    pub bytes: Vec<u8>,
+}
+
+/// One vertex-layout row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GlyphCaptureLayoutSlot {
+    /// Metal vertex buffer index.
+    pub buffer_index: u32,
+    /// Installed stride, `0` for a dynamic slot.
+    pub stride: u32,
+    /// `per_vertex` or `per_instance`.
+    pub step: &'static str,
+    /// Attributes routed through this slot.
+    pub attributes: Vec<GlyphCaptureAttribute>,
+}
+
+/// One vertex attribute of the captured pipeline.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GlyphCaptureAttribute {
+    /// `[[attribute(index)]]`.
+    pub index: u32,
+    /// Metal vertex buffer index.
+    pub buffer_index: u32,
+    /// Byte offset inside the vertex.
+    pub offset: u32,
+    /// Fixed `MTLVertexFormat` word.
+    pub format: usize,
+    /// Component count.
+    pub components: u8,
+}
+
+/// Everything one armed draw writes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GlyphCapture {
+    /// Wire pipeline id.
+    pub pipeline_id: u64,
+    /// Capture ordinal (0-based).
+    pub draw_index: u32,
+    /// Whether the draw was indexed.
+    pub indexed: bool,
+    /// Wire topology word.
+    pub topology: &'static str,
+    /// Submitted vertices or indices.
+    pub vertex_count: u32,
+    /// Submitted instances.
+    pub instance_count: u32,
+    /// `start_vertex` / `start_index`.
+    pub first_vertex: u32,
+    /// `start_instance`.
+    pub start_instance: u32,
+    /// Indexed `base_vertex`.
+    pub base_vertex: i32,
+    /// Index element word, when indexed.
+    pub index_type: Option<&'static str>,
+    /// Byte offset of index zero.
+    pub index_offset: u64,
+    /// Viewport, when set.
+    pub viewport: Option<[f64; 6]>,
+    /// Scissor, when set.
+    pub scissor: Option<[u32; 4]>,
+    /// The probe's decoded position extent.
+    pub vertex_bounds: Option<VertexBounds>,
+    /// The probe's bounded per-attribute extents.
+    pub attributes: Vec<AttributeExtents>,
+    /// The pipeline's vertex layout.
+    pub layout: Vec<GlyphCaptureLayoutSlot>,
+    /// Descriptor heap windows.
+    pub tables: Vec<GlyphCaptureTable>,
+    /// Vertex and constant buffer windows.
+    pub buffers: Vec<GlyphCaptureBuffer>,
+    /// The index buffer window.
+    pub index: Option<GlyphCaptureBuffer>,
+}
+
+fn hex_bytes(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push(char::from(DIGITS[usize::from(byte >> 4)]));
+        out.push(char::from(DIGITS[usize::from(byte & 0x0f)]));
+    }
+    out
+}
+
+/// Whether `dir` (or an ancestor) is a git work tree/crate repository.
+///
+/// The default `$TMPDIR` is outside every repository, so the check only fires
+/// when a caller points the capture at a checkout by mistake. Guest bytes must
+/// never land in tracked source.
+fn inside_repository(dir: &std::path::Path) -> bool {
+    let mut current = if dir.is_absolute() {
+        dir.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(dir))
+            .unwrap_or_else(|_| dir.to_path_buf())
+    };
+    loop {
+        if current.join(".git").exists() {
+            return true;
+        }
+        match current.parent() {
+            Some(parent) => current = parent.to_path_buf(),
+            None => return false,
+        }
+    }
+}
+
+/// Writes one capture under the configured directory and logs one summary line.
+///
+/// Returns the capture directory when it was written. The directory is refused
+/// when it lies inside a repository; no guest byte is ever logged.
+pub fn write_glyph_capture(capture: &GlyphCapture) -> Option<std::path::PathBuf> {
+    let root = std::env::var_os(GLYPH_DUMP_DIR_ENV)
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    if inside_repository(&root) {
+        tracing::warn!(
+            target: "victory_metal::glyph_capture",
+            dir = %root.display(),
+            "glyph capture refused: the dump directory is inside a repository"
+        );
+        return None;
+    }
+    let name = format!(
+        "glyph-capture-{:02}-p{}-draw{}",
+        capture.draw_index, capture.pipeline_id, capture.draw_index
+    );
+    let dir = root.join(name);
+    if let Err(error) = std::fs::create_dir_all(&dir) {
+        tracing::warn!(
+            target: "victory_metal::glyph_capture",
+            path = %dir.display(),
+            %error,
+            "glyph capture directory could not be created"
+        );
+        return None;
+    }
+
+    let mut written = 0usize;
+    let mut total = 0usize;
+    let mut write = |file: &str, body: String| {
+        let bytes = body.len();
+        if written + bytes > GLYPH_CAPTURE_BYTE_CAP {
+            return;
+        }
+        if std::fs::write(dir.join(file), body).is_ok() {
+            written += bytes;
+            total += bytes;
+        }
+    };
+
+    let mut meta = String::new();
+    meta.push_str(&format!("pipeline={}\n", capture.pipeline_id));
+    meta.push_str(&format!("capture={}\n", capture.draw_index));
+    meta.push_str(&format!("indexed={}\n", capture.indexed));
+    meta.push_str(&format!("topology={}\n", capture.topology));
+    meta.push_str(&format!("vertex_count={}\n", capture.vertex_count));
+    meta.push_str(&format!("instance_count={}\n", capture.instance_count));
+    meta.push_str(&format!("first_vertex={}\n", capture.first_vertex));
+    meta.push_str(&format!("start_instance={}\n", capture.start_instance));
+    meta.push_str(&format!("base_vertex={}\n", capture.base_vertex));
+    meta.push_str(&format!(
+        "index_type={}\n",
+        capture.index_type.unwrap_or("none")
+    ));
+    meta.push_str(&format!("index_offset={}\n", capture.index_offset));
+    match capture.viewport {
+        Some(viewport) => meta.push_str(&format!(
+            "viewport={},{},{},{},{},{}\n",
+            viewport[0], viewport[1], viewport[2], viewport[3], viewport[4], viewport[5]
+        )),
+        None => meta.push_str("viewport=none\n"),
+    }
+    match capture.scissor {
+        Some(scissor) => meta.push_str(&format!(
+            "scissor={},{},{},{}\n",
+            scissor[0], scissor[1], scissor[2], scissor[3]
+        )),
+        None => meta.push_str("scissor=none\n"),
+    }
+    match capture.vertex_bounds {
+        Some(bounds) => meta.push_str(&format!(
+            "vertex_bounds_min={},{},{}\nvertex_bounds_max={},{},{}\nvertex_bounds_vertices={}\n",
+            bounds.min[0], bounds.min[1], bounds.min[2], bounds.max[0], bounds.max[1],
+            bounds.max[2], bounds.vertices
+        )),
+        None => meta.push_str("vertex_bounds=none\n"),
+    }
+    meta.push_str("attributes:\n");
+    for attribute in &capture.attributes {
+        meta.push_str(&format!(
+            "  attribute={} components={} finite={} vertices={} min={},{},{},{} max={},{},{},{}\n",
+            attribute.attribute,
+            attribute.components,
+            attribute.finite,
+            attribute.vertices,
+            attribute.min[0],
+            attribute.min[1],
+            attribute.min[2],
+            attribute.min[3],
+            attribute.max[0],
+            attribute.max[1],
+            attribute.max[2],
+            attribute.max[3]
+        ));
+    }
+    meta.push_str("layout:\n");
+    for slot in &capture.layout {
+        meta.push_str(&format!(
+            "  slot={} stride={} step={}\n",
+            slot.buffer_index, slot.stride, slot.step
+        ));
+        for attribute in &slot.attributes {
+            meta.push_str(&format!(
+                "    attribute={} offset={} format={} components={}\n",
+                attribute.index, attribute.offset, attribute.format, attribute.components
+            ));
+        }
+    }
+    write("meta.txt", meta);
+
+    for table in &capture.tables {
+        let body = format!(
+            "# label={} base=0x{:x} stride={} count={} bytes={}\n{}\n",
+            table.label,
+            table.base,
+            table.stride,
+            table.count,
+            table.bytes.len(),
+            hex_bytes(&table.bytes)
+        );
+        write(&format!("{}.hex", table.label), body);
+    }
+    for buffer in &capture.buffers {
+        let body = format!(
+            "# label={} slot={} offset={} stride={} length={} bytes={}\n{}\n",
+            buffer.label,
+            buffer.slot,
+            buffer.offset,
+            buffer.stride,
+            buffer.length,
+            buffer.bytes.len(),
+            hex_bytes(&buffer.bytes)
+        );
+        write(&format!("{}.hex", buffer.label), body);
+    }
+    if let Some(index) = &capture.index {
+        let body = format!(
+            "# label=index offset={} bytes={}\n{}\n",
+            index.offset,
+            index.bytes.len(),
+            hex_bytes(&index.bytes)
+        );
+        write("index.hex", body);
+    }
+
+    tracing::info!(
+        target: "victory_metal::glyph_capture",
+        path = %dir.display(),
+        bytes = total,
+        pipeline = capture.pipeline_id,
+        draw = capture.draw_index,
+        tables = capture.tables.len(),
+        buffers = capture.buffers.len(),
+        "glyph capture written"
+    );
+    Some(dir)
+}
+
+/// Clears the capture arm cache and the captured-draw ledger (test-only).
+#[doc(hidden)]
+pub fn reset_glyph_capture() {
+    *arm_cache()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()) = None;
+    *capture_state()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()) = GlyphCaptureState::default();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1584,5 +2072,219 @@ mod tests {
         assert!(json.contains("\"cull_back_draws\":2,\"cull_front_draws\":0,\"cull_none_draws\":1"), "{json}");
         // The last draw's state is the one published.
         assert!(json.contains("\"cull_mode\":\"none\""), "{json}");
+    }
+
+    fn env_guard() -> std::sync::MutexGuard<'static, ()> {
+        static ENV: Mutex<()> = Mutex::new(());
+        ENV.lock().unwrap_or_else(|error| error.into_inner())
+    }
+
+    #[test]
+    fn the_glyph_arm_accepts_only_auto_or_a_positive_id() {
+        assert_eq!(glyph_probe_arm_from(None), GlyphProbeArm::Off);
+        assert_eq!(glyph_probe_arm_from(Some("")), GlyphProbeArm::Off);
+        assert_eq!(glyph_probe_arm_from(Some("  ")), GlyphProbeArm::Off);
+        assert_eq!(glyph_probe_arm_from(Some("auto")), GlyphProbeArm::Auto);
+        assert_eq!(glyph_probe_arm_from(Some("AUTO")), GlyphProbeArm::Auto);
+        assert_eq!(glyph_probe_arm_from(Some("8757")), GlyphProbeArm::Pipeline(8757));
+        assert_eq!(glyph_probe_arm_from(Some("0")), GlyphProbeArm::Off);
+        assert_eq!(glyph_probe_arm_from(Some("-3")), GlyphProbeArm::Off);
+        assert_eq!(glyph_probe_arm_from(Some("nope")), GlyphProbeArm::Off);
+    }
+
+    #[test]
+    fn auto_selects_only_an_out_of_bound_or_overrunning_draw() {
+        let sane = VertexBounds {
+            min: [-1.0, -1.0, 0.0],
+            max: [1.0, 1.0, 0.0],
+            vertices: 4,
+        };
+        assert!(!glyph_auto_selects(Some(sane), false));
+        assert!(!glyph_auto_selects(None, false));
+        assert!(glyph_auto_selects(None, true), "an overrun view is selected");
+        let far_right = VertexBounds {
+            min: [-1.0, -1.0, 0.0],
+            max: [1280.0, 1.0, 0.0],
+            vertices: 4,
+        };
+        assert!(glyph_auto_selects(Some(far_right), false));
+        let wide = VertexBounds {
+            min: [-8.0, -1.0, 0.0],
+            max: [8.0, 1.0, 0.0],
+            vertices: 4,
+        };
+        assert!(glyph_auto_selects(Some(wide), false), "a wide extent is selected");
+        let non_finite = VertexBounds {
+            min: [f32::NAN, -1.0, 0.0],
+            max: [1.0, 1.0, 0.0],
+            vertices: 4,
+        };
+        assert!(glyph_auto_selects(Some(non_finite), false));
+    }
+
+    #[test]
+    fn captures_are_bounded_and_deduplicated_per_pipeline() {
+        let _guard = env_guard();
+        reset_glyph_capture();
+        // SAFETY: the test holds the process-wide environment guard and runs on
+        // the single test thread the suite is configured with.
+        unsafe {
+            std::env::set_var(GLYPH_PROBE_ENV, "auto");
+        }
+        let bounds = VertexBounds {
+            min: [-1.0, -1.0, 0.0],
+            max: [1024.0, 1.0, 0.0],
+            vertices: 4,
+        };
+        assert_eq!(select_glyph_capture(10, Some(bounds), false), Some(0));
+        assert_eq!(
+            select_glyph_capture(10, Some(bounds), false),
+            None,
+            "auto takes one draw per pipeline"
+        );
+        assert_eq!(select_glyph_capture(11, Some(bounds), false), Some(1));
+        assert_eq!(select_glyph_capture(12, Some(bounds), false), Some(2));
+        assert_eq!(select_glyph_capture(13, Some(bounds), false), Some(3));
+        assert_eq!(
+            select_glyph_capture(14, Some(bounds), false),
+            None,
+            "the total is capped at MAX_GLYPH_CAPTURES"
+        );
+        // A draw that does not qualify is never reserved.
+        reset_glyph_capture();
+        let sane = VertexBounds {
+            min: [-1.0, -1.0, 0.0],
+            max: [1.0, 1.0, 0.0],
+            vertices: 4,
+        };
+        assert_eq!(select_glyph_capture(10, Some(sane), false), None);
+        // An explicit pipeline arm takes its own draws, not another pipeline's.
+        unsafe {
+            std::env::set_var(GLYPH_PROBE_ENV, "77");
+        }
+        reset_glyph_capture();
+        assert_eq!(select_glyph_capture(77, None, false), Some(0));
+        assert_eq!(select_glyph_capture(78, None, false), None);
+        unsafe {
+            std::env::remove_var(GLYPH_PROBE_ENV);
+        }
+        reset_glyph_capture();
+    }
+
+    #[test]
+    fn a_glyph_capture_writes_bounded_hex_outside_the_repository() {
+        let _guard = env_guard();
+        reset_glyph_capture();
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos());
+        let root = std::env::temp_dir().join(format!("victory-c78-glyph-{stamp}"));
+        std::fs::create_dir_all(&root).expect("create capture root");
+        // SAFETY: the test holds the environment guard.
+        unsafe {
+            std::env::set_var(GLYPH_DUMP_DIR_ENV, &root);
+        }
+        let capture = GlyphCapture {
+            pipeline_id: 8757,
+            draw_index: 0,
+            indexed: true,
+            topology: "triangle_list",
+            vertex_count: 6,
+            instance_count: 1,
+            first_vertex: 0,
+            start_instance: 0,
+            base_vertex: 0,
+            index_type: Some("uint16"),
+            index_offset: 0,
+            viewport: Some([0.0, 0.0, 1280.0, 752.0, 0.0, 1.0]),
+            scissor: Some([0, 0, 1280, 752]),
+            vertex_bounds: Some(VertexBounds {
+                min: [0.0, 0.0, 0.0],
+                max: [1280.0, 1.0, 0.0],
+                vertices: 4,
+            }),
+            attributes: vec![AttributeExtents {
+                attribute: 0,
+                components: 2,
+                min: [0.0, 0.0, 0.0, 0.0],
+                max: [1280.0, 1.0, 0.0, 0.0],
+                finite: true,
+                vertices: 4,
+            }],
+            layout: vec![GlyphCaptureLayoutSlot {
+                buffer_index: 3,
+                stride: 12,
+                step: "per_vertex",
+                attributes: vec![GlyphCaptureAttribute {
+                    index: 0,
+                    buffer_index: 3,
+                    offset: 4,
+                    format: 16,
+                    components: 2,
+                }],
+            }],
+            tables: vec![GlyphCaptureTable {
+                label: "heap-cbv-srv-uav".to_string(),
+                base: 0x101b_79e0,
+                stride: 32,
+                count: 8,
+                bytes: vec![0xAB; GLYPH_TABLE_BYTES],
+            }],
+            buffers: vec![GlyphCaptureBuffer {
+                label: "vb-slot3".to_string(),
+                slot: 3,
+                offset: 0,
+                stride: 12,
+                length: 48,
+                bytes: vec![0xCD; GLYPH_BUFFER_BYTES],
+            }],
+            index: Some(GlyphCaptureBuffer {
+                label: "index".to_string(),
+                slot: 0,
+                offset: 0,
+                stride: 0,
+                length: 12,
+                bytes: vec![0, 0, 1, 0, 2, 0],
+            }),
+        };
+        let dir = write_glyph_capture(&capture).expect("capture writes");
+        assert!(dir.starts_with(&root), "{dir:?}");
+        let meta = std::fs::read_to_string(dir.join("meta.txt")).expect("meta");
+        assert!(meta.contains("pipeline=8757"), "{meta}");
+        assert!(meta.contains("topology=triangle_list"), "{meta}");
+        assert!(meta.contains("stride=12"), "{meta}");
+        let table = std::fs::read_to_string(dir.join("heap-cbv-srv-uav.hex")).expect("table");
+        assert!(table.contains("# label=heap-cbv-srv-uav"), "{table}");
+        assert!(table.contains(&"ab".repeat(GLYPH_TABLE_BYTES)), "the bounded table window");
+        let buffer = std::fs::read_to_string(dir.join("vb-slot3.hex")).expect("buffer");
+        assert!(buffer.contains(&"cd".repeat(GLYPH_BUFFER_BYTES)), "the bounded buffer window");
+        // Every written byte count stays inside the hard cap.
+        let mut total = 0u64;
+        for entry in std::fs::read_dir(&dir).expect("list") {
+            let entry = entry.expect("entry");
+            total += entry.metadata().expect("metadata").len();
+        }
+        assert!(
+            total as usize <= GLYPH_CAPTURE_BYTE_CAP,
+            "capture bytes {total} exceed the cap"
+        );
+
+        // A directory inside the repository is refused, never written.
+        let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(std::path::Path::parent)
+            .expect("workspace root");
+        unsafe {
+            std::env::set_var(GLYPH_DUMP_DIR_ENV, repo_root.join("target/c78-refused"));
+        }
+        assert!(
+            write_glyph_capture(&capture).is_none(),
+            "a repository directory is refused"
+        );
+        unsafe {
+            std::env::remove_var(GLYPH_DUMP_DIR_ENV);
+        }
+        reset_glyph_capture();
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
