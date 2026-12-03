@@ -463,7 +463,7 @@ extern "system" fn timestamp_frequency(_: This, out: *mut u64) -> HRESULT {
 const TIMESTAMP_FREQUENCY: u64 = 100_000_000;
 
 /// What a list's bottom-of-pipe write stores when the list has run.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Written {
     Value(u64),
     /// The GPU clock: [`TIMESTAMP_FREQUENCY`] ticks per second since the

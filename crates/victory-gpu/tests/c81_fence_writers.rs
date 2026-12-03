@@ -35,6 +35,7 @@ use victory_gpu::native_metal::queue::{
     test_support,
 };
 use victory_metal::fence_page::FencePageMapping;
+use victory_metal::wire::ListIdentity;
 use victory_metal::wire_v3::{CommandV3, Present, SubmissionV3};
 
 const SECRET: [u8; 32] = [0x81; 32];
@@ -176,6 +177,22 @@ fn submission() -> SubmissionV3 {
     SubmissionV3 {
         sequence: 0,
         list: None,
+        commands: vec![CommandV3::Present(Present {
+            surface_id: 7,
+            sync_interval: 0,
+        })],
+    }
+}
+
+/// A submission that names `list_id`, so the queue can attach that list's
+/// staged bottom-of-pipe writes to its wire sequence.
+fn list_submission(list_id: u64) -> SubmissionV3 {
+    SubmissionV3 {
+        sequence: 0,
+        list: Some(ListIdentity {
+            list_id,
+            list_generation: 1,
+        }),
         commands: vec![CommandV3::Present(Present {
             surface_id: 7,
             sync_interval: 0,
@@ -411,5 +428,124 @@ fn the_watcher_retires_a_signal_with_no_further_fence_call() {
         "the completion watcher must retire a parked signal without another fence call"
     );
     test_support::fence_release(fence);
+    native_queue_reset();
+}
+
+/// A `Write32BitValueBottomOfPipe` recorded by a native list must not store at
+/// record time. It lands once, and only after the shared page proves the wire
+/// sequence of the submission the list was executed as.
+#[test]
+fn a_bottom_of_pipe_write_waits_for_the_page_and_lands_exactly_once() {
+    let _serial = serialized();
+    native_queue_reset();
+    let page = TempPage::new("writer");
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let host = FakeHost::spawn(ready_tx);
+    native_queue_install_client(host.connect(page.path()));
+    ready_rx.recv_timeout(TEST_TIMEOUT).expect("host ready");
+
+    let list_id = 0xC81_5701;
+    let mut word = 0u32;
+    let target = std::ptr::from_mut(&mut word) as u64;
+    assert!(test_support::defer_write(list_id, target, 0x1234_5678, 4));
+    assert_eq!(
+        word, 0,
+        "recording the write must not store into guest memory"
+    );
+
+    let submitted = submit_recorded_batch(&[list_submission(list_id)], 0)
+        .expect("the host accepts the list");
+    assert!(matches!(
+        submitted,
+        victory_gpu::native_metal::queue::NativeDispatch::Native { .. }
+    ));
+    assert_eq!(test_support::last_sequence(), 1);
+    assert_eq!(
+        word, 0,
+        "the host accepted the list at commit; the page has not proved it retired"
+    );
+
+    assert!(test_support::publish_page(page.path(), 1));
+    poll_native_fence();
+    assert_eq!(
+        word, 0x1234_5678,
+        "the write lands when the page reaches the list's wire sequence"
+    );
+
+    // A second poll proves the same completion but must not replay the write.
+    word = 0;
+    poll_native_fence();
+    assert_eq!(word, 0, "a proved sequence's write must not be applied twice");
+    native_queue_reset();
+}
+
+/// A list reset or released before `ExecuteCommandLists` never ran, so its
+/// bottom-of-pipe write must not touch the word even after a later submission
+/// completes.
+#[test]
+fn a_bottom_of_pipe_write_discarded_before_submission_never_lands() {
+    let _serial = serialized();
+    native_queue_reset();
+    let page = TempPage::new("writer-reset");
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let host = FakeHost::spawn(ready_tx);
+    native_queue_install_client(host.connect(page.path()));
+    ready_rx.recv_timeout(TEST_TIMEOUT).expect("host ready");
+
+    let list_id = 0xC81_5702;
+    let mut word = 0u32;
+    let target = std::ptr::from_mut(&mut word) as u64;
+    assert!(test_support::defer_write(list_id, target, 0xDEAD_BEEF, 4));
+    test_support::discard_write(list_id);
+    assert!(!test_support::armed_writes());
+
+    submit_recorded_batch(&[list_submission(list_id)], 0).expect("the host accepts the list");
+    assert!(test_support::publish_page(page.path(), 1));
+    poll_native_fence();
+    assert_eq!(
+        word, 0,
+        "a recording dropped before execution has no write to apply"
+    );
+    native_queue_reset();
+}
+
+/// Writes of separate lists follow their own submission sequences: a page
+/// that reached only the first list leaves the second's word untouched.
+#[test]
+fn bottom_of_pipe_writes_follow_submission_order() {
+    let _serial = serialized();
+    native_queue_reset();
+    let page = TempPage::new("writer-order");
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let host = FakeHost::spawn(ready_tx);
+    native_queue_install_client(host.connect(page.path()));
+    ready_rx.recv_timeout(TEST_TIMEOUT).expect("host ready");
+
+    let first_id = 0xC81_5703;
+    let second_id = 0xC81_5704;
+    let mut first = 0u32;
+    let mut second = 0u32;
+    let first_target = std::ptr::from_mut(&mut first) as u64;
+    let second_target = std::ptr::from_mut(&mut second) as u64;
+
+    assert!(test_support::defer_write(first_id, first_target, 0x1111, 4));
+    submit_recorded_batch(&[list_submission(first_id)], 0).expect("the first list is accepted");
+    assert_eq!(test_support::last_sequence(), 1);
+
+    assert!(test_support::defer_write(second_id, second_target, 0x2222, 4));
+    submit_recorded_batch(&[list_submission(second_id)], 0).expect("the second list is accepted");
+    assert_eq!(test_support::last_sequence(), 2);
+
+    assert!(test_support::publish_page(page.path(), 1));
+    poll_native_fence();
+    assert_eq!(first, 0x1111, "the first list's write follows sequence 1");
+    assert_eq!(
+        second, 0,
+        "the second list's write must not land on the first list's completion"
+    );
+
+    assert!(test_support::publish_page(page.path(), 2));
+    poll_native_fence();
+    assert_eq!(second, 0x2222, "the second write follows sequence 2");
     native_queue_reset();
 }
