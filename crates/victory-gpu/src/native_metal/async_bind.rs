@@ -142,7 +142,7 @@ fn lookup(token: u64) -> Option<Arc<PendingBind>> {
 /// What [`resolve_submission`] did to one submission's commands.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Resolved {
-    /// Pipeline selections whose token was replaced by a host id.
+    /// Pipeline references whose token was replaced by a host id.
     pub replaced: usize,
     /// Distinct tokens this submission had to wait for (not yet settled).
     pub waited: usize,
@@ -154,32 +154,34 @@ pub struct Resolved {
     pub wait_us: u64,
 }
 
-/// Whether any graphics pipeline selection in `commands` is a pending token.
+/// Whether any graphics or mesh pipeline reference in `commands` is a pending token.
 pub fn names_token(commands: &[CommandV3]) -> bool {
     commands
         .iter()
-        .any(|command| selection(command).is_some_and(is_token))
+        .any(|command| pipeline_reference(command).is_some_and(is_token))
 }
 
 /// The graphics or mesh pipeline a command names, if it names one.
-fn selection(command: &CommandV3) -> Option<u64> {
+fn pipeline_reference(command: &CommandV3) -> Option<u64> {
     match command {
         CommandV3::SetGraphicsPipeline(pipeline) | CommandV3::SetMeshPipeline(pipeline) => {
             Some(pipeline.pipeline_id)
         }
         CommandV3::SetPipeline(pipeline) => Some(pipeline.pipeline_id),
+        CommandV3::DispatchMesh(dispatch) => Some(dispatch.pipeline_id),
         CommandV3::ExecuteIndirectDispatchMesh(dispatch) => Some(dispatch.pipeline_id),
         _ => None,
     }
 }
 
 /// The pipeline id field of a command that names one, for replacement.
-fn selection_mut(command: &mut CommandV3) -> Option<&mut u64> {
+fn pipeline_reference_mut(command: &mut CommandV3) -> Option<&mut u64> {
     match command {
         CommandV3::SetGraphicsPipeline(pipeline) | CommandV3::SetMeshPipeline(pipeline) => {
             Some(&mut pipeline.pipeline_id)
         }
         CommandV3::SetPipeline(pipeline) => Some(&mut pipeline.pipeline_id),
+        CommandV3::DispatchMesh(dispatch) => Some(&mut dispatch.pipeline_id),
         CommandV3::ExecuteIndirectDispatchMesh(dispatch) => Some(&mut dispatch.pipeline_id),
         _ => None,
     }
@@ -217,7 +219,7 @@ pub fn resolve_submission(commands: &mut Vec<CommandV3>, timeout: Duration) -> R
     let started = Instant::now();
     let mut settled: HashMap<u64, Option<u64>> = HashMap::new();
     for command in commands.iter() {
-        let Some(id) = selection(command) else {
+        let Some(id) = pipeline_reference(command) else {
             continue;
         };
         if !is_token(id) || settled.contains_key(&id) {
@@ -253,8 +255,11 @@ pub fn resolve_submission(commands: &mut Vec<CommandV3>, timeout: Duration) -> R
     let mut kept = Vec::with_capacity(commands.len());
     for mut command in commands.drain(..) {
         let is_mesh_selection = matches!(command, CommandV3::SetMeshPipeline(_));
-        let is_indirect_mesh = matches!(command, CommandV3::ExecuteIndirectDispatchMesh(_));
-        if let Some(id) = selection_mut(&mut command) {
+        let is_mesh_dispatch = matches!(
+            command,
+            CommandV3::DispatchMesh(_) | CommandV3::ExecuteIndirectDispatchMesh(_)
+        );
+        if let Some(id) = pipeline_reference_mut(&mut command) {
             let refused = if is_token(*id) {
                 match settled.get(id).copied().flatten() {
                     Some(host) => {
@@ -267,8 +272,8 @@ pub fn resolve_submission(commands: &mut Vec<CommandV3>, timeout: Duration) -> R
             } else {
                 false
             };
-            if is_indirect_mesh {
-                // The indirect mesh dispatch names its own pipeline; it is
+            if is_mesh_dispatch {
+                // Each mesh dispatch names its own pipeline. It is
                 // itself the work that would run with a refused one.
                 if refused || refused_mesh {
                     resolved.dropped_draws += 1;
@@ -284,18 +289,14 @@ pub fn resolve_submission(commands: &mut Vec<CommandV3>, timeout: Duration) -> R
                 refused_graphics = refused;
                 refused_mesh = false;
             }
-            if refused && !is_indirect_mesh {
+            if refused && !is_mesh_dispatch {
                 resolved.refused_selections += 1;
                 continue;
             }
             kept.push(command);
             continue;
         }
-        let drop = match &command {
-            CommandV3::DispatchMesh(_) => refused_mesh,
-            other => refused_graphics && is_graphics_draw(other),
-        };
-        if drop {
+        if refused_graphics && is_graphics_draw(&command) {
             resolved.dropped_draws += 1;
             continue;
         }
@@ -443,8 +444,16 @@ mod tests {
         assert_eq!(commands, vec![mesh, draw()]);
     }
 
+    fn dispatch_mesh(pipeline_id: u64) -> CommandV3 {
+        CommandV3::DispatchMesh(victory_metal::wire::DispatchMesh {
+            pipeline_id,
+            group_counts: [1, 1, 1],
+            bindings: Vec::new(),
+        })
+    }
+
     #[test]
-    fn a_mesh_token_is_resolved_in_its_selection_and_indirect_dispatch() {
+    fn a_mesh_token_is_resolved_in_its_selection_and_both_dispatches() {
         use victory_metal::wire_v3::{ExecuteIndirectDispatchMesh, IndirectArguments};
         let mesh = reserve();
         mesh.complete(Some(321));
@@ -457,17 +466,19 @@ mod tests {
         };
         let mut commands = vec![
             CommandV3::SetMeshPipeline(PipelineRef { pipeline_id: mesh.token() }),
+            dispatch_mesh(mesh.token()),
             CommandV3::ExecuteIndirectDispatchMesh(ExecuteIndirectDispatchMesh {
                 pipeline_id: mesh.token(),
                 arguments,
             }),
         ];
         let resolved = resolve_submission(&mut commands, Duration::from_secs(1));
-        assert_eq!(resolved.replaced, 2);
+        assert_eq!(resolved.replaced, 3);
         assert_eq!(
             commands,
             vec![
                 CommandV3::SetMeshPipeline(PipelineRef { pipeline_id: 321 }),
+                dispatch_mesh(321),
                 CommandV3::ExecuteIndirectDispatchMesh(ExecuteIndirectDispatchMesh {
                     pipeline_id: 321,
                     arguments,
@@ -492,6 +503,7 @@ mod tests {
             select(5),
             draw(),
             CommandV3::SetMeshPipeline(PipelineRef { pipeline_id: bad.token() }),
+            dispatch_mesh(bad.token()),
             CommandV3::ExecuteIndirectDispatchMesh(ExecuteIndirectDispatchMesh {
                 pipeline_id: bad.token(),
                 arguments,
@@ -501,7 +513,7 @@ mod tests {
         ];
         let resolved = resolve_submission(&mut commands, Duration::from_secs(1));
         assert_eq!(resolved.refused_selections, 1);
-        assert_eq!(resolved.dropped_draws, 1);
+        assert_eq!(resolved.dropped_draws, 2);
         assert_eq!(commands, vec![select(5), draw(), select(5), draw()]);
     }
 
