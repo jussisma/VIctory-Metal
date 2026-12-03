@@ -159,6 +159,7 @@ fn a_boxed_copy_reads_the_box_origin_and_checks_its_own_right_edge() {
         [8, 4, 1],
         [4, 0, 0],
         Some([1, 1, 0, 5, 4, 1]),
+        false,
     )
     .expect("a valid box copied to X=4");
     assert_eq!(plan.source_origin, [1, 1, 0]);
@@ -166,8 +167,14 @@ fn a_boxed_copy_reads_the_box_origin_and_checks_its_own_right_edge() {
     assert_eq!(plan.size, [4, 3, 1]);
 
     assert_eq!(
-        plan_texture_region_box([8, 4, 1], [8, 4, 1], [0, 0, 0], Some([0, 0, 0, 9, 4, 1]))
-            .expect_err("the box's right edge leaves the source"),
+        plan_texture_region_box(
+            [8, 4, 1],
+            [8, 4, 1],
+            [0, 0, 0],
+            Some([0, 0, 0, 9, 4, 1]),
+            false
+        )
+        .expect_err("the box's right edge leaves the source"),
         "CopyTextureRegion: source box outside its subresource"
     );
 }
