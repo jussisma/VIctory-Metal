@@ -17,7 +17,7 @@ Every engineering cycle follows an evidence-driven loop:
 
 ---
 
-## 2. Quantitative Progression Summary (Cycles 60–74)
+## 2. Quantitative Progression Summary (Cycles 60–80)
 
 | Milestone | Tag / Commit | Key Architectural Milestone | Cold Translation / Watchdog | Refused Submissions | Compute Dispatches Refused | Draws Refused | Presented Output Progression |
 |---|---|---|---|---:|---:|---:|---|
@@ -43,6 +43,7 @@ Every engineering cycle follows an evidence-driven loop:
 | Cycle 78 | `091cbe75`, `0f669733`, `feaf4fb4`, `556f0c39`, `61188920` | v3 submit commit/backpressure and lazy PSO variants off the device state lock, transactional XMem physical-page mapping, non-blocking guest-VA ledger, bounded live glyph byte probe | `c78-final` binary-identical, consent crossed at f1200, **`0` GPU faults, `0` refused submissions, `0` wire timeouts** | `0` | 9,203 submits / 0 refused; `compute_unbound = 0` | `0` | **The 10 s submit stall and `METAL_SESSION_LOST` are gone** (worst first bind 10,007 → 2,834 ms). The crash becomes a title-side deliberate fatal write (`+0x23cf683`); `+0x4e9b54a` did not reproduce. World gate open: UI-only passes, streaks `18` rows / `14` bands |
 
 | Cycle 79 | `52e8eb35`, `d33ba216`, `c9a77e37`, `4c2b4183`, `51b6ba3b`, `0881c07d`, `addbab19`, `25b6121e`, `d091710a` | Concurrent graphics and mesh first binds, fence-keyed encode trails, full-size view-tracking buffers, direct mesh token resolution, presented-texture capture | `c79-armed4` reached the world command stream and stalled at fence 10437. `c79-armed6` presented 15,736 frames through its 540 s window. `c79-armed7` aborted at Metal startup. | 0 in `c79-armed6` | Five stalled pipeline identities matched to cached DXIL and Metal AIR | — | 12 distinct compiles entered the M4 Max gate together. `c79-armed6` recorded 0 GPU errors and 0 sample failures during first-run UI. Final world acceptance awaits recovery of IOSurface and a repeat boot. |
+| Cycle 80 | `9e8e1276`, `2928d809` | Per-page guest-VA ownership index with an armable physical/section/share fault dump; format-aware rect-list fourth corner and a 2 KiB live glyph capture | `c80-world1` binary-identical to `902e6101`, consent crossed at f1800, 2,175 presents, `0` GPU faults, `0` failed samples, `0` refused submissions, `gpu_time slow=0`; the guest still faults at `+0x4e9b54a` | `0` | 13,998 / 13,998 encoded, 0 refused | `0` indexed | The GPU hang is gone. The crash is intermittent and now shows three corruption signatures (null object, garbage object, garbage `next`); the rect-list defect is fixed and proven, the live 14 bands are localised to the indexed text pipeline's projection reach. Lit-world gate open. |
 
 ---
 
@@ -857,3 +858,120 @@ after targeted signals. The GPU lock was released.
 Evidence is under `.swarm/logs/c79-armed{2,4,5,6,7}/`,
 `.swarm/logs/c79-shader-identity-census.log` and
 `.swarm/logs/c79-validation-*`.
+
+### Cycle 80 — The GPU hang is gone; the crash is a lifetime failure, not a mapping failure
+
+Cycle 79's post-reboot confirmation removed the last GPU stall: `gpu_time
+buffers=4056 total_ms=3394 max_ms=57 slow=0`, `gpu_fault_summary errors=0`,
+`host_refused_submissions=0`, `1,621` presents, `0` survivors and no 32 s
+watchdog. The 16 MiB view-tracking buffer (`0881c07d`) and the mesh token
+resolution (`25b6121e`) are the measured cause. Cycle 80 therefore attacked the
+single remaining wall — the deterministic `+0x4e9b54a` guest access violation —
+and the 14 horizontal text bands, and discovered that the wall has moved rather
+than fallen.
+
+#### Architecture decisions and integration commits
+
+- **ADR-C80-1 — Keep page ownership after the VA ring turns over (`9e8e1276`).**
+  The ledger retained 4,096 records against roughly 230,000 drops per boot, so
+  the page a late fault lands on had no retained history; ownership had been
+  inferred for four cycles. Behind the same `VICTORY_GUEST_VA_TRACE` switch the
+  ledger now keeps a per-page index: every 4 KiB page a record covers gets its
+  last four transitions (op, owner, base, length, protection, sequence, and an
+  optional physical-section identity so two addresses backed by one section are
+  recognisable as aliases). Ranges above 4,096 pages stay whole in a bounded
+  coarse list; the index is capped at 32,768 pages with oldest-first eviction.
+  `dump_lines` answers from the index first. Nothing is allocated and no lock is
+  taken when the switch is off. `xmem` registers the same dump, so a fault also
+  prints the physical view, section index and size, share id and generation, and
+  the sibling views of the same section.
+- **ADR-C80-2 — The rect-list fourth corner follows the declared position
+  format (`2928d809`).** `expand_rect_list` read the three guest corners and
+  wrote `p3 = p0 + p2 - p1` as two `f32` regardless of the installed layout. A
+  16-byte UI record with a `short_norm2` position at `+8` was therefore read as
+  one `f32` and written back as eight bytes, corrupting the synthesized corner
+  and the UV that follows it. The expansion now decodes and encodes the
+  declared format (`float`, `half`, 8- and 16-bit signed/unsigned/normalised,
+  32-bit integer), writes only that format's component width, and leaves the
+  legacy no-layout `float2` path byte-identical. `VertexLayout::position_attribute`
+  exposes offset and format, threaded through `PreparedRenderOp::DrawRectList`.
+  The live capture also grew to 2 KiB of vertex bytes, the whole 8 KiB index
+  run, a referenced-span window, the aligned tail, 40 translated-heap slots and
+  a 512-byte constant window that reads past the narrow wire view.
+- **ADR-C80-3 — The `+0x4e9b54a` fault is a lifetime failure, not a mapping
+  failure.** Five armed boots produced three corruption signatures at the same
+  RVA: a null object pointer (`at=0xc`), a garbage object pointer and a garbage
+  `next` pointer. The armed dump proves the faulting page is mapped exactly once,
+  share-backed, never unmapped after its heap placement, free of duplicate
+  section offsets, and named by no runtime descriptor write or DirectStorage
+  copy. Disassembly confirms the record is created by the title's own allocator
+  at `(u32)global + [rdi+0x10] - 0x18`, with an explicit refusal of a null
+  object, so a null or garbage field cannot come from the creation path: the
+  record's memory is overwritten or reused after it was linked. The walk is a
+  deferred-release queue over live COM objects. The ordering and lifetime audit
+  is therefore the next instrument, not another mapping change.
+
+#### Live measurements
+
+| boot | source | window | presents | consent | GPU errors | failed samples | refusals | outcome |
+|---|---|---|---:|---|---:|---:|---:|---|
+| `c79-postreboot` | `425b13e3` | 300 s | 1,621 | never | 0 | 0 | 0 | `+0x4e9b54a` on the legal page |
+| `c80-regdump` | `9e8e1276` | 300 s | — | yes | 0 | 0 | 0 | `+0x4e9b54a`, armed dump |
+| `c80-attach` | `9e8e1276` | 300 s | 3,716 | f3000 | **3,045** | 0 | 0 | post-consent GPU address fault |
+| `c80-final` | `9e8e1276` | 300 s | 3,719 | f3600 | **2** | 0 | 0 | post-consent GPU hang |
+| `c80-world1` | `902e6101` | 540 s | 2,175 | f1800 | **0** | **0** | **0** | `+0x4e9b54a` after consent |
+
+`c80-world1` is binary-identical to `902e6101`: `gpu_time buffers=3494
+total_ms=3223 max_ms=32 slow=0`, transport p50/p95/p99 = 0.006 / 2.328 / 4.128 ms,
+window p50/p95/p99 = 33.401 / 297.485 / 2,159.336 ms, `pass_sample_failures=0`,
+`host_refused_submissions=0`, `0` indexed-draw refusals. The framegraph sampled
+four frames and ten passes with no failed sample; the peak probed frame was 600
+at `scene_passes=4 scene_nonzero_pixels=16384`. Boots that survive the guest
+fault encode far more work — `18,065` render passes and `39,363` compute
+dispatches in `c80-attach`, against `9,343` / `22,381` on a legal-page-only boot —
+so the post-consent load does run before the GPU fault or hang.
+
+#### The streaks
+
+The reference capture is the privacy/legal page at `shot-0060.png`:
+`stretched_rows=22 bands=14`, the same fourteen rows as Cycle 79
+(405, 408, 459, 461, 463, 467, 486, 488, 509, 534, 535, 537, 539, 542). The
+2 KiB capture shows the page's text pipelines are ordinary **indexed `float2`**
+draws (stride 20 with colour at 0, `float2` UV at 4, `float2` position at 12;
+and stride 16 with `float2` position at 8 and a 3,903-entry index run). All
+580 of 905 referenced vertices decode cleanly, x 56.25 … 35707.25 and
+y 515 … 5791.5, and the band colour matches the text colour. The band is
+therefore the projection/binding signature of the glyph test's negative control,
+not the rect-list expansion, and the constant entry the program would reach
+holds a guest descriptor record rather than the converted projection. The live
+bands are localised but not fixed. The rect-list defect is nevertheless real:
+the new hardware test renders a 16-byte `short_norm2`-at-+8 text layout through
+the real v3 path and the row-run census, reports ten stretched rows before the
+change and `stretched_rows=0 bands=0` after it, while `c73_ui_streak_gpu` and
+`c74_glyph_text_gpu` keep their exact verdicts.
+
+#### Hardware observations and remaining gates
+
+The serialized matrix on `902e6101` passed 54 of 54 steps: both optimized
+builds, 953 `victory-metal` library tests (11 ignored), 460 shader tests
+(5 ignored), 731 `victory-gpu` library tests (1 ignored), 89 `victory-hle`
+library tests, 28 Metal `*_gpu` targets including `c79_view_tracking_gpu`,
+`c79_compile_throughput_gpu` and `c80_glyph_streaks_gpu`, the mesh fault
+attribution target, the two xmem ownership targets, 13 `victory-gpu` targets,
+both `--all-targets` checks and `git diff --check`. Every Metal target ran with
+`MTL_DEBUG_LAYER=1`, one at a time, inside the GPU lock.
+
+- The strict lit-world gate is **not met**: zero GPU faults and zero failed
+  samples, but only four scene passes at the peak probed frame and no captured
+  lit world frame.
+- `+0x4e9b54a` persists intermittently with three corruption signatures. The
+  release-record block is recycled while a list still references it; the
+  ordering test is the next gate.
+- Surviving the guest fault only moves the failure to a post-consent GPU address
+  fault or hang, which is the same lifetime class.
+- The live text bands need the indexed text pipeline's projection reach; the
+  rect-list defect is fixed and proven separately.
+
+Evidence is under `.swarm/logs/c80-{regdump,writes,probe,attach,final,world1}/`,
+`.swarm/logs/c80-validation-*`, `.swarm/logs/c80-glyph4-captures/` and
+`.swarm/reports/c80-kill-4e9b54a-and-world.md`.
