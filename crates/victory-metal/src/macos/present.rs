@@ -6269,6 +6269,21 @@ mod tests {
     }
 
     #[test]
+    fn frame_capture_writes_rgb_in_framebuffer_order() {
+        let dir = std::env::temp_dir().join(format!(
+            "victory-frame-capture-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let pixels = [[3, 2, 1, 0], [6, 5, 4, 255]];
+        write_frame_capture(&dir, &pixels, PixelOrder::Bgra, 2, 1).unwrap();
+        let bytes = std::fs::read(dir.join("capture.ppm")).unwrap();
+        assert!(!dir.join("capture.ppm.tmp").exists());
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(bytes, b"P6\n2 1\n255\n\x01\x02\x03\x04\x05\x06");
+    }
+
+    #[test]
     fn frame_probe_extra_full_frames_accept_numbers_and_bound_the_schedule() {
         assert_eq!(
             extra_full_surface_frames(" 2700,invalid,2820,2940,3060,3180,3300,3420,3540 "),
@@ -6291,12 +6306,18 @@ mod tests {
         let scan = |probe: &mut FrameProbe, frame, bytes: &[u8]| {
             image.write_bgra_rows(bytes);
             probe
-                .encode(transport.queue_raw(), image.texture_raw(), frame, false)
+                .encode(transport.queue_raw(), image.texture_raw(), frame, false, false)
                 .unwrap();
             let command_buffer = probe.in_flight.as_ref().unwrap().as_raw();
             wait_for_completion_bounded(command_buffer, "full surface test").unwrap();
             probe.harvest();
-            probe.full_analysis.take().unwrap().join().unwrap()
+            probe
+                .full_analysis
+                .take()
+                .unwrap()
+                .join()
+                .unwrap()
+                .expect("scheduled full-surface analysis")
         };
         let layout = ProbeLayout::new(width, height).unwrap();
         let bgra = [44, 32, 32, 255];
