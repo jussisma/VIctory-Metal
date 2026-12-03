@@ -571,7 +571,7 @@ impl State {
 
 #[cfg(windows)]
 fn host() -> Box<dyn Source> {
-    Box::new(host::Host::default())
+    Box::new(host::Host::from_env())
 }
 
 #[cfg(not(windows))]
@@ -1312,6 +1312,36 @@ mod host {
         empty_until: [Option<Instant>; PADS],
         input: Option<SharedInput>,
         input_retry: Option<Instant>,
+        // A diagnostics script may drive just one semantic input device.
+        shared_input_gamepad_only: bool,
+    }
+
+    impl Host {
+        pub(super) fn from_env() -> Self {
+            Self {
+                shared_input_gamepad_only: cfg!(feature = "diagnostics")
+                    && std::env::var("VICTORY_METAL_INPUT_KIND").as_deref() == Ok("gamepad"),
+                ..Self::default()
+            }
+        }
+
+        fn append_shared_keys(&mut self, keys: &mut Vec<u8>) {
+            let now = Instant::now();
+            if self.input.is_none() && self.input_retry.is_none_or(|retry| now >= retry) {
+                let share = std::env::var_os("VICTORY_METAL_SHARE_DIR").filter(|dir| !dir.is_empty());
+                self.input = input_page::path(share.as_deref().map(Path::new))
+                    .as_deref()
+                    .and_then(SharedInput::open);
+                self.input_retry = Some(now + Duration::from_secs(1));
+            }
+            if let Some(bits) = self.input.as_ref().and_then(SharedInput::read_keys) {
+                for vk in 0..=u8::MAX {
+                    if bits[usize::from(vk >> 6)] & (1 << (vk & 63)) != 0 && !keys.contains(&vk) {
+                        keys.push(vk);
+                    }
+                }
+            }
+        }
     }
 
     #[cfg(test)]
@@ -1333,6 +1363,12 @@ mod host {
         let keys: Vec<_> = host.keys().into_iter().filter(|key| key.virtual_key == 13).collect();
         assert_eq!(keys.len(), 1);
         assert_eq!(fallback(&keys).buttons, A);
+        #[cfg(feature = "diagnostics")]
+        {
+            host.shared_input_gamepad_only = true;
+            assert!(!host.keys().iter().any(|key| key.virtual_key == 13));
+            assert_eq!(fallback(&host.scripted_keys()).buttons, A);
+        }
         drop(host);
         bytes[16..20].fill(0);
         std::fs::write(&path, bytes).unwrap();
@@ -1369,26 +1405,8 @@ mod host {
             let mut down = scripted();
             let mut scheduled = [false; 256];
             down.retain(|&vk| !std::mem::replace(&mut scheduled[usize::from(vk)], true));
-            let now = Instant::now();
-            if self.input.is_none() && self.input_retry.is_none_or(|retry| now >= retry) {
-                let share = std::env::var_os("VICTORY_METAL_SHARE_DIR").filter(|dir| !dir.is_empty());
-                self.input = input_page::path(share.as_deref().map(Path::new))
-                    .as_deref()
-                    .and_then(SharedInput::open);
-                self.input_retry = Some(now + Duration::from_secs(1));
-            }
-            if let Some(input) = &self.input {
-                // Same instantaneous key set as before; the read also records
-                // the latch observation on a successful read.
-                if let Some(bits) = input.read_keys() {
-                    for vk in 0..=u8::MAX {
-                        if bits[usize::from(vk >> 6)] & (1 << (vk & 63)) != 0
-                            && !down.contains(&vk)
-                        {
-                            down.push(vk);
-                        }
-                    }
-                }
+            if !self.shared_input_gamepad_only {
+                self.append_shared_keys(&mut down);
             }
             if focused() {
                 // Left/right modifier keys only, as devices report them; no
@@ -1407,7 +1425,11 @@ mod host {
         fn scripted_keys(&mut self) -> Vec<KeyState> {
             #[cfg(feature = "diagnostics")]
             {
-                scripted().into_iter().map(key_state).collect()
+                let mut keys = scripted();
+                if self.shared_input_gamepad_only {
+                    self.append_shared_keys(&mut keys);
+                }
+                keys.into_iter().map(key_state).collect()
             }
             #[cfg(not(feature = "diagnostics"))]
             {
