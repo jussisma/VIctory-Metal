@@ -23157,10 +23157,14 @@ impl DirectMetalTransport {
             PipelineStage::Compute => crate::macos::registry::FunctionRole::Kernel,
             PipelineStage::Graphics => crate::macos::registry::FunctionRole::Fragment,
         };
-        if let Some(library) = stages.iter().find(|library| library.role == identity_role) {
+        // The entry is `main` for every title shader, so the identity is the
+        // library's bytes; hashing is skipped unless the recorder is armed.
+        if crate::macos::gpu_fault::armed()
+            && let Some(library) = stages.iter().find(|library| library.role == identity_role)
+        {
             crate::macos::gpu_fault::note_pipeline_shader(
                 handle,
-                crate::macos::gpu_fault::shader_id(library.entry),
+                crate::macos::gpu_fault::shader_id_of_bytes(library.metallib),
             );
         }
         note_constants_declaration(&abi, handle, pipeline_domain_word(stage));

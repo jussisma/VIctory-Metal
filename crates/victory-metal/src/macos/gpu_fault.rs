@@ -667,6 +667,21 @@ pub fn shader_id(entry: &str) -> u64 {
     hash
 }
 
+/// Stable FNV-1a identity of one stage library's bytes (Cycle 79).
+///
+/// Every title entry point is named `main`, so [`shader_id`] of the entry is
+/// one constant (`1f5962a2ce9803c8`) for every pipeline; the library bytes are
+/// what tell two shaders apart. Deterministic across boots for the same
+/// translation.
+pub fn shader_id_of_bytes(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
 /// Sets `-[NSObject setLabel:]` when armed. Shared by queues and command buffers.
 fn set_label(target: objc::Id, label: &str) {
     if target.is_null() {

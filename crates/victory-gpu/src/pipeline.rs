@@ -1346,7 +1346,7 @@ pub(crate) fn native_pipeline(this: This) -> Result<NativePipeline, Refusal> {
             Registration::Unasked => owned = true,
         }
     }
-    if async_bind_enabled() && graphics_only(&p.shaders) {
+    if async_bind_enabled() && async_family(&p.shaders) {
         return bind_async(&p.native, &p.host, &p.shaders);
     }
 
@@ -1393,14 +1393,17 @@ fn async_bind_enabled() -> bool {
     })
 }
 
-/// A vertex/pixel PSO: the only family whose bind may be asynchronous. Mesh
-/// and compute keep the synchronous path (and the compute placeholder).
+/// A vertex/pixel or mesh/amplification/pixel PSO: the families whose bind
+/// may be asynchronous, because the guest names their host id only in
+/// pipeline selections the submission resolves. Compute keeps the synchronous
+/// path (its bind reads the threadgroup by host id, and it has the
+/// placeholder).
 #[cfg(any(windows, test))]
-fn graphics_only(shaders: &[Arc<Shader>]) -> bool {
+fn async_family(shaders: &[Arc<Shader>]) -> bool {
     !shaders.is_empty()
         && shaders
             .iter()
-            .all(|shader| matches!(shader.stage, "vertex" | "pixel"))
+            .all(|shader| matches!(shader.stage, "vertex" | "pixel" | "mesh" | "amplification"))
 }
 
 /// A graphics first bind with nothing registered yet (Cycle 79).
@@ -1418,6 +1421,7 @@ fn bind_async(
     host: &Arc<make::Pending>,
     shaders: &[Arc<Shader>],
 ) -> Result<NativePipeline, Refusal> {
+    let _bind = crate::guest_timing::guard(crate::guest_timing::Bucket::BindRegister);
     let mut registration = native.lock().unwrap_or_else(|e| e.into_inner());
     match &*registration {
         Registration::Ready(known) => return Ok(known.clone()),
@@ -1466,9 +1470,15 @@ struct AsyncBindJob {
 #[cfg(windows)]
 impl AsyncBindJob {
     fn run(self) {
-        // An outstanding first bind keeps the prewarm allowance bounded, so
-        // speculative registrations do not crowd the compiles a frame waits on.
-        let _priority = FirstBind::enter(&ACTIVE_FIRST_BINDS);
+        self.settle(true);
+    }
+
+    /// Runs the host round trip and settles the registration and its token.
+    /// `first_bind` marks a bind's own job: an outstanding first bind keeps
+    /// the prewarm allowance bounded, so speculative registrations do not
+    /// crowd the compiles a frame waits on.
+    fn settle(self, first_bind: bool) {
+        let _priority = first_bind.then(|| FirstBind::enter(&ACTIVE_FIRST_BINDS));
         let registered = upload_native(&self.prepared);
         let mut registration = self.native.lock().unwrap_or_else(|e| e.into_inner());
         // `settle_native` only writes an `Unasked` state; the pending state is
@@ -1477,6 +1487,7 @@ impl AsyncBindJob {
         let settled = settle_native(
             &mut registration,
             self.prepared.kind,
+            &self.prepared.stages,
             Arc::clone(&self.prepared.user_data),
             registered,
         );
@@ -2052,10 +2063,79 @@ fn register_native(
     host: &make::Pending,
     shaders: &[Arc<Shader>],
 ) -> Result<NativePipeline, Refusal> {
-    register_once(native, |registration| register_native_inner(registration, host, shaders))
+    // Cycle 79: a registration whose host round trip is running on another
+    // thread is `Pending`; this synchronous path needs the host id itself (a
+    // compute bind reads its threadgroup by id), so it waits for that round
+    // trip to settle — outside the registration lock — and reads the outcome.
+    loop {
+        let pending = {
+            let mut registration = native.lock().unwrap_or_else(|e| e.into_inner());
+            match &*registration {
+                Registration::Ready(known) => return Ok(known.clone()),
+                Registration::Placeholder { pipeline, .. } => return Ok(pipeline.clone()),
+                Registration::Refused(refusal) => return Err(refusal.clone()),
+                Registration::Unasked => {
+                    return register_native_inner(&mut registration, host, shaders);
+                }
+                Registration::Pending { pending, .. } => Arc::clone(pending),
+            }
+        };
+        if !pending.wait_settled(crate::native_metal::async_bind::RESOLVE_TIMEOUT) {
+            return Err(Refusal::new(
+                crate::native_metal::pso::AttemptKind::Compute,
+                crate::native_metal::pso::RefusalClass::HostRefused,
+                "a background registration of this pipeline did not settle",
+            ));
+        }
+    }
 }
 
-#[cfg(any(windows, test))]
+/// A prewarm worker's registration (Cycle 79).
+///
+/// The registration lock is held only while the stages are prepared on the
+/// guest. The host round trip runs with the state `Pending`, so a bind that
+/// arrives meanwhile is never parked behind a speculative compile: a graphics
+/// or mesh bind records the pending token at once, and a compute bind waits for
+/// the outcome without holding the lock. Before this change a prewarm worker
+/// held the lock across the whole host round trip (host translation plus a
+/// compile queued behind other speculative work), and `c79-armed2`'s render
+/// threads spent up to 22.8 s of one frame inside `SetPipelineState`.
+#[cfg(windows)]
+fn prewarm_register(
+    native: &Arc<std::sync::Mutex<Registration>>,
+    host: &make::Pending,
+    shaders: &[Arc<Shader>],
+) {
+    let mut registration = native.lock().unwrap_or_else(|e| e.into_inner());
+    if !matches!(&*registration, Registration::Unasked) {
+        return;
+    }
+    let prepared = match prepare_native(&mut registration, host, shaders) {
+        Ok(prepared) => prepared,
+        Err(_settled) => return,
+    };
+    let pending = crate::native_metal::async_bind::reserve();
+    *registration = Registration::Pending {
+        pipeline: NativePipeline {
+            id: pending.token(),
+            user_data: Arc::clone(&prepared.user_data),
+            placeholder: false,
+        },
+        pending: Arc::clone(&pending),
+    };
+    drop(registration);
+    AsyncBindJob {
+        native: Arc::clone(native),
+        prepared,
+        pending,
+    }
+    .settle(false);
+}
+
+/// The one-registration rule the bind path follows, kept as the unit-tested
+/// reference (Cycle 79 moved the Windows paths to `register_native`'s
+/// pending-aware loop and `prewarm_register`).
+#[cfg(test)]
 fn register_once(
     native: &std::sync::Mutex<Registration>,
     register: impl FnOnce(&mut Registration) -> Result<NativePipeline, Refusal>,
@@ -2083,7 +2163,13 @@ fn register_native_inner(
         Err(settled) => return settled,
     };
     let registered = upload_native(&prepared);
-    settle_native(registration, prepared.kind, Arc::clone(&prepared.user_data), registered)
+    settle_native(
+        registration,
+        prepared.kind,
+        &prepared.stages,
+        Arc::clone(&prepared.user_data),
+        registered,
+    )
 }
 
 /// Everything a host registration sends, prepared on the guest (Cycle 79).
@@ -2099,6 +2185,9 @@ pub(crate) struct PreparedUpload {
     witness: Vec<u8>,
     signatures: Vec<Vec<u8>>,
     user_data: Arc<[crate::native_metal::producer::StageUserData]>,
+    /// `stage:hash` of every title stage, so the registration line maps the
+    /// host id to the title shaders a host fault or stall line names.
+    stages: Arc<str>,
 }
 
 /// The host round trip of a prepared registration.
@@ -2399,6 +2488,12 @@ fn prepare_native(
         witness,
         signatures,
         user_data,
+        stages: shaders
+            .iter()
+            .map(|shader| format!("{}:{}", shader.stage, shader.hash))
+            .collect::<Vec<_>>()
+            .join(",")
+            .into(),
     })
 }
 
@@ -2409,6 +2504,7 @@ fn prepare_native(
 fn settle_native(
     registration: &mut Registration,
     kind: crate::native_metal::pso::AttemptKind,
+    stages: &str,
     user_data: Arc<[crate::native_metal::producer::StageUserData]>,
     registered: Result<
         (u64, crate::native_metal::pso::PoolServing),
@@ -2424,9 +2520,9 @@ fn settle_native(
             }
             crate::native_metal::telemetry::note_pso_registered();
             tracing::info!(
-
                 id,
                 warm = serving.warm,
+                stages,
                 "native pipeline registered"
             );
             let pipeline = NativePipeline {
@@ -2800,7 +2896,7 @@ fn prewarm_native(pipeline: &Pipeline) -> bool {
                         if slot.bounded() {
                             crate::prewarm::note_allowance_used();
                         }
-                        let _ = register_native(&native, &host, &shaders);
+                        prewarm_register(&native, &host, &shaders);
                         drop(slot);
                         crate::prewarm::note_completed();
                     }
