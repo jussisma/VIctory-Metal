@@ -1032,12 +1032,24 @@ static COMPLETION_CHANNEL_ABSENT_WARNED: std::sync::atomic::AtomicBool =
 /// title's next fence call.
 static POST_SUBMIT_POLLS: AtomicU64 = AtomicU64::new(0);
 
+/// A signal recorded while the queue still held unsent frames.
+///
+/// Its session sequence is not known yet: the frames it follows have not been
+/// numbered by the host. It is resolved to the session's newest sequence once
+/// every frame queued at or before it has actually been carried.
+const DEFERRED_SEQUENCE: u64 = u64::MAX;
+
 /// A fence signal waiting for the host to complete `sequence`.
 #[derive(Debug)]
 struct PendingSignal {
     fence: usize,
     value: u64,
     sequence: u64,
+    /// Frames the queue had admitted (sent + still outbound) when the signal
+    /// was recorded. A deferred signal resolves once `sent` reaches it, so a
+    /// transport failure that leaves some of its frames queued can never
+    /// resolve it too early.
+    after_frame: u64,
 }
 
 impl Drop for PendingSignal {
@@ -1073,21 +1085,68 @@ fn signal_native_for_test_without_poll(fence: crate::object::This, value: u64) {
         fence: fence as usize,
         value,
         sequence,
+        after_frame: 0,
     });
 }
 
+/// Records a queue `Signal`.
+///
+/// The signal covers every submission the queue has admitted at this point.
+/// When those frames are already with the host, the newest submitted sequence
+/// is the value to wait on. When the queue still holds unsent frames (a
+/// session that is not connected yet, or a transport failure that requeued
+/// them), the signal is *deferred*: its sequence is not known until those
+/// frames are carried, so publishing the newest sequence now would tell the
+/// title the work retired before it even reached the host.
 #[cfg(any(windows, test, target_os = "macos"))]
 pub fn signal_native(fence: crate::object::This, value: u64) {
-    let sequence = LAST_SEQUENCE.load(Ordering::Acquire);
+    let (sequence, after_frame) = match try_native_queue() {
+        Some(queue) => {
+            if queue.pending() == 0 {
+                (LAST_SEQUENCE.load(Ordering::Acquire), 0)
+            } else {
+                (
+                    DEFERRED_SEQUENCE,
+                    queue.sent().saturating_add(queue.pending() as u64),
+                )
+            }
+        }
+        // A submission owns the queue: the title serialises its own signals
+        // behind its submissions, so the newest global sequence is what this
+        // signal follows. (A signal from another thread racing this queue's
+        // own submission is over-waited at worst, never early.)
+        None => (LAST_SEQUENCE.load(Ordering::Acquire), 0),
+    };
     crate::fence::keep(fence);
     pending_signals().push(PendingSignal {
         fence: fence as usize,
         value,
         sequence,
+        after_frame,
     });
     poll_native_fence();
     #[cfg(windows)]
     ensure_completion_watcher();
+}
+
+/// Resolves every deferred signal whose frames have all been carried.
+///
+/// `sent` is the session queue's answered-frame count after the latest flush.
+/// A frame left queued by a transport failure, or by a batch that has not run
+/// yet, keeps its signal unresolved instead of letting it complete on an older
+/// sequence.
+#[cfg(any(windows, test, target_os = "macos"))]
+fn resolve_deferred_signals(sent: u64) {
+    let sequence = LAST_SEQUENCE.load(Ordering::Acquire);
+    if sequence == 0 {
+        return;
+    }
+    let mut pending = pending_signals();
+    for signal in pending.iter_mut() {
+        if signal.sequence == DEFERRED_SEQUENCE && signal.after_frame <= sent {
+            signal.sequence = sequence;
+        }
+    }
 }
 
 /// Advances every fence whose host submission has completed.
@@ -1137,7 +1196,13 @@ pub fn poll_native_fence() {
             Some(completed) => {
                 pending.retain(|signal| {
                     if signal.sequence <= completed {
-                        crate::fence::set(signal.fence as crate::object::This, signal.value);
+                        // A queue completion may only raise a fence: an
+                        // out-of-order poll (the title's poll racing the
+                        // watcher) must not lower a value already published.
+                        crate::fence::publish_completed(
+                            signal.fence as crate::object::This,
+                            signal.value,
+                        );
                         false
                     } else {
                         true
@@ -1161,9 +1226,21 @@ pub fn poll_native_fence() {
                 }
             }
             None => {
+                // No host can still read anything, so a signal whose frames
+                // were all carried completes now. A signal recorded while the
+                // queue still held unsent frames has no sequence yet: it must
+                // stay pending until those frames are carried, or the value
+                // would advance before the work the fence covers reached the
+                // host at all.
+                let mut kept = Vec::with_capacity(pending.len());
                 for signal in pending.drain(..) {
-                    crate::fence::set(signal.fence as crate::object::This, signal.value);
+                    if signal.sequence == DEFERRED_SEQUENCE {
+                        kept.push(signal);
+                    } else {
+                        crate::fence::set(signal.fence as crate::object::This, signal.value);
+                    }
                 }
+                *pending = kept;
             }
         }
     }
@@ -1400,6 +1477,60 @@ pub fn native_queue_wait_count() -> u64 {
     NATIVE_QUEUE_WAITS.load(Ordering::Relaxed)
 }
 
+/// Blocks until the shared completion page proves every submission the guest
+/// has handed the host so far has retired.
+///
+/// A host operation that rewrites guest pages (`CopyPageMappingsBatchX`) is a
+/// write into memory a committed command buffer may still read. On the native
+/// path there is no held-work FIFO, so the operation is applied at the call
+/// site; this is the seam that orders it after the queue's in-flight work,
+/// using the same completion page a fence waits on. `true` when the page
+/// proves it (or nothing was submitted); a bounded timeout is counted and
+/// named with the queue-wait counters.
+#[cfg(any(windows, test, target_os = "macos"))]
+pub fn wait_for_last_submission() -> bool {
+    let target = LAST_SEQUENCE.load(Ordering::Acquire);
+    if target == 0 {
+        return true;
+    }
+    // A live session with no shared page proves nothing, so waiting can only
+    // stall the caller for the whole timeout. The degraded channel is already
+    // named by the fence path; apply the mapping and let that count stand.
+    let live_without_page = try_native_queue().is_some_and(|queue| {
+        queue.sink().client_completed_fence().is_none()
+            && queue.sink().last_wire_sequence().is_some()
+    });
+    if live_without_page {
+        return false;
+    }
+    let started = Instant::now();
+    loop {
+        poll_native_fence();
+        let completed = match try_native_queue() {
+            Some(queue) => queue.sink().client_completed_fence(),
+            None => completion_page().as_ref().map(|page| page.completed()),
+        };
+        if completed.is_some_and(|completed| completed >= target) {
+            let micros = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+            NATIVE_QUEUE_WAITS.fetch_add(1, Ordering::Relaxed);
+            NATIVE_QUEUE_WAIT_MICROS_MAX.fetch_max(micros, Ordering::Relaxed);
+            return true;
+        }
+        if started.elapsed() >= NATIVE_QUEUE_WAIT_TIMEOUT {
+            NATIVE_QUEUE_WAIT_TIMEOUTS.fetch_add(1, Ordering::Relaxed);
+            tracing::error!(
+                target,
+                observed = completed.unwrap_or(0),
+                timeout_ms = NATIVE_QUEUE_WAIT_TIMEOUT.as_millis(),
+                "a page-mapping copy was not ordered behind the submissions it follows; the \
+                 guest is continuing after a named timeout instead of blocking forever"
+            );
+            return false;
+        }
+        std::thread::sleep(NATIVE_QUEUE_WAIT_POLL);
+    }
+}
+
 /// Queue waits that timed out without the waited value.
 #[cfg(any(windows, test, target_os = "macos"))]
 pub fn native_queue_wait_timeout_count() -> u64 {
@@ -1482,6 +1613,7 @@ pub fn native_queue_install_client(client: WireV3Client) {
 pub fn native_queue_reset() {
     native_queue().reset(NativeSink::Disconnected(DisconnectedSink));
     LAST_SEQUENCE.store(0, Ordering::Release);
+    *completion_page() = None;
     let abandoned = std::mem::take(&mut *pending_signals());
     drop(abandoned);
     release_retained_on_restart();
@@ -1517,12 +1649,27 @@ pub(crate) fn note_session_restarted(epoch: u64) {
     #[cfg(any(windows, test, target_os = "macos"))]
     {
         LAST_SEQUENCE.store(0, Ordering::Release);
+        // A new session has a new page and its own numbering (from 1). Drop
+        // the page handle cached for the old session, so a poll that finds
+        // the queue busy can never retire a new signal from the old page's
+        // value.
+        *completion_page() = None;
         let released = {
             let mut pending = pending_signals();
-            let released = pending.len();
+            let mut kept = Vec::with_capacity(pending.len());
+            let mut released = 0usize;
             for signal in pending.drain(..) {
-                crate::fence::set(signal.fence as crate::object::This, signal.value);
+                if signal.sequence == DEFERRED_SEQUENCE {
+                    // The frames this signal follows were never handed to the
+                    // old session, so the new one carries them. Completing the
+                    // signal now would publish a value before that work ran.
+                    kept.push(signal);
+                } else {
+                    crate::fence::set(signal.fence as crate::object::This, signal.value);
+                    released += 1;
+                }
             }
+            *pending = kept;
             released
         };
         // The old session's command buffers can never complete the new page;
@@ -3746,6 +3893,9 @@ pub fn submit_recorded_batch_with_root_arguments(
     // publishes those numbers on the completion page, so a fence waits on the
     // wire sequence, never on the guest's process-wide one.
     let wire_sequence = queue.sink().last_wire_sequence();
+    // Frames answered so far: a deferred signal whose frames this flush
+    // carried now has a sequence to wait on.
+    let sent = queue.sent();
     drop(queue);
 
     match outcome {
@@ -3756,6 +3906,7 @@ pub fn submit_recorded_batch_with_root_arguments(
             if fence_sequence != 0 {
                 LAST_SEQUENCE.fetch_max(u64::from(fence_sequence), Ordering::AcqRel);
             }
+            resolve_deferred_signals(sent);
             // Retire anything the GPU finished while this batch was in flight.
             // The queue lock is released above, so this is one atomic load on
             // the caller's thread, never a wait: a title that waits on the
@@ -8644,5 +8795,69 @@ mod tests {
         );
         assert_eq!(queue.pending(), 0, "a refused plan leaves no frame queued");
         assert!(queue.sink().frames.is_empty(), "nothing reached the sink");
+    }
+}
+
+/// Test seams for the fence/writer ordering regressions (Cycle 81).
+///
+/// They wrap the same functions the guest entry points call, so an integration
+/// test can create a fence without a D3D12 device and drive the real
+/// signal/poll/wait bodies. No production entry point uses them.
+#[cfg(any(test, target_os = "macos"))]
+#[doc(hidden)]
+pub mod test_support {
+    use super::*;
+
+    /// Creates a fence and returns it as an opaque handle.
+    pub fn fence_new(initial: u64) -> usize {
+        let mut out: crate::object::This = std::ptr::null();
+        let hr = crate::fence::create(
+            std::ptr::null(),
+            initial,
+            0,
+            &crate::fence::FENCE_IIDS[0],
+            &mut out,
+        );
+        assert_eq!(hr, crate::object::S_OK, "a test fence is created");
+        out as usize
+    }
+
+    /// The fence's current value.
+    pub fn fence_value(fence: usize) -> u64 {
+        crate::fence::value(fence as crate::object::This)
+    }
+
+    /// Drops the test's reference to the fence.
+    pub fn fence_release(fence: usize) {
+        crate::fence::let_go(fence as crate::object::This);
+    }
+
+    /// Records a queue Signal exactly as `queue::signal` does on this path.
+    pub fn signal(fence: usize, value: u64) {
+        signal_native(fence as crate::object::This, value);
+    }
+
+    /// Blocks exactly as `queue::wait` does on this path.
+    pub fn wait(fence: usize, value: u64) -> bool {
+        wait_native(fence as crate::object::This, value)
+    }
+
+    /// The newest submission sequence handed to the host.
+    pub fn last_sequence() -> u64 {
+        LAST_SEQUENCE.load(Ordering::Acquire)
+    }
+
+    /// Orders a page-mapping copy behind the queue's in-flight work.
+    pub fn wait_for_last_submission() -> bool {
+        super::wait_for_last_submission()
+    }
+
+    /// Publishes a completed sequence into a shared page file.
+    pub fn publish_page(path: &std::path::Path, value: u64) -> bool {
+        crate::native_metal::fence_page_guest::GuestFencePage::open(path)
+            .map(|page| {
+                page.publish(value);
+            })
+            .is_some()
     }
 }
