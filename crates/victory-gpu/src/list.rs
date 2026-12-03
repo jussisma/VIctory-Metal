@@ -1830,7 +1830,7 @@ fn resolve_root_view_address(
 
     let _ = this;
     if crate::descriptor::tagged(address) {
-        return match crate::descriptor_view_slot(crate::descriptor::view(address)) {
+        return match descriptor_view_slot(crate::descriptor::view(address)) {
             DescriptorSlot::Live(_, binding) if binding.address != 0 && binding.len != 0 => {
                 bindings::root_buffer_view(resolver, slot, binding.address, binding.len)
             }

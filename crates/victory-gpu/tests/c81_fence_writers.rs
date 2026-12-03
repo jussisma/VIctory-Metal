@@ -19,6 +19,8 @@
 //!
 //! Run one process at a time: the session queue is process-global.
 
+#![cfg(target_os = "macos")]
+
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddrV4, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
