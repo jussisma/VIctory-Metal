@@ -38,6 +38,7 @@ Every engineering cycle follows an evidence-driven loop:
 | Cycle 73 | `e94d2131`, `a08ab78e`, `b955d54e`, `3efb90e1`, `8018ba7c`, `2b045118` | Watchdog attribution, residency-hold cut (16.6×), digest-only pipeline keys (594×), per-slot descriptor evidence | Consent crossed at f3600 (`c73-armed3`: 3,672 presents; `c73-armed2`: 3,633; `c73-armed1`: 0 exceptions in 540 s) | 71 refused submissions (`c73-armed3`: 58 `invalid-argument`, 13 `missing-pipeline`) | Compute drops now a named class; upload/readback named; 56 unresolved table entries and 19 no-RT draws named | 297 indexed draws (`c73-armed3`) | `p95 2.169 ms` / `p99 4.000 ms` (`c73-armed3`, down from `166.089 ms`), `0` GPU faults and `0` failed samples; 13 unresolved decomposed (10 + 1 + 2); world frame still open on upload/readback path |
 | Cycle 74 | `52e8b27f`, `85fc0db5`, `7444641c`, `7753d70a`, `c369e11a`, `e50f3f16`, `1d2b46ad`, `4da2b3c4` | Wire v3 texture-to-buffer readback (opcode 56), share-staged uploads, boxed-copy origin, vector-glyph descriptor reach, initial-PSO bind, deferred USER_DATA constants | 0 crashes (`c74-armed2`: 15,556 presents, binary-identical) | **71 → 0** | compute `attempted = encoded = 15,488`, **0 placeholders** (was 6,205) | `0` | `p50/p95/p99 0.003 / 0.698 / 0.910 ms`, `0` GPU faults and `0` failed samples; named refusals `2,097 → 11`; first-run wizard reached, world pass still open |
 | Cycle 75 | `762169f5`, `86e92f47`, `8990c5a7` | Block-row readbacks, isolated diagnostic controller input, indexed residency membership | Consent crossed automatically. `c75-final` ended on the no-present watchdog after 1,642 presents | 0 | 1,935 / 1,935 encoded, 0 placeholders | 0 indexed | 0 recorded GPU errors, 0 failed samples, 3 privacy-page bands. Lit-world gate open. |
+| Cycle 76 | `8558d5a5`, `de6afaf6`, `48169309`, `e8117fb1`, `d8fbf656`, `461044f6`, `dda6a8c2` | Background fence watcher, lazy colour-format pipeline variants, in-place committed heap-span comparison + execute profiler, compressed texel origins, aliased texture handles per storage shape, shader-carrying heap captures | Consent crossed automatically in every armed boot; `c76-armed7` presented 1,806 frames with **0 refused submissions** and then hit one post-consent GPU page fault and `+0x4e9b54a` | **1 → 0** (`c76-armed7`) | 28,019 / 28,681 encoded, 1,098 placeholders, 0 refused | 0 | Heap phase 55.7 s → 21.5 s cumulative and whole-heap scan 308 GiB → 70.8 GiB at comparable frames; pixel probes unchanged; lit-world gate open |
 
 ---
 
@@ -333,3 +334,66 @@ The working hypothesis was that reliable input would expose the post-consent wor
 | `victory-hle --lib` | 89 | 0 | 0 |
 
 **Open gates.** Attribute the post-consent no-present interval through to the waiting guest work and verify the 540 s, 20-plus-pass lit-world gate. Recheck attachment formats, unresolved translated views and tables, draws without a render target and UAV barriers in that workload. The final boot still recorded a peak of 829 named placed-view refusals in one guest census interval. `c75-armed3` also produced a texture-copy subresource-range refusal that did not reproduce in the fourth boot. The world impact of those classes remains unverified. A draw-level proof and a subsequent clean live screenshot are still required for the privacy-page bands.
+
+### Cycle 76 — Aliased Texture Handles, the Heap Capture Cut and the World-Load GPU Fault
+
+Cycle 76 tested two hypotheses. First: the last host refusal on the world path was a texture identity defect, not a copy bug — two live textures can begin at one guest address with different storage, and both registered under that address, so the second shape reached the host with the first one's extent. Second: the execute phase's cost was dominated by re-scanning descriptor heaps that no submission could have read. Both held.
+
+**The aliased identity (`d8fbf656`).** The first storage shape seen at an address keeps the address as its kind-8 handle; a shape that differs in dimension, format, sample count, extent, mip levels or array layers receives a stable synthetic handle above the 40-bit console GPU address space, and every later user of that shape reuses it. A raw image descriptor that names an aliased address resolves through the live objects and selects the candidate whose extent matches the descriptor rather than trusting the address. Copies, CPU-written uploads, presenter installation, copy-destination notes and the pass-attachment note all key on the same native handle, so a pending upload can no longer be taken by the other shape. `texture_address_has_aliases` makes the raw path fall through to object resolution only for addresses that carry more than one shape; single-shape addresses keep the cheaper registered path. New unit tests prove two shapes at one address receive distinct handles, a compatible user shares the first, and a synthetic handle resolves to its own registration; the identity map is cleared with the pending uploads so tests remain hermetic.
+
+**The capture cut (`d8fbf656`).** A submission that carries no draw or dispatch restates no shader binding a heap could serve, so it is no longer scanned; and one `ExecuteCommandLists` call now captures a heap once for the whole list batch instead of once per list. Under Rosetta the 1.24M-slot view heap has no write watch, so each capture compares its whole span; removing captures is the only lever that does not risk a missed byte.
+
+**The earlier Cycle 76 commits.** `8558d5a5` retires native fences without a guest call, polls the shared fence page lock-free and adds a 5 s no-present sentinel. `de6afaf6` serves a colour pipeline through a same-class format variant, removing the G-buffer `[r32float, rgba8unorm, r8uint]` versus `[r32float, abgr4unorm, r8uint]` refusal. `48169309` compares a committed heap span in place after a `VirtualQuery` check and adds the 10 s cumulative execute-phase profiler that made the heap phase measurable. `e8117fb1` preserves texel origins in compressed texture recasts, which removed the last `a texture copy between these formats does not cover one texel per block` refusal, and introduced the `block_to_texel` operand. `461044f6` makes a refused buffer-to-texture copy log its geometry. `dda6a8c2` repairs the Cycle 74 boxed-copy test target that the new operand had broken; no matrix built that target before.
+
+**ADR-C76-1 — Aliased texture identity.** Distinct kind-8 handles per storage shape at one guest address, resolved by the descriptor's extent, with every copy, upload, presenter and attachment key on the native handle.
+
+**ADR-C76-2 — Shader-carrying heap captures.** Only submissions with a draw or dispatch are captured, once per `ExecuteCommandLists` call. Deferred alternative: dirty-range tracking from the backend's own view and copy hooks, because this title also writes descriptor bytes directly and a missed range would silently desynchronise the host heap.
+
+**ADR-C76-3 — Named copy geometry.** A buffer-to-texture copy that leaves the destination extent logs the destination handle, mip, slice, texture width/height/mip count, pixel format, checked level extent and origin/extent before returning the same `InvalidArg`.
+
+**Live measurements (Apple M4 Max, 16 CPU cores, 64 GiB, macOS 27.0, optimized `diag` on both sides, 1280 × 720 window, 3840 × 2160 probe surface, 540 s requested window, 600 s guard, armed GPU fault recorder, framegraph probe `every:600`).**
+
+| Boot | Commits | Window presents | Window p50 / p95 / p99 (ms) | Host p50 / p95 / p99 (ms) | Refused submissions | GPU faults | Consent | Outcome |
+|---|---|---:|---|---|---:|---:|---|---|
+| `c75-final` | `762169f5`..`8990c5a7` | 1,642 | 35.288 / 217.716 / 520.865 | 0.005 / 0.995 / 2.045 | 0 | 0 | no | `+0x23cf683` before consent |
+| `c76-armed3` | `48169309` | 1,822 | 33.360 / 195.431 / 398.320 | 0.006 / 1.650 / 3.612 | 1 | 0 | f1200 | `+0x23cf683` |
+| `c76-armed4` | `e8117fb1` | 1,831 | 33.368 / 210.536 / 577.556 | 0.006 / 1.823 / 3.710 | 1 | 0 | f1200 | `+0x4e9b54a` read `0x7e00ff000000003f` |
+| `c76-armed6` | `e8117fb1` + capture cut | 2,028 | 33.358 / 196.237 / 1,492.436 | 0.004 / 2.074 / 4.010 | 1 | 0 | f1800 | `+0x4e9b54a` read `0xc` |
+| `c76-armed7` | `461044f6` (aliased handles) | 1,806 | 33.359 / 202.170 / 519.755 | 0.004 / 1.810 / 3.702 | **0** | **1** | f1200 | `+0x4e9b54a` read `0xb1c0b67d2ded106c` after one GPU page fault |
+| `c76-final` | `dda6a8c2` (final, binary-identical) | 1,834 | 33.367 / 193.348 / 448.228 | 0.004 / 1.810 / 3.823 | 0 | 0 | f1200 | `+0x4e9b54a` read `0x7e00020000b2190c`; the page fault did not reproduce |
+
+Every armed boot crossed the privacy page automatically with the diagnostic controller walk. The post-consent surface stayed uniform (probe at f1800: one luma bucket), so no lit-world frame was captured.
+
+**Heap phase, cumulative over the 10 s execute profile.**
+
+| Boot | Frame | Lists | Heap phase (ms) | Captures | Scan (MiB) | Scan (ms) |
+|---|---:|---:|---:|---:|---:|---:|
+| `c76-armed3` | 1,822 | 10,137 | 55,683 | 16,629 | 315,986 | 14,574 |
+| `c76-armed4` | 1,830 | 10,848 | 37,359 | 18,035 | 342,701 | 15,230 |
+| `c76-armed6` | 2,025 | 12,951 | 31,840 | 4,616 | 87,746 | 4,629 |
+| `c76-armed7` | 1,803 | 9,776 | 21,474 | 3,818 | 72,545 | 3,758 |
+| `c76-final` | 1,831 | 10,017 | 23,671 | 3,891 | 73,951 | 3,829 |
+
+The in-place committed-span comparison took the per-capture cost from 3.35 ms to 2.07 ms; the capture cut then removed 79 % of captures and 79 % of scanned bytes without changing what the host receives. At the same frame count (`c76-armed3` f1,822 versus `c76-final` f1,831) the heap phase fell from 55.7 s to 23.7 s (`-57 %`), captures from 16,629 to 3,891 (`-77 %`) and scanned bytes from 308 GiB to 72.2 GiB (`-77 %`).
+
+**What the aliased identity proved.** `c76-armed7` recorded `host_refused_submissions=0` where `armed3`, `armed4` and `armed6` each recorded one `invalid-argument` refusal, and `armed4`'s was exactly `buffer-to-texture copy exceeds the destination extent`. The guest already refuses an upload box outside its own subresource, so only a host texture smaller than the guest description could produce that refusal.
+
+**New frontier: a post-consent GPU page fault.** `c76-armed7` reached the world work with no refused submission and then faulted on the GPU: submission 4007, `kIOGPUCommandBufferCallbackErrorPageFault`, on a render encoder whose pipeline `13209` the guest had registered as a mesh stage ten seconds earlier; the recorder attributes no shader hash to mesh pipelines. Metal reports no fault address. The guest died at `+0x4e9b54a` ten seconds later reading `0xb1c0b67d2ded106c`. Disassembly of the guest image at that RVA shows a container capacity walk (`mov 0xc(%rcx),%eax` with `rcx = [r15+8]`) whose list payload is garbage — the same site Cycle 73 read `0x7520` and Cycle 74 read `0x7e0000957e00060d` from. `c76-armed7` encoded 28,019 of 28,681 attempted compute dispatches with 1,098 counted placeholders and zero refused draws. The fault did not reproduce in the final binary-identical boot `c76-final`, which recorded `errors=0` across 8,676 encoded passes and 31,908 of 32,758 encoded dispatches, then died at the same `+0x4e9b54a` read of `0x7e00020000b2190c`. The page fault is therefore intermittent, not a fixed part of the post-consent path.
+
+**Negative results.** The capture cut changed cost, not any refusal class. The privacy page still shows stretched text rows: the streak census over `c76-final/shots/shot-0060.png` reports 18 stretched rows in 14 bands (rows 208–218 and 396–524), with rows 212–216 the subset named in Cycles 74–75, so they are not an aliased-texture bind. The post-consent capture `shot-0075.png` reports zero bands. `armed4` and `armed6` each still recorded exactly one refused submission. Whether the page fault is caused by the new identity mapping or merely exposed by reaching the world work is not separated: no control boot of `d8fbf656` with the aliasing filter disabled was run.
+
+**Validation.** Both `diag` builds, both `--all-targets` checks and `git diff --check` passed. The serialized matrix ran 41 steps and all passed, including every Cycle 66–76 `victory-metal` GPU target and every Cycle 66–76 `victory-gpu` target (33 targets, 814 tests) under `MTL_DEBUG_LAYER=1` inside the GPU lock.
+
+| Suite | Passed | Failed | Ignored |
+|---|---:|---:|---:|
+| `victory-shader` | 460 | 0 | 5 |
+| `victory-gpu --lib` | 711 | 0 | 1 |
+| `victory-metal --lib` | 942 | 0 | 11 |
+| `victory-hle --lib` | 89 | 0 | 0 |
+
+**Open gates.**
+1. The intermittent post-consent GPU page fault on render pipeline `13209` (mesh stage): it fired in `c76-armed7` and not in `c76-final`. Name the binding and separate the aliased-handle mapping from the world work it exposed, with a control boot of the identity change disabled.
+2. The `+0x4e9b54a` container walk reads a garbage payload pointer; it follows the GPU fault and is not separately attributable.
+3. The privacy page's three stretched rows.
+4. `no compute pipeline was bound on this list generation` remains the largest named refusal (1,286 in `c76-armed7`).
+5. Residency catch-up after a mass registration is still quadratic.
