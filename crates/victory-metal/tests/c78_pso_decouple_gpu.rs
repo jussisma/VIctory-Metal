@@ -421,11 +421,13 @@ fn a_submit_of_an_already_compiled_pipeline_does_not_wait_for_a_compile() {
         std::thread::sleep(Duration::from_millis(1));
     }
 
-    // Measure a submit+present of the already-compiled pipeline. Take the best
-    // of a few attempts: the decisive claim is that the state lock is not held
-    // across any worker's compile, so one prompt acquisition proves it.
-    let mut best_wall = Duration::MAX;
-    let mut best_lock = Duration::MAX;
+    // Measure a submit+present of the already-compiled pipeline. The first
+    // attempt is decisive: it starts while a worker is still inside the compile
+    // hook, so on the base revision it blocks behind that worker's state lock
+    // for the whole hook delay. Later attempts are reported only.
+    let mut first_wall = Duration::MAX;
+    let mut first_lock = Duration::MAX;
+    let mut attempts = Vec::new();
     for attempt in 0..ATTEMPTS {
         let before = state_lock_wait_stats().total_us;
         let started = Instant::now();
@@ -435,10 +437,13 @@ fn a_submit_of_an_already_compiled_pipeline_does_not_wait_for_a_compile() {
                 &allocations,
             )
             .expect("the probe submission encodes");
-        best_wall = best_wall.min(started.elapsed());
-        best_lock = best_lock.min(Duration::from_micros(
-            state_lock_wait_stats().total_us.saturating_sub(before),
-        ));
+        let wall = started.elapsed();
+        let lock = Duration::from_micros(state_lock_wait_stats().total_us.saturating_sub(before));
+        if attempt == 0 {
+            first_wall = wall;
+            first_lock = lock;
+        }
+        attempts.push((wall, lock));
         assert_eq!(reply.status, ReplyStatus::Ok);
     }
 
@@ -452,18 +457,22 @@ fn a_submit_of_an_already_compiled_pipeline_does_not_wait_for_a_compile() {
     drop(vertices);
 
     assert!(
-        best_lock < MAX_LOCK_WAIT,
-        "probe waited {best_lock:?} for the device state lock while {WORKERS} variants compiled"
+        first_lock < MAX_LOCK_WAIT,
+        "probe waited {first_lock:?} for the device state lock while {WORKERS} variants compiled"
     );
     assert!(
-        best_wall < MAX_LOCK_WAIT,
-        "probe submit+present took {best_wall:?} while {WORKERS} variants compiled"
+        first_wall < MAX_LOCK_WAIT,
+        "probe submit+present took {first_wall:?} while {WORKERS} variants compiled"
     );
     eprintln!(
         "c78pso verdict: compile_delay_ms={COMPILE_DELAY_MS} workers={WORKERS} \
-         probe_wall_us={} probe_lock_wait_us={} hook={:?}",
-        best_wall.as_micros(),
-        best_lock.as_micros(),
+         probe_wall_us={} probe_lock_wait_us={} attempts={:?} hook={:?}",
+        first_wall.as_micros(),
+        first_lock.as_micros(),
+        attempts
+            .iter()
+            .map(|(wall, lock)| (wall.as_micros(), lock.as_micros()))
+            .collect::<Vec<_>>(),
         compile_test_hook_stats(),
     );
 }
