@@ -901,6 +901,20 @@ impl VertexLayout {
     /// slot, the first float-shaped attribute of the slot is used; a slot that
     /// declares neither returns `None` and the caller keeps its legacy offset.
     pub fn position_offset(&self, buffer: u8) -> Option<u32> {
+        self.position_attribute(buffer).map(|attribute| attribute.offset)
+    }
+
+    /// The position attribute of `buffer`, with its declared format.
+    ///
+    /// The expansion that synthesizes a rectangle's fourth corner computes
+    /// `p0 + p2 - p1` in the position's own component space, so it needs the
+    /// format as well as the offset. The live text family declares a
+    /// two-component position at byte 8 with a 16-byte stride; reading those
+    /// bytes as `float2` when the descriptor says `short2`/`short_norm2`
+    /// interprets the second pair of 16-bit components as one `f32`, and the
+    /// synthesized corner leaves the viewport. This selects the same attribute
+    /// [`Self::position_offset`] has always selected, never a different one.
+    pub fn position_attribute(&self, buffer: u8) -> Option<&VertexAttribute> {
         self.attributes
             .iter()
             .find(|attribute| {
@@ -914,7 +928,6 @@ impl VertexLayout {
                         && format_can_carry_position(attribute.format)
                 })
             })
-            .map(|attribute| attribute.offset)
     }
 
     /// The smallest stride one slot's declared attributes fit in: the aligned

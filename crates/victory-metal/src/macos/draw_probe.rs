@@ -1057,17 +1057,47 @@ pub const GLYPH_PROBE_ENV: &str = "VICTORY_METAL_GLYPH_PROBE";
 /// Environment variable naming the capture output directory.
 pub const GLYPH_DUMP_DIR_ENV: &str = "VICTORY_METAL_GLYPH_DUMP_DIR";
 /// Hard cap on captured draws.
-pub const MAX_GLYPH_CAPTURES: usize = 8;
+///
+/// 32 is enough to reach the non-indexed rect-list text family behind the
+/// first UI pipelines on the privacy page while keeping the dump bounded.
+pub const MAX_GLYPH_CAPTURES: usize = 32;
 /// Most pipeline ids one explicit arm may name.
 pub const MAX_GLYPH_ARM_PIPELINES: usize = 8;
 /// Descriptor bytes captured per bound table (the live table window).
-pub const GLYPH_TABLE_BYTES: usize = 0x80;
+///
+/// 1,280 bytes is 40 32-byte slots: enough to include the translated-heap
+/// slots the vector-glyph program names (32 and 33) without capturing the
+/// title's multi-megabyte heap.
+pub const GLYPH_TABLE_BYTES: usize = 0x500;
 /// Bytes captured from the start of each bound vertex buffer at the draw offset.
-pub const GLYPH_BUFFER_BYTES: usize = 256;
+///
+/// Cycle 80 raised this from 256: the live text-run draw binds a 16-byte
+/// stride, so 2 KiB holds 128 vertices. The 256-byte window held only 16
+/// vertices and could not correlate the extreme vertex with a census band.
+pub const GLYPH_BUFFER_BYTES: usize = 2048;
 /// Bytes captured from the index buffer.
-pub const GLYPH_INDEX_BYTES: usize = 512;
+///
+/// 8 KiB holds the whole 3,903-index live text run (`uint16`), so the first
+/// and last triangle of one run are both in the capture. The draw's declared
+/// index length still bounds the read.
+pub const GLYPH_INDEX_BYTES: usize = 8192;
 /// Bytes captured from a bound table buffer entry (the per-draw block window).
-pub const GLYPH_CONSTANT_BYTES: usize = 256;
+///
+/// 512 bytes reaches `+0x160` (the projection the console program loads
+/// through this entry) and `+0x180` (the same projection at the true block
+/// origin when the block starts `0x20` into the bound descriptor). The read is
+/// bounded by the allocation, not by the narrower wire view length, because
+/// the question is exactly what the shader reaches past that view.
+pub const GLYPH_CONSTANT_BYTES: usize = 0x200;
+/// Largest referenced-vertex span one capture may add whole.
+///
+/// A text run reaches a contiguous vertex range; when that range is small
+/// enough this window shows every referenced vertex, so the extreme one can be
+/// read directly instead of inferred from a head/tail sample.
+pub const GLYPH_SPAN_BYTES: usize = 16 * 1024;
+/// Most whole-span windows one capture may add (the position stream is the one
+/// that matters; every extra span counts against the byte cap).
+pub const MAX_GLYPH_SPANS: usize = 2;
 /// Total bytes one capture may write (before hex expansion and headers).
 pub const GLYPH_CAPTURE_BYTE_CAP: usize = 64 * 1024;
 /// `auto` selects a draw whose decoded position extent exceeds this magnitude.
@@ -1347,6 +1377,10 @@ pub struct GlyphCapture {
     pub buffers: Vec<GlyphCaptureBuffer>,
     /// The index buffer window.
     pub index: Option<GlyphCaptureBuffer>,
+    /// Lowest index word the draw reaches, when indexed.
+    pub index_min: Option<u32>,
+    /// Highest index word the draw reaches, when indexed.
+    pub index_max: Option<u32>,
 }
 
 fn hex_bytes(bytes: &[u8]) -> String {
@@ -1442,6 +1476,15 @@ pub fn write_glyph_capture(capture: &GlyphCapture) -> Option<std::path::PathBuf>
         capture.index_type.unwrap_or("none")
     ));
     meta.push_str(&format!("index_offset={}\n", capture.index_offset));
+    meta.push_str(&format!(
+        "index_min={}\nindex_max={}\n",
+        capture
+            .index_min
+            .map_or_else(|| "none".to_string(), |value| value.to_string()),
+        capture
+            .index_max
+            .map_or_else(|| "none".to_string(), |value| value.to_string()),
+    ));
     match capture.viewport {
         Some(viewport) => meta.push_str(&format!(
             "viewport={},{},{},{},{},{}\n",
@@ -2236,6 +2279,90 @@ mod tests {
     }
 
     #[test]
+    fn the_glyph_buffer_window_holds_128_sixteen_byte_vertices_under_the_cap() {
+        // The live text run binds a 16-byte stride; the window must reach 128
+        // vertices so an extreme vertex can be correlated with its index.
+        assert_eq!(GLYPH_BUFFER_BYTES, 2048);
+        assert_eq!(GLYPH_BUFFER_BYTES / 16, 128);
+        assert!(GLYPH_INDEX_BYTES >= 2 * 1024, "the index window holds 2,048 u16");
+
+        let _guard = env_guard();
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos());
+        let root = std::env::temp_dir().join(format!("victory-c80-glyph-bound-{stamp}"));
+        std::fs::create_dir_all(&root).expect("create capture root");
+        // SAFETY: the test holds the environment guard.
+        unsafe {
+            std::env::set_var(GLYPH_DUMP_DIR_ENV, &root);
+        }
+        // The bounded window is exactly what the producer hands over, so a
+        // capture made of every window at once must still fit the byte cap.
+        let buffer = |slot: u32| GlyphCaptureBuffer {
+            label: format!("vb-slot{slot}"),
+            slot,
+            offset: 0,
+            stride: 16,
+            length: 16 * 128,
+            bytes: vec![0xCD; GLYPH_BUFFER_BYTES],
+        };
+        let capture = GlyphCapture {
+            pipeline_id: 8801,
+            draw_index: 0,
+            indexed: false,
+            topology: "triangle_list",
+            vertex_count: 3903,
+            instance_count: 1,
+            first_vertex: 0,
+            start_instance: 0,
+            base_vertex: 0,
+            index_type: None,
+            index_offset: 0,
+            viewport: None,
+            scissor: None,
+            vertex_bounds: None,
+            attributes: Vec::new(),
+            layout: Vec::new(),
+            tables: Vec::new(),
+            buffers: (0..8).map(buffer).collect(),
+            index: Some(GlyphCaptureBuffer {
+                label: "index".to_string(),
+                slot: 0,
+                offset: 0,
+                stride: 0,
+                length: GLYPH_INDEX_BYTES as u64,
+                bytes: vec![0xAB; GLYPH_INDEX_BYTES],
+            }),
+            index_min: Some(0),
+            index_max: Some(3902),
+        };
+        let dir = write_glyph_capture(&capture).expect("capture writes");
+        let vertex_hex = std::fs::read_to_string(dir.join("vb-slot0.hex")).expect("vertex window");
+        assert!(
+            vertex_hex.contains(&"cd".repeat(GLYPH_BUFFER_BYTES)),
+            "the 2 KiB window is written whole"
+        );
+        let index_hex = std::fs::read_to_string(dir.join("index.hex")).expect("index window");
+        assert!(
+            index_hex.contains(&"ab".repeat(GLYPH_INDEX_BYTES)),
+            "the index window is written whole"
+        );
+        let mut total = 0u64;
+        for entry in std::fs::read_dir(&dir).expect("list") {
+            total += entry.expect("entry").metadata().expect("metadata").len();
+        }
+        assert!(
+            total as usize <= GLYPH_CAPTURE_BYTE_CAP,
+            "the full set of windows {total} stays inside the {GLYPH_CAPTURE_BYTE_CAP}-byte cap"
+        );
+        // SAFETY: the test holds the environment guard.
+        unsafe {
+            std::env::remove_var(GLYPH_DUMP_DIR_ENV);
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn a_glyph_capture_writes_bounded_hex_outside_the_repository() {
         let _guard = env_guard();
         reset_glyph_capture();
@@ -2310,6 +2437,8 @@ mod tests {
                 length: 12,
                 bytes: vec![0, 0, 1, 0, 2, 0],
             }),
+            index_min: Some(0),
+            index_max: Some(2),
         };
         let dir = write_glyph_capture(&capture).expect("capture writes");
         assert!(dir.starts_with(&root), "{dir:?}");

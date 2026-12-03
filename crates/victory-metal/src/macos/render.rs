@@ -32,7 +32,9 @@ use crate::macos::device::{DirectMetalTransport, RegisteredBuffer};
 use crate::macos::objc::{self, AutoreleasePool, MTLSize, ObjcObject};
 use crate::macos::registry::{FormatKind, TextureFormat};
 use crate::macos::texture::VmTextureId;
-use crate::macos::vertex_layout::{VertexBindingSelector, vertex_binding_selector};
+use crate::macos::vertex_layout::{
+    VertexBindingSelector, VertexFormat, vertex_binding_selector,
+};
 use crate::transport::MetalError;
 use crate::wire_v3::{
     BlendState, CommandV3, DepthStencilState, IndexFormat, MAX_COLOR_ATTACHMENTS, PrimitiveTopology,
@@ -889,20 +891,148 @@ pub(crate) fn plan_rect_list_vertexless(
     Ok(chunks)
 }
 
-/// Reads the two `f32` position components of one rect-list vertex.
-fn read_rect_list_position(vertex: &[u8], position_offset: usize) -> [f32; 2] {
+/// Bytes the two position components of one rect-list vertex occupy.
+///
+/// The legacy (no layout) form is `float2`, 8 bytes. A declared position can be
+/// `half2`, `short2`, `short_norm2`, and so on; the expansion must read and
+/// write exactly the width the descriptor fetches.
+fn rect_list_position_bytes(format: Option<VertexFormat>) -> usize {
+    format.map_or(RECT_LIST_POSITION_BYTES, |format| {
+        2 * usize::from(format.component_size())
+    })
+}
+
+/// One format group from a `VertexFormat` code: 0 float, 1 half, 2 uint8,
+/// 3 sint8, 4 unorm8, 5 snorm8, 6 uint16, 7 sint16, 8 unorm16, 9 snorm16,
+/// 10 uint32, 11 sint32.
+fn position_group(format: VertexFormat) -> usize {
+    usize::from((format.code() - 1) / 4)
+}
+
+fn f16_bits_to_f32(bits: u16) -> f32 {
+    let sign = if bits & 0x8000 != 0 { -1.0 } else { 1.0 };
+    let exponent = i32::from((bits >> 10) & 0x1f);
+    let fraction = f32::from(bits & 0x03ff);
+    match exponent {
+        0 if fraction == 0.0 => sign * 0.0,
+        0 => sign * fraction * 2f32.powi(-24),
+        31 if fraction == 0.0 => sign * f32::INFINITY,
+        31 => f32::NAN,
+        _ => sign * (1.0 + fraction / 1024.0) * 2f32.powi(exponent - 15),
+    }
+}
+
+fn f32_to_f16_bits(value: f32) -> u16 {
+    let bits = value.to_bits();
+    let sign = ((bits >> 31) & 1) as u16;
+    let unbiased = ((bits >> 23) & 0xff) as i32 - 127;
+    let exponent = unbiased + 15;
+    let fraction = (bits >> 13) & 0x03ff;
+    if value.is_nan() {
+        return (sign << 15) | 0x7e00;
+    }
+    if exponent >= 0x1f {
+        return (sign << 15) | 0x7c00;
+    }
+    if exponent <= 0 {
+        // Subnormal or zero: shift the mantissa into the 10-bit field.
+        if exponent < -10 {
+            return sign << 15;
+        }
+        let mantissa = (bits & 0x7f_ffff) | 0x80_0000;
+        let shift = 14 - exponent;
+        return (sign << 15) | ((mantissa >> shift) as u16 & 0x03ff);
+    }
+    (sign << 15) | ((exponent as u16) << 10) | (fraction as u16)
+}
+
+fn decode_position_component(format: VertexFormat, bytes: &[u8]) -> f32 {
+    match position_group(format) {
+        0 => f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
+        1 => f16_bits_to_f32(u16::from_le_bytes([bytes[0], bytes[1]])),
+        2 => f32::from(bytes[0]),
+        3 => f32::from(i8::from_le_bytes([bytes[0]])),
+        4 => f32::from(bytes[0]) / 255.0,
+        5 => (f32::from(i8::from_le_bytes([bytes[0]])) / 127.0).clamp(-1.0, 1.0),
+        6 => f32::from(u16::from_le_bytes([bytes[0], bytes[1]])),
+        7 => f32::from(i16::from_le_bytes([bytes[0], bytes[1]])),
+        8 => f32::from(u16::from_le_bytes([bytes[0], bytes[1]])) / 65535.0,
+        9 => (f32::from(i16::from_le_bytes([bytes[0], bytes[1]])) / 32767.0).clamp(-1.0, 1.0),
+        10 => u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as f32,
+        _ => i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as f32,
+    }
+}
+
+fn encode_position_component(format: VertexFormat, value: f32) -> Vec<u8> {
+    match position_group(format) {
+        0 => value.to_le_bytes().to_vec(),
+        1 => f32_to_f16_bits(value).to_le_bytes().to_vec(),
+        2 => vec![value.clamp(0.0, 255.0).round() as u8],
+        3 => vec![(value.clamp(-128.0, 127.0).round() as i8).to_le_bytes()[0]],
+        4 => vec![(value.clamp(0.0, 1.0) * 255.0).round() as u8],
+        5 => vec![(value.clamp(-1.0, 1.0) * 127.0).round() as i8 as u8],
+        6 => (value.clamp(0.0, 65535.0).round() as u16)
+            .to_le_bytes()
+            .to_vec(),
+        7 => (value.clamp(-32768.0, 32767.0).round() as i16)
+            .to_le_bytes()
+            .to_vec(),
+        8 => ((value.clamp(0.0, 1.0) * 65535.0).round() as u16)
+            .to_le_bytes()
+            .to_vec(),
+        9 => ((value.clamp(-1.0, 1.0) * 32767.0).round() as i16)
+            .to_le_bytes()
+            .to_vec(),
+        10 => (value.clamp(0.0, u32::MAX as f32) as u32)
+            .to_le_bytes()
+            .to_vec(),
+        _ => (value.clamp(i32::MIN as f32, i32::MAX as f32) as i32)
+            .to_le_bytes()
+            .to_vec(),
+    }
+}
+
+/// Reads the two position components of one rect-list vertex in the declared
+/// format. `None` without a layout keeps the legacy `float2` read.
+fn read_rect_list_position(
+    vertex: &[u8],
+    position_offset: usize,
+    format: Option<VertexFormat>,
+) -> Option<[f32; 2]> {
+    let width = format.map_or(4, |format| usize::from(format.component_size()));
     let at = position_offset;
-    let x = f32::from_le_bytes(
-        vertex[at..at + 4]
-            .try_into()
-            .expect("rect-list vertex holds a float2 position"),
-    );
-    let y = f32::from_le_bytes(
-        vertex[at + 4..at + 8]
-            .try_into()
-            .expect("rect-list vertex holds a float2 position"),
-    );
-    [x, y]
+    if at.checked_add(2 * width)? > vertex.len() {
+        return None;
+    }
+    let format = format.unwrap_or_else(|| VertexFormat::with_components(VertexFormat::FLOAT, 2)
+        .expect("float2 is a valid format"));
+    let x = decode_position_component(format, &vertex[at..at + width]);
+    let y = decode_position_component(format, &vertex[at + width..at + 2 * width]);
+    Some([x, y])
+}
+
+/// Writes two position components back in the declared format.
+fn write_rect_list_position(
+    vertex: &mut [u8],
+    position_offset: usize,
+    format: Option<VertexFormat>,
+    position: [f32; 2],
+) -> bool {
+    let format = format.unwrap_or_else(|| {
+        VertexFormat::with_components(VertexFormat::FLOAT, 2).expect("float2 is a valid format")
+    });
+    let width = usize::from(format.component_size());
+    let Some(end) = position_offset.checked_add(2 * width) else {
+        return false;
+    };
+    if end > vertex.len() {
+        return false;
+    }
+    let x = encode_position_component(format, position[0]);
+    let y = encode_position_component(format, position[1]);
+    vertex[position_offset..position_offset + width].copy_from_slice(&x);
+    vertex[position_offset + width..end].copy_from_slice(&y);
+    true
 }
 
 /// Index width for indexed draws.
@@ -3755,6 +3885,7 @@ impl<'a> RenderEncoder<'a> {
             vertex_count,
             None,
             RECT_LIST_POSITION_OFFSET,
+            None,
         )
     }
 
@@ -3928,6 +4059,7 @@ impl<'a> RenderEncoder<'a> {
                 vertex_count,
                 attribute_stride,
                 RECT_LIST_POSITION_OFFSET,
+                None,
             )
         }
     }
@@ -3935,11 +4067,13 @@ impl<'a> RenderEncoder<'a> {
     /// Expands a rect list whose position starts at `position_offset` bytes.
     ///
     /// `position_offset` is the byte the installed descriptor fetches the
-    /// `float2` position from inside one vertex record. The three guest corners
-    /// are copied verbatim; only the synthesized fourth corner is read from and
-    /// written to that offset. A colour-first UI record (`R8G8B8A8_UNORM` at 0,
-    /// `R32G32_FLOAT` at 4) therefore keeps its colour bytes instead of having
-    /// `p3` computed from them.
+    /// position from inside one vertex record, and `position_format` is the
+    /// width it fetches (`float2`, `half2`, `short2`, `short_norm2`, ...). The
+    /// three guest corners are copied verbatim; only the synthesized fourth
+    /// corner is read from and written to that offset in the declared format.
+    /// A colour-first UI record (`R8G8B8A8_UNORM` at 0, `R32G32_FLOAT` at 4)
+    /// therefore keeps its colour bytes instead of having `p3` computed from
+    /// them, and a `short_norm2` text position is not read as one `f32`.
     ///
     /// # Safety
     ///
@@ -3955,6 +4089,7 @@ impl<'a> RenderEncoder<'a> {
         vertex_count: usize,
         attribute_stride: Option<usize>,
         position_offset: usize,
+        position_format: Option<VertexFormat>,
     ) -> Result<RectListOutcome, MetalError> {
         if vertex_buffer.is_null() {
             return Ok(self.refuse_rect_list(RectListRefusal::BufferNotCpuReadable));
@@ -3991,6 +4126,7 @@ impl<'a> RenderEncoder<'a> {
             vertex_count,
             attribute_stride,
             position_offset,
+            position_format,
         )
     }
 
@@ -4009,11 +4145,13 @@ impl<'a> RenderEncoder<'a> {
         vertex_count: usize,
         attribute_stride: Option<usize>,
         position_offset: usize,
+        position_format: Option<VertexFormat>,
     ) -> Result<RectListOutcome, MetalError> {
         if stride == 0 {
             return Ok(self.refuse_rect_list(RectListRefusal::ZeroStride));
         }
-        let Some(minimum) = position_offset.checked_add(RECT_LIST_POSITION_BYTES) else {
+        let position_bytes = rect_list_position_bytes(position_format);
+        let Some(minimum) = position_offset.checked_add(position_bytes) else {
             return Ok(self.refuse_rect_list(RectListRefusal::VertexRangeUnreadable));
         };
         if stride < minimum {
@@ -4056,15 +4194,32 @@ impl<'a> RenderEncoder<'a> {
                 .copy_from_slice(&three[stride..2 * stride]);
             expanded[dest_at + 2 * stride..dest_at + 3 * stride]
                 .copy_from_slice(&three[2 * stride..3 * stride]);
-            let p0 = read_rect_list_position(&three[..stride], position_offset);
-            let p1 = read_rect_list_position(&three[stride..2 * stride], position_offset);
-            let p2 = read_rect_list_position(&three[2 * stride..3 * stride], position_offset);
+            let (Some(p0), Some(p1), Some(p2)) = (
+                read_rect_list_position(&three[..stride], position_offset, position_format),
+                read_rect_list_position(
+                    &three[stride..2 * stride],
+                    position_offset,
+                    position_format,
+                ),
+                read_rect_list_position(
+                    &three[2 * stride..3 * stride],
+                    position_offset,
+                    position_format,
+                ),
+            ) else {
+                return Ok(self.refuse_rect_list(RectListRefusal::VertexRangeUnreadable));
+            };
             let p3 = [p0[0] + p2[0] - p1[0], p0[1] + p2[1] - p1[1]];
             let fourth = dest_at + 3 * stride;
             expanded[fourth..fourth + stride].copy_from_slice(&three[..stride]);
-            let position = fourth + position_offset;
-            expanded[position..position + 4].copy_from_slice(&p3[0].to_le_bytes());
-            expanded[position + 4..position + 8].copy_from_slice(&p3[1].to_le_bytes());
+            if !write_rect_list_position(
+                &mut expanded[fourth..fourth + stride],
+                position_offset,
+                position_format,
+                p3,
+            ) {
+                return Ok(self.refuse_rect_list(RectListRefusal::VertexRangeUnreadable));
+            }
             // The corners of the first rectangle are exactly the clip-space
             // positions vertex ids 0..4 of this draw are fed, so publishing them
             // is a measurement of what the expansion wrote, not a re-derivation.
@@ -11788,6 +11943,42 @@ mod tests {
         assert_eq!(
             plan_rect_list_vertexless(0, 0),
             Err(RectListRefusal::VertexCountNotRectMultiple)
+        );
+    }
+
+    /// The rect-list expansion reads the declared position width, not eight
+    /// bytes as `float2`. The live text family declares a two-component
+    /// position at byte 8 in a 16-byte record; a `short_norm2` pair there is
+    /// two 16-bit components, and reading it as `float2` folds the second
+    /// pair of components into the first `f32`, which is what sent the
+    /// synthesized fourth corner off-viewport.
+    #[test]
+    fn rect_list_reads_the_declared_position_format() {
+        let snorm2 = VertexFormat::with_components(VertexFormat::SNORM16, 2).expect("snorm2");
+        assert_eq!(rect_list_position_bytes(Some(snorm2)), 4);
+        assert_eq!(rect_list_position_bytes(None), 8);
+
+        // Vertex bytes: colour at 0, position `short_norm2` at 8, stride 16.
+        let mut vertex = [0u8; 16];
+        vertex[8..10].copy_from_slice(&(-32767i16).to_le_bytes());
+        vertex[10..12].copy_from_slice(&(16384i16).to_le_bytes());
+        let read = read_rect_list_position(&vertex, 8, Some(snorm2)).expect("snorm2 reads");
+        assert!((read[0] + 1.0).abs() < 1e-6, "x reads -1, got {}", read[0]);
+        assert!((read[1] - 0.5).abs() < 1e-4, "y reads 0.5, got {}", read[1]);
+
+        // Writing the synthesized corner back round-trips the same widths.
+        assert!(write_rect_list_position(&mut vertex, 8, Some(snorm2), [-0.25, 0.75]));
+        let read = read_rect_list_position(&vertex, 8, Some(snorm2)).expect("snorm2 re-reads");
+        assert!((read[0] + 0.25).abs() < 1e-4, "x round-trips, got {}", read[0]);
+        assert!((read[1] - 0.75).abs() < 1e-4, "y round-trips, got {}", read[1]);
+
+        // The legacy no-layout path is unchanged: two little-endian f32.
+        let mut legacy = [0u8; 16];
+        legacy[8..12].copy_from_slice(&0.25f32.to_le_bytes());
+        legacy[12..16].copy_from_slice(&(-0.5f32).to_le_bytes());
+        assert_eq!(
+            read_rect_list_position(&legacy, 8, None),
+            Some([0.25, -0.5])
         );
     }
 
