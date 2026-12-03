@@ -1541,6 +1541,45 @@ pub fn note_pipeline_shader(pipeline_id: u64, shader: u64) {
     lock_recorder().note_pipeline_shader(pipeline_id, shader);
 }
 
+/// Committed fences and the recorder submission each one is (Cycle 79).
+///
+/// The recorder numbers armed command buffers itself; a transport fence is the
+/// wire sequence. The GPU-wait watchdog and the slow-buffer line only know the
+/// fence, so the commit path records the pair here, bounded to the most recent
+/// [`MAX_FENCE_SEQUENCES`].
+static FENCE_SEQUENCES: Mutex<std::collections::VecDeque<(u64, u64)>> =
+    Mutex::new(std::collections::VecDeque::new());
+/// Fence-to-submission pairs kept for [`describe_fence`].
+pub const MAX_FENCE_SEQUENCES: usize = 1024;
+
+/// Records that `fence` is committed as `command_buffer` (armed only).
+pub fn note_fence(fence: u64, command_buffer: objc::Id) {
+    if !armed() || command_buffer.is_null() {
+        return;
+    }
+    let (sequence, _frame) = lock_recorder().sequence_for(command_buffer as usize);
+    if sequence == 0 {
+        return;
+    }
+    let mut pairs = FENCE_SEQUENCES.lock().unwrap_or_else(|e| e.into_inner());
+    if pairs.len() >= MAX_FENCE_SEQUENCES {
+        pairs.pop_front();
+    }
+    pairs.push_back((fence, sequence));
+}
+
+/// [`describe_submission`] for a transport fence, through [`note_fence`].
+pub fn describe_fence(fence: u64) -> Option<String> {
+    let sequence = FENCE_SEQUENCES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .rev()
+        .find(|(known, _)| *known == fence)
+        .map(|(_, sequence)| *sequence)?;
+    describe_submission(sequence).map(|summary| format!("cb_seq={sequence} {summary}"))
+}
+
 /// Most distinct `(kind, pipeline, shader)` rows one stall summary names.
 pub const MAX_STALL_PIPELINES: usize = 24;
 

@@ -940,7 +940,7 @@ fn note_gpu_time(fence: u64, gpu_ms: f64) {
     if gpu_ms >= SLOW_GPU_BUFFER_MS {
         let line = SLOW_GPU_BUFFERS.fetch_add(1, Ordering::Relaxed) + 1;
         if line <= SLOW_GPU_BUFFER_LINES {
-            let trail = crate::macos::gpu_fault::describe_submission(fence)
+            let trail = crate::macos::gpu_fault::describe_fence(fence)
                 .unwrap_or_else(|| "trail=unavailable".to_string());
             eprintln!(
                 "victory-metal-host: gpu_slow_buffer fence={fence} gpu_ms={gpu_ms:.1} line={line} {trail}"
@@ -1594,7 +1594,7 @@ fn gpu_wait_watchdog() {
             // fault recorder's encode trail; the oldest in-flight buffer is the
             // one the wait is parked on, so the summary covers it.
             if line == 1 || line == GPU_STALL_LINES {
-                match crate::macos::gpu_fault::describe_submission(fence) {
+                match crate::macos::gpu_fault::describe_fence(fence) {
                     Some(summary) => eprintln!(
                         "victory-metal-host: submit_gpu_wait_stalled_trail fence={fence} {summary}"
                     ),
@@ -2678,6 +2678,9 @@ impl DirectMetalTransport {
         // the whole call, so it cannot be deallocated here; the stack literal is
         // valid for this call because `addCompletedHandler:` copies it;
         // `commit` starts execution.
+        // Cycle 79: remember which recorder submission this fence is, so a
+        // stalled or slow fence can be described by its encode trail.
+        crate::macos::gpu_fault::note_fence(fence, command_buffer_raw);
         unsafe {
             objc::msg_send_void_1(
                 command_buffer_raw,
