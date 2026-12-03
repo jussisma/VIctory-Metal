@@ -425,6 +425,23 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
         return E_INVALIDARG;
     }
     #[cfg(windows)]
+    if crate::backend::metal_selected() {
+        // D3D12 makes the work after the Wait observe the waited GPU work.
+        // The native path has no held-work FIFO: the later submission reaches
+        // the host immediately, so the dependency is only preserved by
+        // blocking here until the shared page proves the waited value. Before
+        // this, the wait was a no-op on the native path and the following
+        // work could read (and the title recycle) memory the GPU still owned.
+        if !crate::native_metal::queue::wait_native(fence, value) {
+            tracing::warn!(
+                value,
+                observed = crate::fence::value(fence),
+                "the native queue wait timed out; the work after it runs without its dependency"
+            );
+        }
+        return S_OK;
+    }
+    #[cfg(windows)]
     if crate::host::host().is_some() && crate::fence::value(fence) < value {
         let mut held = held();
         held.push(this as usize, Item::FenceWait(fence as usize, value));
@@ -865,6 +882,17 @@ extern "system" fn copy_page_mappings(
     };
     if batches.is_null() && count > 0 {
         return E_INVALIDARG;
+    }
+    #[cfg(any(windows, test, target_os = "macos"))]
+    if crate::backend::metal_selected() {
+        // A page-mapping copy rewrites guest pages (`MapViewOfFile3`), so it
+        // is a write into memory a committed command buffer may still be
+        // reading. On the native path there is no held-work FIFO that would
+        // run it at its place in the queue, so order it behind every
+        // submission this queue has already handed to the host: the release
+        // record block this reaches lives in a placed heap whose pages these
+        // copies remap.
+        crate::native_metal::queue::wait_for_last_submission();
     }
     #[cfg(windows)]
     if held().holds_work(this as usize) {

@@ -143,6 +143,27 @@ pub(crate) fn set(this: This, value: u64) -> HRESULT {
     let fence = fence(this);
     let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
     fence.value.store(value, Ordering::Release);
+    wake_through(&mut waiters, value);
+    S_OK
+}
+
+/// Moves a fence to the larger of its value and `value`.
+///
+/// A queue's completion is published in submission order, but two polls (the
+/// title's `GetCompletedValue`, the completion watcher) can retire signals out
+/// of order after a multi-queue submit. A value the page already proved must
+/// never be lowered by such a poll: the title may already have observed it and
+/// recycled the memory that value released.
+pub(crate) fn publish_completed(this: This, value: u64) -> HRESULT {
+    let fence = fence(this);
+    let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
+    let reached = fence.value.fetch_max(value, Ordering::AcqRel).max(value);
+    wake_through(&mut waiters, reached);
+    S_OK
+}
+
+/// Sets every waiting event whose value the fence has reached.
+fn wake_through(waiters: &mut Vec<(u64, usize, std::time::Instant)>, value: u64) {
     waiters.retain(|&(wanted, event, since)| {
         let reached = wanted <= value;
         if reached {
@@ -154,11 +175,12 @@ pub(crate) fn set(this: This, value: u64) -> HRESULT {
                 Some(n.saturating_sub(1))
             });
             WAITED.0.fetch_add(1, Ordering::Relaxed);
-            WAITED.1.fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
+            WAITED
+                .1
+                .fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
         !reached
     });
-    S_OK
 }
 
 /// Events the title waited on for a fence value, and their summed waits in
@@ -270,6 +292,25 @@ mod tests {
         // SAFETY: ours.
         unsafe { CloseHandle(event) };
         assert_eq!(slot::<extern "system" fn(This) -> u32>(f, 0x10)(f), 0);
+    }
+
+    /// A queue completion published by a poll is monotonic. Two polls can
+    /// retire the same fence's signals out of order after a multi-queue
+    /// submit; the older value must not lower one the page already proved,
+    /// because the title may already have observed it and released memory.
+    #[test]
+    fn a_queue_completion_never_lowers_a_published_value() {
+        let mut f = std::ptr::null();
+        assert_eq!(create(std::ptr::null(), 0, 0, &FENCE_IIDS[0], &mut f), S_OK);
+        assert_eq!(publish_completed(f, 20), S_OK);
+        assert_eq!(value(f), 20);
+        assert_eq!(publish_completed(f, 10), S_OK);
+        assert_eq!(
+            value(f),
+            20,
+            "an out-of-order poll must not rewind a value the page proved"
+        );
+        assert_eq!(release(f), 0);
     }
 
     #[test]
