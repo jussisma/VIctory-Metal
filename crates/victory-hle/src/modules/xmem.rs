@@ -8,7 +8,7 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::alloc::{Layout, alloc, dealloc};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock};
@@ -742,7 +742,37 @@ struct Physical {
     /// follows writes through one view to the others,
     /// `victory_gpu::title_memory_aliased`).
     shown: HashMap<(usize, usize), Vec<usize>>,
+    /// C80: the last host copy into each physical slice, newest write wins.
+    /// Bounded like the VA ledger and only filled when its trace is armed;
+    /// it is what names a writer that landed on a title page's last bytes.
+    writes: HashMap<(usize, usize), WriteMark>,
+    /// Slice keys in first-write order, for oldest-first eviction.
+    write_order: VecDeque<(usize, usize)>,
+    /// Write marks evicted at [`MAX_WRITE_MARKS`].
+    write_evictions: u64,
 }
+
+/// The most recent host copy into one physical slice.
+#[derive(Clone, Copy, Debug)]
+struct WriteMark {
+    /// Monotonic write number, so two marks are ordered.
+    sequence: u64,
+    /// The class of copy (`dstorage.write`, `dstorage.window`, ...).
+    writer: &'static str,
+    /// The copy's length in bytes.
+    len: usize,
+    /// The first byte's offset inside the slice's first 64 KiB page.
+    within: usize,
+    /// Whether the copy reaches the slice's last byte.
+    covers_tail: bool,
+}
+
+/// Bounded slice count for [`Physical::writes`]. A boot has been seen with
+/// ~114k distinct physical slices, so the bound sits above that: a page that
+/// was written is still answerable at a late fault.
+const MAX_WRITE_MARKS: usize = 1 << 18;
+/// Next write sequence number.
+static NEXT_WRITE: AtomicUsize = AtomicUsize::new(1);
 
 impl Physical {
     /// Records that the mapped views changed: every mutation of `views` calls
@@ -750,6 +780,52 @@ impl Physical {
     /// bookkeeping it was decided from.
     fn views_changed(&mut self) {
         self.views_epoch = self.views_epoch.wrapping_add(1);
+    }
+
+    /// C80: remembers a host copy of `len` bytes starting `within` bytes into
+    /// `pages[0]` (each entry a 64 KiB physical page number). One mark per
+    /// slice the copy touches, bounded by [`MAX_WRITE_MARKS`]. A no-op unless
+    /// the VA trace is armed.
+    fn note_written(&mut self, pages: &[usize], within: usize, len: usize, writer: &'static str) {
+        if len == 0 || !victory_gpu::guest_va::enabled() {
+            return;
+        }
+        let sequence = NEXT_WRITE.fetch_add(1, Ordering::Relaxed) as u64;
+        let first = within / PAGE;
+        let last = (within + len - 1) / PAGE;
+        for slot in first..=last {
+            let Some(page) = pages.get(slot) else {
+                continue;
+            };
+            let Some(slice) = self.pages.get(page) else {
+                continue;
+            };
+            let key = slice.key(0);
+            // The byte range of this copy inside this 64 KiB page.
+            let start = if slot == first { within % PAGE } else { 0 };
+            let end = if slot == last {
+                (within + len - 1) % PAGE + 1
+            } else {
+                PAGE
+            };
+            let mark = WriteMark {
+                sequence,
+                writer,
+                len,
+                within: start,
+                covers_tail: end >= PAGE,
+            };
+            if self.writes.insert(key, mark).is_none() {
+                self.write_order.push_back(key);
+                while self.writes.len() > MAX_WRITE_MARKS {
+                    let Some(evicted) = self.write_order.pop_front() else {
+                        break;
+                    };
+                    self.writes.remove(&evicted);
+                    self.write_evictions = self.write_evictions.saturating_add(1);
+                }
+            }
+        }
     }
 }
 
@@ -826,6 +902,153 @@ static PHYSICAL: LazyLock<Mutex<Physical>> = LazyLock::new(|| {
 
 fn physical() -> MutexGuard<'static, Physical> {
     PHYSICAL.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// C80: what the physical-page mapper knows about a guest fault address.
+///
+/// Installed into the VA ledger's fault dump ([`victory_gpu::guest_va::install_page_dump`]),
+/// this names, for the faulting page: the title view that covers it (base,
+/// length, the section and the page index inside it), the section's real and
+/// mapped size, whether that section is share-backed, and every guest address
+/// the same physical slice is shown at. That last list is the double-mapping
+/// answer: a write through one address is visible at the other.
+///
+/// It takes the mapper's lock with `try_lock`: the crash may have happened
+/// while another thread held it, and the report must never deadlock.
+pub(crate) fn fault_physical_dump(at: usize) {
+    let Ok(physical) = PHYSICAL.try_lock() else {
+        tracing::error!(
+            target: "victory_guest_va",
+            at = format_args!("{at:#x}"),
+            "xmem_fault_view state=locked"
+        );
+        return;
+    };
+    let (page_count, view_count) = (physical.pages.len(), physical.views.len());
+    let covering = physical
+        .views
+        .range(..=at)
+        .next_back()
+        .filter(|(base, (size, _))| at < *base + *size)
+        .map(|(base, (size, slice))| (*base, *size, slice.clone()));
+    match covering {
+        Some((base, size, slice)) => {
+            let k = (at - base) / PAGE;
+            let index = slice.index + k;
+            let aliases = physical
+                .shown
+                .get(&slice.key(k))
+                .cloned()
+                .unwrap_or_default();
+            let share = slice
+                .section
+                .share
+                .as_ref()
+                .map(|backing| (backing.id, backing.generation));
+            tracing::error!(
+                target: "victory_guest_va",
+                at = format_args!("{at:#x}"),
+                view = format_args!("{base:#x}"),
+                view_len = size,
+                section = format_args!("{:#x}", Arc::as_ptr(&slice.section) as usize),
+                index,
+                section_size = slice.section.size,
+                section_map_size = slice.section.map_size,
+                section_page_count = slice.section.size / PAGE,
+                share_id = share.map_or(0, |(id, _)| id),
+                share_generation = share.map_or(0, |(_, generation)| generation),
+                pages = page_count,
+                views = view_count,
+                aliases = aliases.len(),
+                "xmem_fault_view"
+            );
+            for alias in &aliases {
+                tracing::error!(
+                    target: "victory_guest_va",
+                    at = format_args!("{alias:#x}"),
+                    "xmem_fault_show"
+                );
+            }
+            // Every other view of the same section: adjacent pages of one
+            // section mapped elsewhere are the same physical bytes too.
+            let mut shown = 0usize;
+            for (other_base, (other_len, other)) in &physical.views {
+                if shown >= 16 {
+                    break;
+                }
+                if !Arc::ptr_eq(&other.section, &slice.section) {
+                    continue;
+                }
+                shown += 1;
+                tracing::error!(
+                    target: "victory_guest_va",
+                    other = format_args!("{other_base:#x}"),
+                    other_len = *other_len,
+                    other_index = other.index,
+                    "xmem_fault_section_view"
+                );
+            }
+            tracing::error!(
+                target: "victory_guest_va",
+                shown_views = shown,
+                "xmem_fault_section_summary"
+            );
+            // C80: the last host copy into this exact slice. A copy whose
+            // range reaches the page's last byte explains a clobbered tail
+            // record; `state=none` excludes every instrumented copy.
+            match physical.writes.get(&slice.key(k)) {
+                Some(write) => tracing::error!(
+                    target: "victory_guest_va",
+                    sequence = write.sequence,
+                    writer = write.writer,
+                    len = write.len,
+                    within = write.within,
+                    covers_tail = write.covers_tail,
+                    "xmem_fault_write"
+                ),
+                None => tracing::error!(
+                    target: "victory_guest_va",
+                    "xmem_fault_write state=none"
+                ),
+            }
+            tracing::error!(
+                target: "victory_guest_va",
+                marks = physical.writes.len(),
+                evicted = physical.write_evictions,
+                "xmem_fault_write_summary"
+            );
+        }
+        None => {
+            // No tracked view: say whether the host still sees committed
+            // memory there, without reading it.
+            let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            // SAFETY: plain address-space query; it reads no bytes at `at`.
+            let written = unsafe {
+                VirtualQueryEx(
+                    GetCurrentProcess(),
+                    at as *const c_void,
+                    &mut info,
+                    size_of_val(&info),
+                )
+            };
+            let (region_base, region_size) = if written == 0 {
+                (0, 0)
+            } else {
+                (info.BaseAddress as usize, info.RegionSize)
+            };
+            tracing::error!(
+                target: "victory_guest_va",
+                at = format_args!("{at:#x}"),
+                pages = page_count,
+                views = view_count,
+                state = info.State,
+                protect = format_args!("{:#x}", info.Protect),
+                region_base = format_args!("{region_base:#x}"),
+                region_size,
+                "xmem_fault_view state=none"
+            );
+        }
+    }
 }
 
 /// `count` is in and out (pages wanted, pages given); all or nothing here.
@@ -1007,6 +1230,16 @@ pub(crate) fn write_physical(pages: &[usize], offset: usize, data: &[u8]) -> boo
         view.bytes()[within..within + k].copy_from_slice(&data[done..done + k]);
         (within, done) = (0, done + k);
     }
+    // C80: name the writer of each slice at a later fault.
+    {
+        let mut physical = physical();
+        physical.note_written(
+            pages.get(offset / PAGE..).unwrap_or(&[]),
+            offset % PAGE,
+            data.len(),
+            "dstorage.write",
+        );
+    }
     // Where the pages show once written (see `PageWindow`).
     report_written(&shown_at(pages.get(offset / PAGE..(offset + data.len()).div_ceil(PAGE)).unwrap_or(&[])));
     true
@@ -1030,6 +1263,10 @@ pub(crate) struct PageWindow {
 
 impl Drop for PageWindow {
     fn drop(&mut self) {
+        {
+            let mut physical = physical();
+            physical.note_written(&self.pages, self.within, self.len, "dstorage.window");
+        }
         report_written(&shown_at(&self.pages));
     }
 }
@@ -1381,15 +1618,19 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
         victory_gpu::title_memory_aliased(base + k * PAGE, shown);
         shown.push(base + k * PAGE);
     }
+    // C80: the section identity lets the fault dump recognise the same
+    // physical bytes shown at another guest address.
+    let detail = Arc::as_ptr(&slice.section) as u64;
     physical.views.insert(base, (len, slice));
     physical.views_changed();
     // C70: the title's range is mapped again (physical pages or an alias).
-    victory_gpu::guest_va::record(
+    victory_gpu::guest_va::record_detail(
         victory_gpu::guest_va::Op::Map,
         base,
         len,
         PAGE_READWRITE,
         "xmem.pages",
+        detail,
     );
     true
 }
@@ -1689,6 +1930,9 @@ pub extern "system" fn XMemTransferMemory(kind: u32, size: usize) -> BOOL {
 }
 
 pub(crate) fn module() -> HleModule {
+    // C80: the VA ledger's fault dump asks this module for the physical view
+    // and aliases of the faulting page.
+    victory_gpu::guest_va::install_page_dump(fault_physical_dump);
     HleModule {
         name: "xmem",
         dlls: &["xmem.dll"],

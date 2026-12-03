@@ -731,6 +731,12 @@ fn record_attachment_view(resource: This, desc: *const [u32; 6], handle: u64, ta
         resource,
         desc: described.copied().unwrap_or_default(),
     };
+    // C80: where this record lands, so a fault dump can tell a runtime write
+    // from the title's own descriptor stores on the same 64 KiB block.
+    abi_trace::record(
+        "AttachmentView",
+        &[handle & 0xffff_ffff, handle >> 32, u64::from(tag)],
+    );
     // SAFETY: the handle is a descriptor slot, at least 112 bytes.
     unsafe { (handle as *mut RtvRecord).write_unaligned(record) };
     // ADR-054: an RTV/DSV is the earliest point a texture is known to be an
