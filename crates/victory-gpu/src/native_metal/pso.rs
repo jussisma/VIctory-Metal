@@ -296,6 +296,18 @@ struct RegistrationState {
     epoch: u64,
     successful: u64,
     in_flight: u64,
+    /// Settled registrations a submission may depend on (Cycle 76).
+    ///
+    /// A speculative prewarm registration is excluded: no list can name its id
+    /// before its own reply, so a frame never depends on it. Before Cycle 76
+    /// every pipeline-selecting frame waited (up to 250 ms) on whatever prewarm
+    /// registrations happened to be in flight, which during a bulk world load
+    /// meant every frame waited on unrelated 100-700 ms mesh compiles.
+    awaited_epoch: u64,
+    /// In-flight registrations a submission may depend on.
+    awaited_in_flight: u64,
+    /// In-flight speculative registrations (telemetry only).
+    speculative_in_flight: u64,
     #[cfg(any(windows, test))]
     poisoned: BTreeMap<[u8; 32], String>,
 }
@@ -321,22 +333,44 @@ impl RegistrationBarrier {
         }
     }
 
-    fn begin(&self) -> PipelineRegistration {
+    fn begin(&self, speculative: bool) -> PipelineRegistration {
         let mut state = self.lock();
         state.in_flight = state.in_flight.saturating_add(1);
+        if speculative {
+            state.speculative_in_flight = state.speculative_in_flight.saturating_add(1);
+        } else {
+            state.awaited_in_flight = state.awaited_in_flight.saturating_add(1);
+        }
         drop(state);
-        PipelineRegistration { successful: false }
+        PipelineRegistration {
+            successful: false,
+            speculative,
+        }
     }
 
-    fn settle(&self, successful: bool) {
+    fn settle(&self, successful: bool, speculative: bool) {
         let mut state = self.lock();
         state.epoch = state.epoch.saturating_add(1);
         if successful {
             state.successful = state.successful.saturating_add(1);
         }
         state.in_flight = state.in_flight.saturating_sub(1);
+        if speculative {
+            state.speculative_in_flight = state.speculative_in_flight.saturating_sub(1);
+        } else {
+            state.awaited_epoch = state.awaited_epoch.saturating_add(1);
+            state.awaited_in_flight = state.awaited_in_flight.saturating_sub(1);
+        }
         drop(state);
-        self.settled.notify_all();
+        if !speculative {
+            self.settled.notify_all();
+        }
+    }
+
+    /// The awaited epoch a frame enqueued now must not overtake.
+    fn awaited_requirement(&self) -> u64 {
+        let state = self.lock();
+        state.awaited_epoch.saturating_add(state.awaited_in_flight)
     }
 
     fn wait_for_epoch(&self, required: u64) {
@@ -346,7 +380,7 @@ impl RegistrationBarrier {
         // ledger dense because this frame was already assigned one.
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
         let mut state = self.lock();
-        while state.epoch < required {
+        while state.awaited_epoch < required {
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
             if remaining.is_zero() {
                 return;
@@ -400,6 +434,7 @@ pub struct RegistrationSnapshot {
 #[must_use = "a registration guard settles the epoch when it is dropped"]
 pub struct PipelineRegistration {
     successful: bool,
+    speculative: bool,
 }
 
 impl PipelineRegistration {
@@ -411,7 +446,7 @@ impl PipelineRegistration {
 
 impl Drop for PipelineRegistration {
     fn drop(&mut self) {
-        REGISTRATION_BARRIER.settle(self.successful);
+        REGISTRATION_BARRIER.settle(self.successful, self.speculative);
     }
 }
 
@@ -440,7 +475,33 @@ pub fn registrations_in_flight() -> usize {
 /// The returned guard must be marked [`PipelineRegistration::succeeded`] on a
 /// successful registration; its drop settles the epoch either way.
 pub fn begin_pipeline_registration() -> PipelineRegistration {
-    REGISTRATION_BARRIER.begin()
+    REGISTRATION_BARRIER.begin(SPECULATIVE.with(std::cell::Cell::get))
+}
+
+thread_local! {
+    /// Whether this thread's registrations are speculative prewarm work that
+    /// no recorded list can name before its own reply.
+    static SPECULATIVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Marks every registration this thread begins from now on as speculative.
+///
+/// Called once by each prewarm worker. A bind-path registration (the title's
+/// own thread inside `SetPipelineState`) stays awaited, so the ordering guard
+/// keeps covering the only registrations a frame could depend on.
+pub fn mark_thread_speculative() {
+    SPECULATIVE.with(|flag| flag.set(true));
+}
+
+/// The awaited epoch a frame enqueued now must not overtake: settled plus
+/// in-flight registrations that a list could name (never speculative ones).
+pub fn awaited_registration_requirement() -> u64 {
+    REGISTRATION_BARRIER.awaited_requirement()
+}
+
+/// Speculative (prewarm) registrations in flight right now.
+pub fn speculative_registrations_in_flight() -> u64 {
+    REGISTRATION_BARRIER.lock().speculative_in_flight
 }
 
 /// Waits until `required` registrations have settled.

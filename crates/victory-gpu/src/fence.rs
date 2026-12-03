@@ -119,6 +119,14 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
         return E_NOTIMPL;
     }
     waiters.push((value, event as usize, std::time::Instant::now()));
+    PARKED.fetch_add(1, Ordering::Relaxed);
+    drop(waiters);
+    // Native path: the GPU completes this value with no further call from the
+    // title, so something other than the title must retire it (Cycle 76).
+    #[cfg(windows)]
+    if crate::backend::metal_selected() {
+        crate::native_metal::queue::ensure_completion_watcher();
+    }
     S_OK
 }
 /// The title's Signal from the CPU: what queues hold behind a Wait for it
@@ -139,6 +147,12 @@ pub(crate) fn set(this: This, value: u64) -> HRESULT {
         let reached = wanted <= value;
         if reached {
             set_event(event);
+            EVENTS_SET.fetch_add(1, Ordering::Relaxed);
+            // Saturating: an event that was reached at registration was never
+            // counted as parked.
+            let _ = PARKED.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                Some(n.saturating_sub(1))
+            });
             WAITED.0.fetch_add(1, Ordering::Relaxed);
             WAITED.1.fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
@@ -151,6 +165,22 @@ pub(crate) fn set(this: This, value: u64) -> HRESULT {
 /// microseconds (the held-work frame line: work held back shows here as the
 /// title's own waits).
 static WAITED: (AtomicU64, AtomicU64) = (AtomicU64::new(0), AtomicU64::new(0));
+
+/// Every waiting event a fence value released, monotonic (never reset).
+static EVENTS_SET: AtomicU64 = AtomicU64::new(0);
+
+/// Waiting events released so far by any fence reaching its value.
+pub(crate) fn events_set() -> u64 {
+    EVENTS_SET.load(Ordering::Relaxed)
+}
+
+/// Events registered with `SetEventOnCompletion` and not yet released.
+static PARKED: AtomicU64 = AtomicU64::new(0);
+
+/// Events the title is currently parked on (approximate, for diagnostics).
+pub(crate) fn parked_events() -> u64 {
+    PARKED.load(Ordering::Relaxed)
+}
 
 /// Events set since the last call and how long they waited, summed.
 pub(crate) fn take_waited() -> (u64, std::time::Duration) {

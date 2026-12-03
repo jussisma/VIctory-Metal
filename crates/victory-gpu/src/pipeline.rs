@@ -2535,6 +2535,9 @@ fn prewarm_native(pipeline: &Pipeline) -> bool {
                     crate::native_metal::client::PIPELINE_WORKER_SLOT.with(|slot| {
                         slot.set(crate::native_metal::client::FIRST_BIND_SOCKETS + index)
                     });
+                    // No list can name a prewarm registration before its reply,
+                    // so no submission waits on it (Cycle 76).
+                    crate::native_metal::pso::mark_thread_speculative();
                     loop {
                         let (native, host, shaders) = queue.pop();
                         crate::prewarm::note_started();

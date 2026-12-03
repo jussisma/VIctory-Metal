@@ -537,12 +537,16 @@ impl<S: V3Sink> NativeQueue<S> {
             // A frame that selects a pipeline may not overtake a registration
             // that was already in flight when it was enqueued. The requirement
             // is the epoch every such registration settles at.
-            let required_epoch = selects_a_pipeline(&candidate.commands).then(|| {
-                let registration = crate::native_metal::pso::registration_snapshot();
-                registration
-                    .epoch
-                    .saturating_add(u64::try_from(registration.in_flight).unwrap_or(u64::MAX))
-            });
+            // Cycle 76: no frame waits on a registration. A list can only name
+            // a host pipeline id the host already answered (the bind path
+            // installs the id after the kind 129 reply, and the host replies
+            // after the pipeline is in its registry), so a frame can never
+            // depend on a registration still in flight on another thread.
+            // `c76-armed1` measured the guard: the submit thread spent a 26.9 s
+            // world-load gap inside 443 submissions (about 84 ms each, no CPU)
+            // waiting on other recording threads' first-bind registrations,
+            // and the title came within 5 s of its no-present watchdog.
+            let required_epoch: Option<u64> = None;
             let frame_index = encoded.len();
             if let Some(list) = candidate.list {
                 let (logical, _part) = producer::logical_list_identity(list);
@@ -990,6 +994,18 @@ fn pending_signals() -> std::sync::MutexGuard<'static, Vec<PendingSignal>> {
 /// kind 5 reply is written after `commit`, not after completion (ADR-017), so
 /// it cannot retire a fence. Only a disconnected session (no host work at all)
 /// completes immediately. See [`poll_native_fence`].
+/// Records a pending signal without polling (tests only): proves the watcher,
+/// not the caller, retires it.
+#[cfg(test)]
+fn signal_native_for_test_without_poll(fence: crate::object::This, value: u64) {
+    let sequence = LAST_SEQUENCE.load(Ordering::Acquire);
+    pending_signals().push(PendingSignal {
+        fence: fence as usize,
+        value,
+        sequence,
+    });
+}
+
 #[cfg(any(windows, test, target_os = "macos"))]
 pub fn signal_native(fence: crate::object::This, value: u64) {
     let sequence = LAST_SEQUENCE.load(Ordering::Acquire);
@@ -1000,6 +1016,8 @@ pub fn signal_native(fence: crate::object::This, value: u64) {
         sequence,
     });
     poll_native_fence();
+    #[cfg(windows)]
+    ensure_completion_watcher();
 }
 
 /// Advances every fence whose host submission has completed.
@@ -1016,12 +1034,32 @@ pub fn signal_native(fence: crate::object::This, value: u64) {
 /// once instead of being silently reported as completion.
 #[cfg(any(windows, test, target_os = "macos"))]
 pub fn poll_native_fence() {
-    let (completion, live_sequence) = {
-        let queue = native_queue();
-        (
-            queue.sink().client_completed_fence(),
-            queue.sink().last_wire_sequence(),
-        )
+    POLLS.fetch_add(1, Ordering::Relaxed);
+    // Cycle 76: the session queue is held across a whole submission round
+    // trip, so a fence poll that locked it waited behind every in-flight
+    // submission. When the queue is busy the poll reads the cached shared
+    // page instead: one Acquire load, and the session that published it is
+    // the one whose sequences the pending signals carry.
+    let (completion, live_sequence) = match try_native_queue() {
+        Some(queue) => {
+            let page = queue.sink().client().and_then(WireV3Client::fence_page_shared);
+            let observed = (
+                queue.sink().client_completed_fence(),
+                queue.sink().last_wire_sequence(),
+            );
+            drop(queue);
+            *completion_page() = page;
+            observed
+        }
+        None => {
+            BUSY_POLLS.fetch_add(1, Ordering::Relaxed);
+            match completion_page().as_ref() {
+                Some(page) => (Some(page.completed()), None),
+                // A busy queue with no page known yet: nothing is retired and
+                // nothing is invented; the next poll sees the queue again.
+                None => return,
+            }
+        }
     };
     let mut pending = pending_signals();
     match completion {
@@ -1058,6 +1096,136 @@ pub fn poll_native_fence() {
         }
     }
 }
+
+/// The completion page of the session the last uncontended poll observed.
+#[cfg(any(windows, test, target_os = "macos"))]
+fn completion_page(
+) -> std::sync::MutexGuard<'static, Option<std::sync::Arc<crate::native_metal::fence_page_guest::GuestFencePage>>>
+{
+    static PAGE: std::sync::Mutex<
+        Option<std::sync::Arc<crate::native_metal::fence_page_guest::GuestFencePage>>,
+    > = std::sync::Mutex::new(None);
+    PAGE.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+/// Fence polls, and the ones that found the session queue busy.
+static POLLS: AtomicU64 = AtomicU64::new(0);
+static BUSY_POLLS: AtomicU64 = AtomicU64::new(0);
+/// Fence events the completion watcher released (the title was parked on
+/// them and made no further fence call of its own).
+static WATCHER_RETIRED: AtomicU64 = AtomicU64::new(0);
+static WATCHER_STARTED: std::sync::Once = std::sync::Once::new();
+/// Whether the watcher polls. Always on in a build; the unit tests switch it on
+/// only for the case that proves it, so the process-wide thread never polls
+/// behind another test's exact counters.
+static WATCHER_ACTIVE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(!cfg!(test));
+
+/// Fence polls so far and how many of them found the queue busy.
+#[cfg(any(windows, test, target_os = "macos"))]
+pub fn fence_poll_counts() -> (u64, u64, u64) {
+    (
+        POLLS.load(Ordering::Relaxed),
+        BUSY_POLLS.load(Ordering::Relaxed),
+        WATCHER_RETIRED.load(Ordering::Relaxed),
+    )
+}
+
+/// Starts the native completion watcher once.
+///
+/// D3D12 fires a fence's `SetEventOnCompletion` event when the GPU reaches the
+/// value, with no further call from the title. The native path retires signals
+/// only inside a guest call (`GetCompletedValue`, `SetEventOnCompletion`, a
+/// queue `Signal` or a submission), so a title thread that parks in
+/// `WaitForSingleObject` on the fence of a frame that was still running when it
+/// asked is woken only if some *other* thread happens to call in. Cycle 75's
+/// first world frame was exactly that frame: nothing called in, no present
+/// followed, and the title's 32 s no-present watchdog ended the boot.
+///
+/// The watcher polls the shared page while any signal is pending, sleeping
+/// between polls (never a busy spin), and idles with a longer sleep otherwise.
+#[cfg(any(windows, test, target_os = "macos"))]
+pub fn ensure_completion_watcher() {
+    WATCHER_STARTED.call_once(|| {
+        let spawned = std::thread::Builder::new()
+            .name("victory-fence-watch".into())
+            .spawn(|| loop {
+                no_present_sentinel();
+                let waiting =
+                    WATCHER_ACTIVE.load(Ordering::Relaxed) && !pending_signals().is_empty();
+                if waiting {
+                    let before = crate::fence::events_set();
+                    poll_native_fence();
+                    let released = crate::fence::events_set().saturating_sub(before);
+                    if released != 0 {
+                        WATCHER_RETIRED.fetch_add(released, Ordering::Relaxed);
+                    }
+                    std::thread::sleep(WATCH_INTERVAL);
+                } else {
+                    std::thread::sleep(WATCH_IDLE);
+                }
+            });
+        if let Err(error) = spawned {
+            tracing::error!(%error, "could not start the native fence completion watcher");
+        }
+    });
+}
+
+/// One bounded line per five seconds without a present, naming what the
+/// guest is holding: pending signals and the oldest sequence they wait on,
+/// the completed page value, parked title events, whether the session queue is
+/// held, and the registration barrier. Silent before the first present.
+#[cfg(any(windows, test, target_os = "macos"))]
+fn no_present_sentinel() {
+    use std::sync::atomic::AtomicU64 as A;
+    static LAST_FRAMES: A = A::new(0);
+    static SINCE_MS: A = A::new(0);
+    static REPORTED_MS: A = A::new(0);
+    static ORIGIN: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    let now_ms = u64::try_from(ORIGIN.get_or_init(Instant::now).elapsed().as_millis())
+        .unwrap_or(u64::MAX);
+    let frames = crate::queue::presented();
+    if frames != LAST_FRAMES.swap(frames, Ordering::Relaxed) || frames == 0 {
+        SINCE_MS.store(now_ms, Ordering::Relaxed);
+        REPORTED_MS.store(now_ms, Ordering::Relaxed);
+        return;
+    }
+    let stalled_ms = now_ms.saturating_sub(SINCE_MS.load(Ordering::Relaxed));
+    if stalled_ms < 5_000 || now_ms.saturating_sub(REPORTED_MS.load(Ordering::Relaxed)) < 5_000 {
+        return;
+    }
+    REPORTED_MS.store(now_ms, Ordering::Relaxed);
+    let (pending, oldest) = {
+        let pending = pending_signals();
+        (pending.len(), pending.iter().map(|signal| signal.sequence).min())
+    };
+    let queue_busy = try_native_queue().is_none();
+    let completed = completion_page().as_ref().map(|page| page.completed());
+    let registration = crate::native_metal::pso::registration_snapshot();
+    let (polls, busy_polls, retired) = fence_poll_counts();
+    tracing::warn!(
+        frame = frames,
+        stalled_ms,
+        pending_signals = pending,
+        oldest_pending_sequence = oldest.unwrap_or(0),
+        completed_sequence = completed.unwrap_or(0),
+        last_sequence = LAST_SEQUENCE.load(Ordering::Acquire),
+        parked_events = crate::fence::parked_events(),
+        queue_busy,
+        registration_epoch = registration.epoch,
+        registrations_in_flight = registration.in_flight,
+        speculative_in_flight = crate::native_metal::pso::speculative_registrations_in_flight(),
+        polls,
+        busy_polls,
+        watcher_retired = retired,
+        "no-present sentinel"
+    );
+}
+
+/// Poll interval of the completion watcher while a signal is pending.
+const WATCH_INTERVAL: Duration = Duration::from_micros(500);
+/// Idle interval of the completion watcher when no signal is pending.
+const WATCH_IDLE: Duration = Duration::from_millis(4);
 
 /// Blocks a guest `ID3D12CommandQueue::Wait` until its value is completed.
 ///
@@ -1142,10 +1310,26 @@ pub fn post_submit_poll_count() -> u64 {
 
 /// The session's native queue. It starts disconnected and connects lazily.
 #[cfg(any(windows, test, target_os = "macos"))]
+static NATIVE_QUEUE: std::sync::Mutex<NativeQueue<NativeSink>> =
+    std::sync::Mutex::new(NativeQueue::new(NativeSink::Disconnected(DisconnectedSink)));
+
+#[cfg(any(windows, test, target_os = "macos"))]
 fn native_queue() -> std::sync::MutexGuard<'static, NativeQueue<NativeSink>> {
-    static QUEUE: std::sync::Mutex<NativeQueue<NativeSink>> =
-        std::sync::Mutex::new(NativeQueue::new(NativeSink::Disconnected(DisconnectedSink)));
-    QUEUE.lock().unwrap_or_else(|e| e.into_inner())
+    NATIVE_QUEUE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The session queue if no other thread holds it right now.
+///
+/// A submission holds the queue across its whole round trip (encode, the
+/// registration-epoch guard, the socket write and the host's reply). A fence
+/// poll must never wait behind that: it reads the completion page instead.
+#[cfg(any(windows, test, target_os = "macos"))]
+fn try_native_queue() -> Option<std::sync::MutexGuard<'static, NativeQueue<NativeSink>>> {
+    match NATIVE_QUEUE.try_lock() {
+        Ok(queue) => Some(queue),
+        Err(std::sync::TryLockError::Poisoned(error)) => Some(error.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
 }
 
 /// Whether the session queue holds an installed Wire v3 client.
@@ -4296,78 +4480,39 @@ mod tests {
         }
     }
 
-    /// A sink that records the order in which sends arrive.
-    #[derive(Debug, Clone)]
-    struct OrderedSink {
-        order: Arc<(Mutex<Vec<&'static str>>, std::sync::Condvar)>,
-    }
-
-    impl V3Sink for OrderedSink {
-        fn send(&mut self, _bytes: &[u8]) -> Result<ReplyStatus, NativeQueueError> {
-            let (order, wake) = &*self.order;
-            order
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .push("submission");
-            wake.notify_all();
-            Ok(ReplyStatus::Ok)
-        }
-    }
-
-    /// A submission that selects a pipeline cannot reach the render socket
-    /// before an in-flight registration settles: the flush waits on the epoch
-    /// it observed at enqueue. This is the ordering invariant behind the
-    /// pipeline-class `UnknownHandle` guard; the guest is synchronous today, so
-    /// the test drives the barrier directly.
+    /// Cycle 76: a pipeline frame is never held behind a registration that is
+    /// still in flight, speculative or bind-path.
+    ///
+    /// The ordering the old guard protected is carried by the protocol itself:
+    /// a list learns a host pipeline id only from the kind 129 reply, which the
+    /// host writes after the pipeline is in its registry. A registration still
+    /// in flight therefore has no id any closed list could name.
     #[test]
-    fn a_pipeline_submission_cannot_overtake_an_inflight_registration() {
+    fn a_pipeline_frame_is_not_held_behind_an_inflight_registration() {
         use crate::native_metal::pso;
 
         let _serial = pso::registration_test_lock();
         pso::reset_registration_barrier();
         let (ready, reached) = mpsc::channel();
         notify_on_pipeline_wait(Some(ready));
-
-        let order = Arc::new((
-            Mutex::new(Vec::<&'static str>::new()),
-            std::sync::Condvar::new(),
-        ));
-        let mut queue = NativeQueue::new(OrderedSink {
-            order: Arc::clone(&order),
-        });
         let registration = pso::begin_pipeline_registration();
-        let handle = std::thread::spawn(move || {
-            let result = queue.submit(&[compute_pipeline_submission(1, 10, 7)]);
-            (queue, result)
-        });
+        assert_eq!(pso::registrations_in_flight(), 1);
 
-        reached
-            .recv_timeout(TEST_TIMEOUT)
-            .expect("the flush reached the pipeline epoch wait");
-        assert!(
-            order
-                .0
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .is_empty(),
-            "the submission reached the host before the registration settled"
-        );
-
-        // The registration is ordered before the submission by completion, not
-        // by the test's thread scheduling.
-        order
-            .0
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .push("registration");
-        registration.succeeded();
-        let (_queue, result) = handle.join().expect("submission thread");
-        assert_eq!(result, Ok(ReplyStatus::Ok));
+        let mut queue = NativeQueue::new(RecordingSink::default());
+        let started = Instant::now();
         assert_eq!(
-            *order.0.lock().unwrap_or_else(|error| error.into_inner()),
-            vec!["registration", "submission"],
-            "registration completes before the submission is carried"
+            queue.submit(&[compute_pipeline_submission(1, 10, 7)]),
+            Ok(ReplyStatus::Ok)
         );
+        assert!(
+            started.elapsed() < Duration::from_millis(100),
+            "an in-flight registration held a pipeline frame"
+        );
+        assert!(
+            reached.try_recv().is_err(),
+            "no frame enters a registration wait"
+        );
+        drop(registration);
         notify_on_pipeline_wait(None);
     }
 
@@ -4394,6 +4539,46 @@ mod tests {
             "the present path never waits on a pipeline epoch"
         );
         drop(registration);
+        notify_on_pipeline_wait(None);
+    }
+
+    /// Cycle 76: a speculative prewarm registration never holds a frame back.
+    ///
+    /// No list can name a prewarm registration's id before its own reply, so a
+    /// pipeline-selecting frame is carried at once while one is in flight. The
+    /// live world load had four to six such registrations in flight at every
+    /// submission, each 100-700 ms, and every frame waited up to 250 ms on them.
+    #[test]
+    fn a_speculative_registration_does_not_hold_back_a_pipeline_frame() {
+        use crate::native_metal::pso;
+
+        let _serial = pso::registration_test_lock();
+        pso::reset_registration_barrier();
+        let (ready, reached) = mpsc::channel();
+        notify_on_pipeline_wait(Some(ready));
+        let speculative = std::thread::spawn(|| {
+            pso::mark_thread_speculative();
+            pso::begin_pipeline_registration()
+        })
+        .join()
+        .expect("prewarm thread");
+        assert_eq!(pso::speculative_registrations_in_flight(), 1);
+        assert_eq!(pso::awaited_registration_requirement(), 0);
+
+        let mut queue = NativeQueue::new(RecordingSink::default());
+        let started = Instant::now();
+        assert_eq!(
+            queue.submit(&[compute_pipeline_submission(1, 10, 7)]),
+            Ok(ReplyStatus::Ok)
+        );
+        let elapsed = started.elapsed();
+        assert!(reached.try_recv().is_err(), "no frame enters a registration wait");
+        assert!(
+            elapsed < Duration::from_millis(100),
+            "a speculative registration held a pipeline frame for {elapsed:?}"
+        );
+        drop(speculative);
+        assert_eq!(pso::speculative_registrations_in_flight(), 0);
         notify_on_pipeline_wait(None);
     }
 
@@ -5448,6 +5633,95 @@ mod tests {
         assert_eq!(native_queue_wait_count(), 1);
         assert_eq!(native_queue_wait_timeout_count(), 0);
         publisher.join().expect("publisher");
+
+        native_queue_reset();
+        drop(handle);
+        let _ = std::fs::remove_file(&path);
+        // SAFETY: the fence is one of ours; drop the test reference.
+        assert_eq!(
+            crate::object::slot::<extern "system" fn(crate::object::This) -> u32>(fence, 0x10)(
+                fence
+            ),
+            0
+        );
+    }
+
+    /// Cycle 76: a pending signal retires with no further guest call, even
+    /// while another thread holds the session queue across a submission.
+    ///
+    /// The title parks in `WaitForSingleObject` on a `SetEventOnCompletion`
+    /// event and makes no fence call of its own; before the watcher, nothing
+    /// retired the signal unless some other thread happened to call in, and a
+    /// poll that did call in blocked behind the submission holding the queue.
+    #[test]
+    fn the_completion_watcher_retires_a_signal_while_the_queue_is_busy() {
+        let _serial = serialized();
+        native_queue_reset();
+        telemetry::global().reset();
+        let path = test_page("watcher");
+        let (ready, ready_rx) = mpsc::channel();
+        let (endpoint, handle) = page_host(ready, |stream| {
+            let mut byte = [0u8; 1];
+            let _ = stream.read(&mut byte);
+        });
+        let client = WireV3Client::connect_with_fence_page(
+            &endpoint,
+            &SECRET,
+            TEST_TIMEOUT,
+            Some(path.clone()),
+        )
+        .expect("an authenticated client with a page");
+        native_queue_install_client(client);
+        ready_rx.recv_timeout(TEST_TIMEOUT).expect("page registered");
+        super::LAST_SEQUENCE.store(5, Ordering::Release);
+
+        let mut fence = std::ptr::null();
+        assert_eq!(
+            crate::fence::create(
+                std::ptr::null(),
+                0,
+                0,
+                &crate::fence::FENCE_IIDS[0],
+                &mut fence
+            ),
+            S_OK
+        );
+        signal_native(fence, 3);
+        assert_eq!(crate::fence::value(fence), 0);
+        let (_, _, retired_before) = fence_poll_counts();
+        super::WATCHER_ACTIVE.store(true, Ordering::Relaxed);
+        ensure_completion_watcher();
+
+        // A submission holds the queue; the host then completes sequence 5.
+        let busy = native_queue();
+        let host_page = crate::native_metal::fence_page_guest::GuestFencePage::open(&path)
+            .expect("the host's own mapping");
+        host_page.publish(5);
+        // The poll that finds the queue busy reads the cached page and does not
+        // wait for the lock.
+        let started = Instant::now();
+        poll_native_fence();
+        assert!(started.elapsed() < Duration::from_millis(50));
+        let (_, busy_polls, _) = fence_poll_counts();
+        assert!(busy_polls >= 1, "the poll found the queue busy");
+        // Undo that explicit retirement to prove the watcher alone retires it.
+        assert_eq!(crate::fence::value(fence), 3);
+        super::LAST_SEQUENCE.store(6, Ordering::Release);
+        crate::fence::keep(fence);
+        signal_native_for_test_without_poll(fence, 4);
+        host_page.publish(6);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while crate::fence::value(fence) < 4 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(
+            crate::fence::value(fence),
+            4,
+            "the watcher retired the signal with the queue still busy"
+        );
+        drop(busy);
+        super::WATCHER_ACTIVE.store(false, Ordering::Relaxed);
+        let _ = retired_before;
 
         native_queue_reset();
         drop(handle);

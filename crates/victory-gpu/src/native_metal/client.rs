@@ -1138,7 +1138,7 @@ pub struct WireV3Client {
     transport_errors: u64,
     /// The shared completion page, when the guest mapped one and the host
     /// accepted its registration (transport kind 6).
-    fence_page: Option<GuestFencePage>,
+    fence_page: Option<std::sync::Arc<GuestFencePage>>,
     /// The page path the session was configured with, re-registered after a
     /// reconnect (a new host session starts from a cleared page).
     fence_page_path: Option<std::path::PathBuf>,
@@ -1368,7 +1368,7 @@ impl WireV3Client {
         match status {
             Ok((KIND_ACK, payload)) if payload == [0] => {
                 tracing::info!(path = %page.path().display(), "shared GPU completion page registered");
-                self.fence_page = Some(page);
+                self.fence_page = Some(std::sync::Arc::new(page));
             }
             other => {
                 tracing::warn!(
@@ -1667,17 +1667,26 @@ impl WireV3Client {
     /// file, or a registration the host refused), not that completion is
     /// unknown.
     pub fn completed_fence(&self) -> Option<u64> {
-        self.fence_page.as_ref().map(GuestFencePage::completed)
+        self.fence_page.as_deref().map(GuestFencePage::completed)
     }
 
     /// The shared completion page's submitted word, one atomic load.
     pub fn submitted_fence(&self) -> Option<u64> {
-        self.fence_page.as_ref().map(GuestFencePage::submitted)
+        self.fence_page.as_deref().map(GuestFencePage::submitted)
     }
 
     /// The mapped page, when one is registered.
     pub fn fence_page(&self) -> Option<&GuestFencePage> {
-        self.fence_page.as_ref()
+        self.fence_page.as_deref()
+    }
+
+    /// A shared handle to the mapped page, when one is registered.
+    ///
+    /// The fence poller keeps this handle so a `GetCompletedValue` or the
+    /// completion watcher can read the completed word while another thread
+    /// holds the session queue across a submission round trip (Cycle 76).
+    pub fn fence_page_shared(&self) -> Option<std::sync::Arc<GuestFencePage>> {
+        self.fence_page.clone()
     }
 
     /// Registers one host texture (transport kind 8) and returns whether the
