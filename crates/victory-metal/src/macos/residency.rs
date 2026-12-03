@@ -26,6 +26,8 @@
 //! returns `false`, so no caller can mistake it for `O(1)` bindless residency.
 //! Missing selectors never panic.
 
+use std::collections::HashSet;
+
 use crate::abi::VmBufferId;
 use crate::macos::device::DirectMetalTransport;
 use crate::macos::objc::{self, ObjcObject};
@@ -81,6 +83,9 @@ pub struct ResidencySet {
     _device: ObjcObject,
     native: Option<ObjcObject>,
     allocations: Vec<ResidencyAllocation>,
+    // Keep ownership and fallback encoder order in the vector. This index
+    // uses the retained objects' addresses only for membership checks.
+    allocation_addresses: HashSet<usize>,
     fallback_reason: Option<String>,
 }
 
@@ -153,6 +158,7 @@ impl ResidencySet {
                 _device: device_object,
                 native: Some(set),
                 allocations: Vec::new(),
+                allocation_addresses: HashSet::new(),
                 fallback_reason: None,
             }),
             None => {
@@ -175,6 +181,7 @@ impl ResidencySet {
             _device: device,
             native: None,
             allocations: Vec::new(),
+            allocation_addresses: HashSet::new(),
             fallback_reason: Some(reason),
         }
     }
@@ -203,11 +210,7 @@ impl ResidencySet {
     ///
     /// A duplicate object is ignored so the ordered fallback list stays unique.
     fn add_allocation(&mut self, object: ObjcObject, len: usize) {
-        if self
-            .allocations
-            .iter()
-            .any(|allocation| allocation.object.as_raw() == object.as_raw())
-        {
+        if !self.allocation_addresses.insert(object.as_raw() as usize) {
             return;
         }
         if let Some(set) = self.native.as_ref() {
@@ -283,7 +286,7 @@ impl ResidencySet {
     /// Adds a texture while its owner is borrowed through the retain.
     pub(crate) fn add_owned_texture(&mut self, texture: &ObjcObject) -> Result<(), ResidencyError> {
         let raw = texture.as_raw();
-        if !self.allocations.iter().any(|entry| entry.object.as_raw() == raw) {
+        if !self.allocation_addresses.contains(&(raw as usize)) {
             self.add_allocation(retain(raw)?, 0);
         }
         Ok(())
@@ -291,11 +294,14 @@ impl ResidencySet {
 
     /// Removes textures absent from the current device state. The caller
     /// ensures that no outstanding command buffer can use these allocations.
-    pub(crate) fn prune_textures(&mut self, live: &std::collections::HashSet<objc::Id>) {
+    pub(crate) fn prune_textures(&mut self, live: &HashSet<objc::Id>) {
         let removed: Vec<_> = self
             .allocations
             .extract_if(.., |entry| entry.len == 0 && !live.contains(&entry.object.as_raw()))
             .collect();
+        for entry in &removed {
+            self.allocation_addresses.remove(&(entry.object.as_raw() as usize));
+        }
         if let Some(set) = self.native.as_ref() {
             for entry in &removed {
                 unsafe {
@@ -436,9 +442,7 @@ impl ResidencySet {
                 }
             }
         }
-        self.allocations
-            .iter()
-            .any(|allocation| allocation.object.as_raw() == resource)
+        self.allocation_addresses.contains(&(resource as usize))
     }
 
     /// Total bytes declared by explicit-length buffer allocations.

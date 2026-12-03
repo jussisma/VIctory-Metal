@@ -277,6 +277,36 @@ fn timed_submit(
     started.elapsed()
 }
 
+#[test]
+fn first_residency_sync_handles_a_large_texture_batch() {
+    const TEXTURES: u64 = 16_384;
+    let transport = DirectMetalTransport::new().expect("a Metal device is required");
+    let page = transport.device_info().unwrap().page_size as usize;
+    let (source, src) = register_buffer(&transport, page);
+    let (destination, dst) = register_buffer(&transport, page);
+    let allocations = HashMap::from([((src, 1), VmBufferId(src)), ((dst, 1), VmBufferId(dst))]);
+    let len = COPY_BYTES as usize;
+    // SAFETY: the aligned source allocation is live and at least one full page.
+    unsafe { source.0.cast::<u8>().write_bytes(0x75, len) };
+    for id in 0x10000..0x10000 + TEXTURES {
+        transport.register_registry_texture(id, texture_desc()).unwrap();
+    }
+    let first = timed_submit(&transport, 1, src, dst, &allocations);
+    transport.wait_for_gpu().unwrap();
+    assert_eq!(transport.residency_allocation_count().unwrap(), TEXTURES as usize + 2);
+    // SAFETY: the GPU has completed the copy into the still-mapped allocation.
+    let result = unsafe { std::slice::from_raw_parts(destination.0.cast::<u8>(), len) };
+    assert!(result.iter().all(|&byte| byte == 0x75));
+    let repeat = timed_submit(&transport, 2, src, dst, &allocations);
+    transport.wait_for_gpu().unwrap();
+    assert_eq!(transport.residency_allocation_count().unwrap(), TEXTURES as usize + 2);
+    drop(transport);
+    eprintln!(
+        "c75 residency textures={TEXTURES} copied_bytes={len} first_submit_us={} repeat_submit_us={}",
+        first.as_micros(), repeat.as_micros()
+    );
+}
+
 #[derive(Debug)]
 struct PhaseReport {
     label: &'static str,

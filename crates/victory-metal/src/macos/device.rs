@@ -308,7 +308,7 @@ pub(crate) struct DeviceState {
     residency: Option<ResidencySet>,
     /// Cycle 73B: wire handle to raw object already recorded in `residency`.
     /// Every submission used to re-walk every live buffer and texture and
-    /// re-run the residency set's linear duplicate scan for each one, so the
+    /// re-run the residency set's membership check for each one, so the
     /// device-state lock hold grew with the square of the world's live
     /// resources. Tracking what was already handed over makes the per-submit
     /// walk touch only new (or replaced) objects.
@@ -22044,8 +22044,8 @@ impl DirectMetalTransport {
         // Only resources the set has not already been handed (or whose object
         // was replaced under the same handle) are added. The resulting set and
         // append order are identical to the old re-add-everything walk; the
-        // linear duplicate scan inside the set now runs once per resource
-        // instead of once per resource per submission.
+        // membership index still deduplicates aliases to the same Metal
+        // object and keeps the existing order for the fallback encoder.
         for (id, buffer) in buffers.iter() {
             let raw = buffer.buffer.as_raw();
             let token = raw as usize;
