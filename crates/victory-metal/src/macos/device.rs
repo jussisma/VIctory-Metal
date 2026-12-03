@@ -20214,6 +20214,52 @@ fn build_render_ops(
                     draw.start_instance,
                     0,
                 );
+                // C78: the byte capture also covers a non-indexed draw. The
+                // streaked vector-glyph shape is drawn without an index buffer,
+                // so an explicit pipeline arm must be able to capture it. No
+                // extent decode is needed for that: the capture writes the
+                // bound tables and buffers whatever the decode says, and an
+                // explicit arm never consults the extent.
+                if crate::macos::draw_probe::glyph_probe_armed()
+                    && let Some(capture_index) =
+                        crate::macos::draw_probe::select_glyph_capture(current_pipeline_id, None, false)
+                {
+                    let capture_decode = ProbeVertexDecode {
+                        pipeline_id: current_pipeline_id,
+                        position_index: None,
+                        declared_stride: 0,
+                        wire_stride: 0,
+                        stride_mismatch: false,
+                        decoded: 0,
+                        reason: VERTEX_DECODE_NO_POSITION,
+                        min: [0.0; 3],
+                        max: [0.0; 3],
+                        attributes: Vec::new(),
+                    };
+                    capture_glyph_draw(
+                        state,
+                        allocations,
+                        current_pipeline_id,
+                        capture_index,
+                        false,
+                        probe_topology_word,
+                        draw.vertex_count,
+                        draw.instance_count,
+                        draw.start_vertex,
+                        draw.start_instance,
+                        0,
+                        None,
+                        None,
+                        0,
+                        probe_layout.as_ref(),
+                        &probe_vertex_buffers,
+                        &capture_tables,
+                        pending.descriptor_heaps,
+                        &capture_decode,
+                        probe_viewport,
+                        scissor_rect,
+                    );
+                }
                 // Cycle 31B: the non-indexed path records the same state row the
                 // indexed path does, including the rect-list expansion.
                 note_draw_state_row(

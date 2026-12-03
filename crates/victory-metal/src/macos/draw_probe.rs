@@ -1057,7 +1057,9 @@ pub const GLYPH_PROBE_ENV: &str = "VICTORY_METAL_GLYPH_PROBE";
 /// Environment variable naming the capture output directory.
 pub const GLYPH_DUMP_DIR_ENV: &str = "VICTORY_METAL_GLYPH_DUMP_DIR";
 /// Hard cap on captured draws.
-pub const MAX_GLYPH_CAPTURES: usize = 4;
+pub const MAX_GLYPH_CAPTURES: usize = 8;
+/// Most pipeline ids one explicit arm may name.
+pub const MAX_GLYPH_ARM_PIPELINES: usize = 8;
 /// Descriptor bytes captured per bound table (the live table window).
 pub const GLYPH_TABLE_BYTES: usize = 0x80;
 /// Bytes captured from the start of each bound vertex buffer at the draw offset.
@@ -1075,21 +1077,28 @@ pub const GLYPH_CAPTURE_BYTE_CAP: usize = 64 * 1024;
 pub const GLYPH_AUTO_POSITION_BOUND: f32 = 4.0;
 
 /// How the capture was armed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GlyphProbeArm {
     /// The environment variable is absent or empty.
     Off,
     /// Capture the first qualifying draw of each pipeline.
     Auto,
-    /// Capture draws of this pipeline id.
-    Pipeline(u64),
+    /// Capture the first draw of each new pipeline, whatever its extent.
+    ///
+    /// Used when the pipeline ids are not known ahead of the boot (the host
+    /// assigns them in registration order, so they move with the binary).
+    All,
+    /// Capture draws of these pipeline ids (one id or a comma-separated list).
+    Pipelines(Vec<u64>),
 }
 
 /// Parses one `VICTORY_METAL_GLYPH_PROBE` value.
 ///
 /// Pure so the accepted spellings are testable without touching the process
-/// environment. Anything that is not `auto` or a non-zero decimal id is `Off`:
-/// a malformed arm must not silently start writing guest bytes.
+/// environment. `auto`, a non-zero decimal id, or a comma-separated list of up
+/// to [`MAX_GLYPH_ARM_PIPELINES`] ids arming capture; anything else (including
+/// a malformed member of a list) is `Off`: a malformed arm must not silently
+/// start writing guest bytes.
 pub fn glyph_probe_arm_from(value: Option<&str>) -> GlyphProbeArm {
     let Some(value) = value else {
         return GlyphProbeArm::Off;
@@ -1101,10 +1110,29 @@ pub fn glyph_probe_arm_from(value: Option<&str>) -> GlyphProbeArm {
     if value.eq_ignore_ascii_case("auto") {
         return GlyphProbeArm::Auto;
     }
-    match value.parse::<u64>() {
-        Ok(id) if id != 0 => GlyphProbeArm::Pipeline(id),
-        _ => GlyphProbeArm::Off,
+    if value.eq_ignore_ascii_case("all") {
+        return GlyphProbeArm::All;
     }
+    let mut ids: Vec<u64> = Vec::new();
+    for member in value.split(',') {
+        let member = member.trim();
+        if member.is_empty() {
+            continue;
+        }
+        let Ok(id) = member.parse::<u64>() else {
+            return GlyphProbeArm::Off;
+        };
+        if id == 0 {
+            return GlyphProbeArm::Off;
+        }
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    if ids.is_empty() || ids.len() > MAX_GLYPH_ARM_PIPELINES {
+        return GlyphProbeArm::Off;
+    }
+    GlyphProbeArm::Pipelines(ids)
 }
 
 fn arm_cache() -> &'static Mutex<Option<GlyphProbeArm>> {
@@ -1115,11 +1143,11 @@ fn arm_cache() -> &'static Mutex<Option<GlyphProbeArm>> {
 /// The arm this process was started with (parsed once).
 pub fn glyph_probe_arm() -> GlyphProbeArm {
     let mut cache = arm_cache().lock().unwrap_or_else(|error| error.into_inner());
-    if let Some(arm) = *cache {
-        return arm;
+    if let Some(arm) = cache.as_ref() {
+        return arm.clone();
     }
     let arm = glyph_probe_arm_from(std::env::var(GLYPH_PROBE_ENV).ok().as_deref());
-    *cache = Some(arm);
+    *cache = Some(arm.clone());
     arm
 }
 
@@ -1185,10 +1213,11 @@ pub fn select_glyph_capture(
     overrun: bool,
 ) -> Option<u32> {
     let arm = glyph_probe_arm();
-    let wants = match arm {
+    let wants = match &arm {
         GlyphProbeArm::Off => false,
         GlyphProbeArm::Auto => glyph_auto_selects(bounds, overrun),
-        GlyphProbeArm::Pipeline(id) => id == pipeline_id,
+        GlyphProbeArm::All => true,
+        GlyphProbeArm::Pipelines(ids) => ids.contains(&pipeline_id),
     };
     if !wants || pipeline_id == 0 {
         return None;
@@ -1199,7 +1228,14 @@ pub fn select_glyph_capture(
     if state.captured >= MAX_GLYPH_CAPTURES {
         return None;
     }
-    if arm == GlyphProbeArm::Auto && state.pipelines.contains(&pipeline_id) {
+    // One capture per pipeline when the arm names several ids (or selects
+    // automatically), so every armed candidate is represented. A single-id
+    // arm may take several draws of that one pipeline.
+    let dedupe = match &arm {
+        GlyphProbeArm::Pipelines(ids) => ids.len() > 1,
+        GlyphProbeArm::Auto | GlyphProbeArm::All | GlyphProbeArm::Off => true,
+    };
+    if dedupe && state.pipelines.contains(&pipeline_id) {
         return None;
     }
     let ordinal = u32::try_from(state.captured).ok()?;
@@ -2080,16 +2116,41 @@ mod tests {
     }
 
     #[test]
-    fn the_glyph_arm_accepts_only_auto_or_a_positive_id() {
+    fn the_glyph_arm_accepts_only_auto_or_positive_ids() {
         assert_eq!(glyph_probe_arm_from(None), GlyphProbeArm::Off);
         assert_eq!(glyph_probe_arm_from(Some("")), GlyphProbeArm::Off);
         assert_eq!(glyph_probe_arm_from(Some("  ")), GlyphProbeArm::Off);
         assert_eq!(glyph_probe_arm_from(Some("auto")), GlyphProbeArm::Auto);
         assert_eq!(glyph_probe_arm_from(Some("AUTO")), GlyphProbeArm::Auto);
-        assert_eq!(glyph_probe_arm_from(Some("8757")), GlyphProbeArm::Pipeline(8757));
+        assert_eq!(glyph_probe_arm_from(Some("all")), GlyphProbeArm::All);
+        assert_eq!(
+            glyph_probe_arm_from(Some("8757")),
+            GlyphProbeArm::Pipelines(vec![8757])
+        );
+        // C78: a list targets several candidate pipelines in one boot; the
+        // fourth argument of the live capture is which ids are worth arming.
+        assert_eq!(
+            glyph_probe_arm_from(Some("57, 600,610")),
+            GlyphProbeArm::Pipelines(vec![57, 600, 610])
+        );
+        assert_eq!(
+            glyph_probe_arm_from(Some("57,57")),
+            GlyphProbeArm::Pipelines(vec![57]),
+            "a duplicate id is captured once"
+        );
+        assert_eq!(
+            glyph_probe_arm_from(Some("57,,610")),
+            GlyphProbeArm::Pipelines(vec![57, 610])
+        );
         assert_eq!(glyph_probe_arm_from(Some("0")), GlyphProbeArm::Off);
         assert_eq!(glyph_probe_arm_from(Some("-3")), GlyphProbeArm::Off);
         assert_eq!(glyph_probe_arm_from(Some("nope")), GlyphProbeArm::Off);
+        assert_eq!(glyph_probe_arm_from(Some("57,nope")), GlyphProbeArm::Off);
+        assert_eq!(
+            glyph_probe_arm_from(Some("1,2,3,4,5,6,7,8,9")),
+            GlyphProbeArm::Off,
+            "more ids than the arm bound is a malformed arm"
+        );
     }
 
     #[test]
@@ -2142,11 +2203,14 @@ mod tests {
             None,
             "auto takes one draw per pipeline"
         );
-        assert_eq!(select_glyph_capture(11, Some(bounds), false), Some(1));
-        assert_eq!(select_glyph_capture(12, Some(bounds), false), Some(2));
-        assert_eq!(select_glyph_capture(13, Some(bounds), false), Some(3));
+        for (expected, pipeline) in (1..MAX_GLYPH_CAPTURES as u64).zip(11..) {
+            assert_eq!(
+                select_glyph_capture(pipeline, Some(bounds), false),
+                Some(expected as u32)
+            );
+        }
         assert_eq!(
-            select_glyph_capture(14, Some(bounds), false),
+            select_glyph_capture(99, Some(bounds), false),
             None,
             "the total is capped at MAX_GLYPH_CAPTURES"
         );
