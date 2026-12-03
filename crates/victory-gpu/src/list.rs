@@ -3241,6 +3241,122 @@ fn bound_buffer_at(
     })
 }
 
+/// One descriptor entry a translated shader names: its index within the root
+/// table's run and the guest descriptor handle the requirement reads.
+#[cfg(any(windows, test, target_os = "macos"))]
+pub type NamedTableEntry = (u16, u64);
+
+/// Resolves the descriptor entries a translated shader names, and only those.
+///
+/// A console program may read a table entry past the run the guest enumerated:
+/// the indexed vector-glyph program reads entry 1 at byte `0x20` although the
+/// title committed one 32-byte descriptor. That slot can be the first byte of
+/// the per-draw constant block the same table bound, so reading it naively
+/// decodes record data as an RDNA 2 descriptor. This rule binds the committed
+/// descriptor record at the named slot only when its own name proves it points
+/// into guest memory (`target_resolves`); otherwise it keeps the descriptor the
+/// table already bound for a buffer starting at that handle (`reuse`), and
+/// otherwise leaves the slot exactly as the committed bytes describe it. It
+/// never invents a descriptor from data bytes.
+///
+/// The reach is bounded twice: only `named` indices at or beyond `run_len` are
+/// inspected, and an index outside the active descriptor heap is skipped. No
+/// other slot is read, so an unnamed entry stays unbound.
+#[cfg(any(windows, test, target_os = "macos"))]
+pub fn reach_named_table_entries<R, T, B>(
+    heap: Option<&victory_metal::wire_v3::DescriptorHeapRefV3>,
+    run_len: usize,
+    named: &[NamedTableEntry],
+    mut read_slot: R,
+    mut target_resolves: T,
+    mut reuse: B,
+) -> Vec<(u16, crate::native_metal::bindings::DescriptorSlot)>
+where
+    R: FnMut(u64) -> crate::native_metal::bindings::DescriptorSlot,
+    T: FnMut(&crate::native_metal::bindings::DescriptorSlot) -> bool,
+    B: FnMut(
+        u64,
+    ) -> Option<(
+        victory_metal::wire_v3::DescriptorKind,
+        crate::native_metal::bindings::GuestBinding,
+    )>,
+{
+    use crate::native_metal::bindings::DescriptorSlot;
+
+    let mut resolved = Vec::with_capacity(named.len());
+    for &(index, handle) in named {
+        // Entries the enumeration already bound are never re-resolved: the
+        // staged run owns them. A zero handle names nothing.
+        if usize::from(index) < run_len || handle == 0 {
+            continue;
+        }
+        if let Some(heap) = heap {
+            let stride = u64::from(heap.stride);
+            let Some(end) = stride
+                .checked_mul(u64::from(heap.count))
+                .and_then(|span| heap.gpu_base.checked_add(span))
+            else {
+                continue;
+            };
+            let inside = heap.active
+                && stride != 0
+                && handle >= heap.gpu_base
+                && handle < end
+                && (handle - heap.gpu_base).is_multiple_of(stride);
+            if !inside {
+                // Outside the guest's committed table: the requirement stays
+                // the existing named gap, never a read past the heap.
+                continue;
+            }
+        }
+        let committed = read_slot(handle);
+        let is_record = matches!(
+            &committed,
+            DescriptorSlot::Live(..) | DescriptorSlot::Texture(..) | DescriptorSlot::Sampler(_)
+        ) && target_resolves(&committed);
+        let slot = if is_record {
+            committed
+        } else {
+            match reuse(handle) {
+                Some((kind, binding)) if binding.address != 0 && binding.len != 0 => {
+                    DescriptorSlot::Live(kind, binding)
+                }
+                _ => committed,
+            }
+        };
+        resolved.push((index, slot));
+    }
+    resolved
+}
+
+/// Whether a committed descriptor's own name proves it lives in guest memory.
+///
+/// A slot that decodes to a buffer range is a descriptor record only if the
+/// range it names can be mapped; record bytes that happen to decode as a `V#`
+/// usually name an address outside every allocation (the live glyph block's
+/// first record words decode to an unmapped high address). Images must already
+/// have a host registration; a sampler handle the decoder produced is already a
+/// host identity.
+#[cfg(windows)]
+fn named_entry_target_resolves(
+    resolver: &dyn crate::native_metal::bindings::GuestRangeResolver,
+    slot: &crate::native_metal::bindings::DescriptorSlot,
+) -> bool {
+    use crate::native_metal::bindings::DescriptorSlot;
+    match slot {
+        DescriptorSlot::Live(_, binding) => {
+            binding.address != 0
+                && binding.len != 0
+                && resolver.resolve(binding.address, 1).is_ok()
+        }
+        DescriptorSlot::Texture(_, address) => {
+            crate::native_metal::queue::texture_registered(*address)
+        }
+        DescriptorSlot::Sampler(_) => true,
+        DescriptorSlot::Empty | DescriptorSlot::Unresolvable(_) => false,
+    }
+}
+
 /// Publishes one stage's translated-table entries with the list lock already
 /// held.
 ///
@@ -3268,28 +3384,42 @@ pub(crate) fn publish_translated_tables_locked(
     let upload_slot = uploads;
     let heaps = list.producer().descriptor_heaps().copied();
     for (root, index, handle) in requests {
-        let bound = heaps.as_ref()
-            .and_then(|heaps| bindings::heap_for_handle(heaps, handle))
-            .map(|(heap, samplers)| (samplers, heap.stride));
+        let bound_heap = heaps
+            .as_ref()
+            .and_then(|heaps| bindings::heap_for_handle(heaps, handle));
+        let bound = bound_heap
+            .as_ref()
+            .map(|(heap, samplers)| (*samplers, heap.stride));
         let slot = if heaps.is_none() || bound.is_some() {
-            // A request slot that starts a buffer this root table already
-            // bound is that buffer's data, not a descriptor (its first record
-            // decoded as an RDNA 2 buffer names uncommitted memory). Bind the
-            // descriptor the table already named for the block instead.
-            let reused = (!crate::descriptor::tagged(handle))
-                .then(|| {
+            // A tagged live record is the guest's own object; it is
+            // authoritative exactly as before.
+            if crate::descriptor::tagged(handle) {
+                read_descriptor_slot(bound, handle).slot
+            } else {
+                // The one index this requirement names, and nothing else: a
+                // slot that decodes to a record whose target is guest memory
+                // wins; otherwise the buffer this root table already bound for
+                // the same first byte wins (the live per-draw block shape).
+                let mut reused = {
                     let stage = match domain {
                         crate::native_metal::producer::RootSignatureStage::Graphics => 0,
                         crate::native_metal::producer::RootSignatureStage::Compute => 1,
                     };
                     list.last_table_bind(stage, root)
                         .and_then(|bind| bound_buffer_at(&bind.entries, bind.kind, handle))
-                })
-                .flatten();
-            reused.map_or_else(
-                || read_descriptor_slot(bound, handle).slot,
-                |(kind, binding)| DescriptorSlot::Live(kind, binding),
-            )
+                };
+                let mut resolved = reach_named_table_entries(
+                    bound_heap.as_ref().map(|(heap, _)| heap),
+                    0,
+                    &[(index, handle)],
+                    |slot| read_descriptor_slot(bound, slot).slot,
+                    |candidate| named_entry_target_resolves(resolver, candidate),
+                    |_| reused.take(),
+                );
+                resolved
+                    .pop()
+                    .map_or(DescriptorSlot::Empty, |(_, slot)| slot)
+            }
         } else {
             DescriptorSlot::Empty
         };
@@ -8052,6 +8182,98 @@ mod tests {
             bound_buffer_at(&[DescriptorEntry::Buffer(empty)], DescriptorKind::Cbv, 0x2000),
             None,
             "a zero-length range is not a descriptor"
+        );
+    }
+
+    /// Cycle 77: a requirement that names an entry past the enumerated run
+    /// binds the committed descriptor record at that slot when the record's own
+    /// target is guest memory, and keeps the already-bound block otherwise.
+    #[test]
+    fn a_named_entry_prefers_a_committed_record_over_the_bound_block() {
+        use crate::native_metal::bindings::{DescriptorSlot, GuestBinding};
+        use victory_metal::wire_v3::{DescriptorHeapRefV3, DescriptorKind};
+
+        let base = 0x101b_79e0u64;
+        let slot_one = base + 0x20;
+        let block = GuestBinding {
+            address: slot_one,
+            len: 0x600,
+        };
+        let record = GuestBinding {
+            address: 0x1019_8000,
+            len: 0x200,
+        };
+        let heap = DescriptorHeapRefV3 {
+            allocation_id: 0x1_0000,
+            generation: 1,
+            offset: 0,
+            gpu_base: base,
+            stride: 32,
+            count: 8,
+            active: true,
+        };
+        let read = |slot: u64| {
+            if slot == slot_one {
+                DescriptorSlot::Live(DescriptorKind::Srv, record)
+            } else {
+                DescriptorSlot::Empty
+            }
+        };
+        let resolves = |slot: &DescriptorSlot| {
+            matches!(slot, DescriptorSlot::Live(_, binding) if binding.address == record.address)
+        };
+        let reuse = |_: u64| Some((DescriptorKind::Cbv, block));
+
+        assert_eq!(
+            reach_named_table_entries(Some(&heap), 1, &[(1, slot_one)], read, resolves, reuse),
+            vec![(1, DescriptorSlot::Live(DescriptorKind::Srv, record))],
+            "the named slot resolves to the committed record, not the block at the same address"
+        );
+
+        // The live bytes at `base + 0x20` are the per-draw block's first
+        // record words, which decode to an unmapped address: the record's
+        // target does not resolve, so the block the table already bound wins.
+        assert_eq!(
+            reach_named_table_entries(
+                Some(&heap),
+                1,
+                &[(1, slot_one)],
+                read,
+                |_| false,
+                reuse
+            ),
+            vec![(1, DescriptorSlot::Live(DescriptorKind::Cbv, block))],
+            "an unresolvable record leaves the existing bound-block fallback"
+        );
+
+        // No requirement names slot 1 here: no slot is read, so nothing is
+        // bound beyond the run.
+        assert!(
+            reach_named_table_entries(
+                Some(&heap),
+                1,
+                &[],
+                |_| panic!("an unnamed slot is never read"),
+                |_| true,
+                |_| Some((DescriptorKind::Cbv, block)),
+            )
+            .is_empty(),
+            "an unnamed entry stays unbound"
+        );
+
+        // A named index outside the committed heap is the existing named gap,
+        // never a read past the heap.
+        assert!(
+            reach_named_table_entries(
+                Some(&heap),
+                1,
+                &[(9, base + 9 * 32)],
+                |_| panic!("an out-of-heap slot is never read"),
+                |_| true,
+                |_| Some((DescriptorKind::Cbv, block)),
+            )
+            .is_empty(),
+            "a requirement outside the committed heap stays unbound"
         );
     }
 
