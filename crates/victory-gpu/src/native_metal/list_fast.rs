@@ -483,7 +483,7 @@ pub fn record_bind_descriptor_table(
         DescriptorStage::Graphics => RootSignatureStage::Graphics,
         DescriptorStage::Compute => RootSignatureStage::Compute,
     };
-    let mask = list.producer().table_stage_mask(domain, slot);
+    let mask = list.producer_mut().table_stage_mask(domain, slot);
     if !reference
         && let Some(last) = list.last_table_bind(stage_index, slot, mask)
         && last.matches(handle, slot, run.kind, &run.entries)
@@ -611,7 +611,12 @@ pub fn record_bind_descriptor_table(
         space,
         site,
     ) {
-        Ok(recorded_mask) => memo.mask = recorded_mask,
+        // On a target whose record_table does not report the producer's mask
+        // (the non-Windows branch returns 0), keep the mask computed above so
+        // the memo is stored under the key the next bind will look up. Storing
+        // it under 0 made every repeat miss the fast path.
+        Ok(recorded_mask) if recorded_mask != 0 => memo.mask = recorded_mask,
+        Ok(_) => {}
         Err(error) => {
             pins.release();
             return Err(error);

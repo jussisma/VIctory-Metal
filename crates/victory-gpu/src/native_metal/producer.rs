@@ -1808,6 +1808,10 @@ struct GraphicsState {
     /// Bumped by every per-stage table/root bind, so a stage selects the newest
     /// bind whose mask contains it.
     stage_table_epoch: u64,
+    /// Stage mask that reads each root slot in the current `stage_user_data`
+    /// layout. Cleared by `bind_stage_user_data` and filled on first use, so a
+    /// per-bind lookup is a map hit instead of a stage scan.
+    stage_slot_masks: BTreeMap<u16, u16>,
     /// Last `SetPixelShaderDepthOrder` value, kept for a consistent read.
     pixel_shader_depth_order: Option<u32>,
     /// Last `SetShadingRate` value, kept for a consistent read.
@@ -1891,6 +1895,10 @@ struct ComputeState {
     translated_table_entry_masks: BTreeMap<(u16, u16), u16>,
     /// Bumped by every per-stage table/root bind.
     stage_table_epoch: u64,
+    /// Stage mask that reads each root slot in the current `stage_user_data`
+    /// layout. Cleared by `bind_stage_user_data` and filled on first use, so a
+    /// per-bind lookup is a map hit instead of a stage scan.
+    stage_slot_masks: BTreeMap<u16, u16>,
 }
 
 /// The compute binding a guest `Reset` carries into the next generation.
@@ -2616,6 +2624,10 @@ impl MetalProducer {
             }
             RootSignatureStage::Compute => self.compute.stage_user_data = Some(stages),
         }
+        match domain {
+            RootSignatureStage::Graphics => self.graphics.stage_slot_masks.clear(),
+            RootSignatureStage::Compute => self.compute.stage_slot_masks.clear(),
+        }
         self.note_translated_tables_changed(domain);
     }
 
@@ -2625,7 +2637,14 @@ impl MetalProducer {
     /// so a later fragment-stage bind cannot replace the table a vertex stage
     /// reads at the same root parameter. A bind recorded before the pipeline
     /// declares the slot belongs to no stage yet and serves every stage.
-    fn stage_mask_for(&self, domain: RootSignatureStage, slot: u16) -> u16 {
+    fn stage_mask_for(&mut self, domain: RootSignatureStage, slot: u16) -> u16 {
+        let cached = match domain {
+            RootSignatureStage::Graphics => self.graphics.stage_slot_masks.get(&slot).copied(),
+            RootSignatureStage::Compute => self.compute.stage_slot_masks.get(&slot).copied(),
+        };
+        if let Some(mask) = cached {
+            return mask;
+        }
         let stages = match domain {
             RootSignatureStage::Graphics => &self.graphics.stage_user_data,
             RootSignatureStage::Compute => &self.compute.stage_user_data,
@@ -2642,14 +2661,23 @@ impl MetalProducer {
                 }
             }
         }
-        if mask == 0 { ALL_STAGES } else { mask }
+        let mask = if mask == 0 { ALL_STAGES } else { mask };
+        match domain {
+            RootSignatureStage::Graphics => {
+                self.graphics.stage_slot_masks.insert(slot, mask);
+            }
+            RootSignatureStage::Compute => {
+                self.compute.stage_slot_masks.insert(slot, mask);
+            }
+        }
+        mask
     }
 
     /// The stage mask a bind to `slot` will be recorded under.
     ///
     /// The list uses it to memo the same bind for the same readers.
     #[inline]
-    pub(crate) fn table_stage_mask(&self, domain: RootSignatureStage, slot: u16) -> u16 {
+    pub(crate) fn table_stage_mask(&mut self, domain: RootSignatureStage, slot: u16) -> u16 {
         self.stage_mask_for(domain, slot)
     }
 
@@ -2672,6 +2700,24 @@ impl MetalProducer {
         mask: u16,
         generation: u64,
     ) {
+        // A bind recorded before any pipeline declared a read of this slot
+        // serves every stage, exactly like D3D12's global root state. It is
+        // kept in the global last-writer map only: storing a second copy here
+        // would clone the whole binding vector on the common bind path (the
+        // Cycle 66 fast-path harness showed a 6x descriptor-class regression)
+        // and would shadow the global state that a later stage declaration
+        // must see. The per-stage map is only for a bind that names the
+        // stages which read the slot.
+        if mask == ALL_STAGES {
+            let tables = match domain {
+                RootSignatureStage::Graphics => &mut self.graphics.stage_tables,
+                RootSignatureStage::Compute => &mut self.compute.stage_tables,
+            };
+            if !tables.is_empty() {
+                tables.remove(&root);
+            }
+            return;
+        }
         let table = StageTableBind {
             mask,
             generation,
@@ -2829,8 +2875,21 @@ impl MetalProducer {
         };
         self.record_user_data_root(domain, slot, root);
         let mask = self.stage_mask_for(domain, slot);
-        let generation = self.next_stage_table_epoch(domain);
-        self.record_stage_root(domain, slot, root, mask, generation);
+        if mask != ALL_STAGES {
+            let generation = self.next_stage_table_epoch(domain);
+            self.record_stage_root(domain, slot, root, mask, generation);
+        } else {
+            // No stage declared a read of this slot: the global root state is
+            // authoritative, so drop any older per-stage root for it without
+            // touching the per-stage map on the common bind path.
+            let roots = match domain {
+                RootSignatureStage::Graphics => &mut self.graphics.stage_roots,
+                RootSignatureStage::Compute => &mut self.compute.stage_roots,
+            };
+            if !roots.is_empty() {
+                roots.remove(&slot);
+            }
+        }
         self.translated_table_entries_mut(domain)
             .retain(|(root, _), _| *root != slot);
         let entry_masks = match domain {
@@ -7011,8 +7070,10 @@ pub struct MetalList {
     /// The first dropped operation, for the per-close log line.
     first_drop: Option<&'static str>,
     /// The last recorded descriptor table per stage (`Graphics == 0`,
-    /// `Compute == 1`) and root slot, for the repeated-bind fast path.
-    last_table_binds: [Vec<LastTableBind>; 2],
+    /// `Compute == 1`), keyed by root slot and stage mask, for the
+    /// repeated-bind fast path. An exact-key map keeps the common bind an
+    /// O(log n) lookup instead of a scan of every remembered slot.
+    last_table_binds: [std::collections::BTreeMap<(u16, u16), LastTableBind>; 2],
     /// Bind order for [`LastTableBind::generation`].
     last_table_generation: u64,
 }
@@ -7031,7 +7092,7 @@ impl MetalList {
             dropped_kinds: [0; command_drop_census::KINDS],
             named: BTreeSet::new(),
             first_drop: None,
-            last_table_binds: [Vec::new(), Vec::new()],
+            last_table_binds: [std::collections::BTreeMap::new(), std::collections::BTreeMap::new()],
             last_table_generation: 0,
         })
     }
@@ -7050,11 +7111,25 @@ impl MetalList {
         slot: u16,
         mask: u16,
     ) -> Option<&LastTableBind> {
-        self.last_table_binds
-            .get(stage)?
-            .iter()
-            .filter(|bind| bind.slot == slot && (mask == 0 || bind.mask & mask != 0))
-            .max_by_key(|bind| bind.generation)
+        let binds = self.last_table_binds.get(stage)?;
+        // The common case: this exact stage mask bound the slot before.
+        if let Some(bind) = binds.get(&(slot, mask)) {
+            return Some(bind);
+        }
+        // A bind recorded before the pipeline declared the slot serves every
+        // stage, so a specific reader may still hit the global entry.
+        if mask != ALL_STAGES
+            && let Some(bind) = binds.get(&(slot, ALL_STAGES))
+        {
+            return Some(bind);
+        }
+        // Rare: several masks bound the same slot. Pick the newest applicable
+        // one without putting a scan on the exact-hit path.
+        binds
+            .range((slot, 0)..=(slot, u16::MAX))
+            .filter(|(_, bind)| mask == 0 || bind.mask & mask != 0)
+            .max_by_key(|(_, bind)| bind.generation)
+            .map(|(_, bind)| bind)
     }
 
     /// Remembers the descriptor table a bind just recorded, per root slot and
@@ -7071,13 +7146,9 @@ impl MetalList {
         };
         self.last_table_generation += 1;
         bind.generation = self.last_table_generation;
-        if let Some(existing) = binds
-            .iter_mut()
-            .find(|known| known.slot == bind.slot && known.mask == bind.mask)
-        {
-            *existing = bind;
-        } else if binds.len() < MAX_REMEMBERED_TABLE_SLOTS {
-            binds.push(bind);
+        let key = (bind.slot, bind.mask);
+        if binds.contains_key(&key) || binds.len() < MAX_REMEMBERED_TABLE_SLOTS {
+            binds.insert(key, bind);
         }
     }
 
@@ -7225,7 +7296,7 @@ impl MetalList {
         }
         self.pending.clear();
         self.failed = None;
-        self.last_table_binds = [Vec::new(), Vec::new()];
+        self.last_table_binds = [std::collections::BTreeMap::new(), std::collections::BTreeMap::new()];
         let generation = self.generation.wrapping_add(1).max(1);
         self.generation = generation;
         let carried = self.producer.carried_compute();
