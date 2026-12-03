@@ -315,6 +315,19 @@ pub(crate) unsafe fn msg_send_usize_0(target: Id, s: Sel) -> usize {
     }
 }
 
+/// Sends a no-argument message returning a `double` (`CFTimeInterval`).
+///
+/// On arm64 a floating-point return comes back in `d0` through plain
+/// `objc_msgSend`; there is no `_fpret` variant on this architecture.
+pub(crate) unsafe fn msg_send_f64_0(target: Id, s: Sel) -> f64 {
+    type Fn = unsafe extern "C" fn(Id, Sel) -> f64;
+    // SAFETY: Caller supplies a valid Objective-C receiver and selector returning `double`.
+    unsafe {
+        let f: Fn = mem::transmute(objc_msgSend as unsafe extern "C" fn());
+        f(target, s)
+    }
+}
+
 pub(crate) unsafe fn msg_send_cstr_0(target: Id, s: Sel) -> *const c_char {
     type Fn = unsafe extern "C" fn(Id, Sel) -> *const c_char;
     // SAFETY: Caller supplies a valid Objective-C receiver and selector returning `const char *`.

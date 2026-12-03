@@ -903,7 +903,62 @@ unsafe extern "C" fn completion_block_invoke(
         let error_raw = unsafe { objc::msg_send_id_0(command_buffer, objc::sel(c"error")) };
         Some(unsafe { objc::nserror_message(error_raw) })
     };
+    // Cycle 79: GPU execution time of this command buffer, so a world frame
+    // whose GPU work runs for seconds is named by its fence (and, armed, by
+    // the encoders the fault recorder kept for it) instead of surfacing only as
+    // a guest-side submit stall.
+    // SAFETY: both properties are `CFTimeInterval`s readable after completion.
+    let gpu_ms = unsafe {
+        let start = objc::msg_send_f64_0(command_buffer, objc::sel(c"GPUStartTime"));
+        let end = objc::msg_send_f64_0(command_buffer, objc::sel(c"GPUEndTime"));
+        (end - start) * 1_000.0
+    };
+    note_gpu_time(fence, gpu_ms);
     publish_completion(state, fence, status, detail);
+}
+
+/// Command buffers whose GPU time reached [`SLOW_GPU_BUFFER_MS`].
+static SLOW_GPU_BUFFERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Total and longest GPU time over every completed command buffer, in µs.
+static GPU_TIME_TOTAL_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static GPU_TIME_MAX_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static GPU_TIME_BUFFERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// A command buffer at least this long on the GPU is reported by fence.
+const SLOW_GPU_BUFFER_MS: f64 = 250.0;
+/// At most this many slow-buffer lines per boot (the counter keeps counting).
+const SLOW_GPU_BUFFER_LINES: u64 = 24;
+
+fn note_gpu_time(fence: u64, gpu_ms: f64) {
+    use std::sync::atomic::Ordering;
+    if !gpu_ms.is_finite() || gpu_ms < 0.0 {
+        return;
+    }
+    let us = (gpu_ms * 1_000.0) as u64;
+    GPU_TIME_BUFFERS.fetch_add(1, Ordering::Relaxed);
+    GPU_TIME_TOTAL_US.fetch_add(us, Ordering::Relaxed);
+    GPU_TIME_MAX_US.fetch_max(us, Ordering::Relaxed);
+    if gpu_ms >= SLOW_GPU_BUFFER_MS {
+        let line = SLOW_GPU_BUFFERS.fetch_add(1, Ordering::Relaxed) + 1;
+        if line <= SLOW_GPU_BUFFER_LINES {
+            let trail = crate::macos::gpu_fault::describe_submission(fence)
+                .unwrap_or_else(|| "trail=unavailable".to_string());
+            eprintln!(
+                "victory-metal-host: gpu_slow_buffer fence={fence} gpu_ms={gpu_ms:.1} line={line} {trail}"
+            );
+        }
+    }
+}
+
+/// The process-end GPU-time line (Cycle 79).
+pub fn gpu_time_summary() -> String {
+    use std::sync::atomic::Ordering;
+    let buffers = GPU_TIME_BUFFERS.load(Ordering::Relaxed);
+    let total_ms = GPU_TIME_TOTAL_US.load(Ordering::Relaxed) / 1_000;
+    format!(
+        "victory-metal-host: gpu_time buffers={buffers} total_ms={total_ms} max_ms={} slow={} slow_threshold_ms={SLOW_GPU_BUFFER_MS}",
+        GPU_TIME_MAX_US.load(Ordering::Relaxed) / 1_000,
+        SLOW_GPU_BUFFERS.load(Ordering::Relaxed),
+    )
 }
 
 /// Records one observed completion and publishes the contiguous watermark.
@@ -1534,6 +1589,20 @@ fn gpu_wait_watchdog() {
                 "victory-metal-host: submit_gpu_wait_stalled fence={fence} waited_ms={} line={line}",
                 waited.as_millis()
             );
+            // Cycle 79: name what the stuck command buffer was running. The
+            // fence is the submission's wire sequence, which is the key of the
+            // fault recorder's encode trail; the oldest in-flight buffer is the
+            // one the wait is parked on, so the summary covers it.
+            if line == 1 || line == GPU_STALL_LINES {
+                match crate::macos::gpu_fault::describe_submission(fence) {
+                    Some(summary) => eprintln!(
+                        "victory-metal-host: submit_gpu_wait_stalled_trail fence={fence} {summary}"
+                    ),
+                    None => eprintln!(
+                        "victory-metal-host: submit_gpu_wait_stalled_trail fence={fence} trail=unavailable"
+                    ),
+                }
+            }
         }
     }
 }
@@ -23080,14 +23149,18 @@ impl DirectMetalTransport {
             register_hold.elapsed(),
         );
         state.content_pipelines.insert(handle, pipeline);
-        if stage == PipelineStage::Mesh
-            && let Some(mesh) = stages
-                .iter()
-                .find(|library| library.role == crate::macos::registry::FunctionRole::Mesh)
-        {
+        // Cycle 79: every kind records the identity its fault and stall lines
+        // print (mesh since Cycle 77; compute and graphics name the kernel or
+        // the fragment entry, the stage whose cost a hang would be in).
+        let identity_role = match stage {
+            PipelineStage::Mesh => crate::macos::registry::FunctionRole::Mesh,
+            PipelineStage::Compute => crate::macos::registry::FunctionRole::Kernel,
+            PipelineStage::Graphics => crate::macos::registry::FunctionRole::Fragment,
+        };
+        if let Some(library) = stages.iter().find(|library| library.role == identity_role) {
             crate::macos::gpu_fault::note_pipeline_shader(
                 handle,
-                crate::macos::gpu_fault::shader_id(mesh.entry),
+                crate::macos::gpu_fault::shader_id(library.entry),
             );
         }
         note_constants_declaration(&abi, handle, pipeline_domain_word(stage));

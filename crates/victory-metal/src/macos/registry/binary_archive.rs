@@ -1188,6 +1188,7 @@ fn report_compile() {
         COMPILE_MAX_US.load(Ordering::Relaxed) / 1_000,
         COMPILE_COUNT.load(Ordering::Relaxed),
     );
+    eprintln!("{}", crate::macos::device::gpu_time_summary());
 }
 
 #[cfg(test)]

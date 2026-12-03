@@ -1526,6 +1526,66 @@ pub fn note_pipeline_shader(pipeline_id: u64, shader: u64) {
     lock_recorder().note_pipeline_shader(pipeline_id, shader);
 }
 
+/// Most distinct `(kind, pipeline, shader)` rows one stall summary names.
+pub const MAX_STALL_PIPELINES: usize = 24;
+
+/// A bounded, byte-free summary of one submission's encode trail (Cycle 79).
+///
+/// The GPU-wait watchdog prints it when a submission's command buffer has not
+/// completed after several seconds, so a GPU hang names the encoders and
+/// pipelines it was running instead of only a fence number. `None` when the
+/// recorder is disarmed or the submission's rows already left the ring.
+pub fn describe_submission(sequence: u64) -> Option<String> {
+    if !armed() {
+        return None;
+    }
+    let facts = lock_recorder().trail_facts(sequence);
+    if facts.is_empty() {
+        return None;
+    }
+    let mut counts = [0usize; 4];
+    let mut distinct: Vec<(SiteKind, u64, u64, usize)> = Vec::new();
+    for fact in &facts {
+        counts[match fact.kind {
+            SiteKind::Render => 0,
+            SiteKind::Compute => 1,
+            SiteKind::Blit => 2,
+            SiteKind::Present => 3,
+        }] += 1;
+        match distinct
+            .iter_mut()
+            .find(|row| row.0 == fact.kind && row.1 == fact.pipeline_id && row.2 == fact.shader)
+        {
+            Some(row) => row.3 += 1,
+            None => distinct.push((fact.kind, fact.pipeline_id, fact.shader, 1)),
+        }
+    }
+    let shown: Vec<String> = distinct
+        .iter()
+        .take(MAX_STALL_PIPELINES)
+        .map(|(kind, pipeline, shader, uses)| {
+            let shader = if *shader == 0 {
+                "?".to_string()
+            } else {
+                format!("{shader:016x}")
+            };
+            format!("{}:{}:{shader}x{uses}", kind.as_str(), pipeline_field(*pipeline))
+        })
+        .collect();
+    let last = facts.last().map_or_else(String::new, |fact| fact.label.clone());
+    Some(format!(
+        "ops={} render={} compute={} blit={} present={} distinct={} last=\"{}\" pipelines=[{}]",
+        facts.len(),
+        counts[0],
+        counts[1],
+        counts[2],
+        counts[3],
+        distinct.len(),
+        sanitize_gpu_reason(&last),
+        shown.join(","),
+    ))
+}
+
 /// Test-only: every encoder label currently in the bounded encode trail.
 ///
 /// Production never reads the trail back; a hardware test uses this to prove
