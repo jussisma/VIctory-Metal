@@ -40,6 +40,7 @@ Every engineering cycle follows an evidence-driven loop:
 | Cycle 75 | `762169f5`, `86e92f47`, `8990c5a7` | Block-row readbacks, isolated diagnostic controller input, indexed residency membership | Consent crossed automatically. `c75-final` ended on the no-present watchdog after 1,642 presents | 0 | 1,935 / 1,935 encoded, 0 placeholders | 0 indexed | 0 recorded GPU errors, 0 failed samples, 3 privacy-page bands. Lit-world gate open. |
 | Cycle 76 | `8558d5a5`, `de6afaf6`, `48169309`, `e8117fb1`, `d8fbf656`, `461044f6`, `dda6a8c2` | Background fence watcher, lazy colour-format pipeline variants, in-place committed heap-span comparison + execute profiler, compressed texel origins, aliased texture handles per storage shape, shader-carrying heap captures | Consent crossed automatically in every armed boot; `c76-armed7` presented 1,806 frames with **0 refused submissions** and then hit one post-consent GPU page fault and `+0x4e9b54a` | **1 → 0** (`c76-armed7`) | 28,019 / 28,681 encoded, 1,098 placeholders, 0 refused | 0 | Heap phase 55.7 s → 21.5 s cumulative and whole-heap scan 308 GiB → 70.8 GiB at comparable frames; pixel probes unchanged; lit-world gate open |
 | Cycle 77 | `1fe5a9d5`, `71dbceb7`, `f3b312e0`, `c25b9997` | Mesh-pipeline shader identity in the fault recorder, named-only glyph descriptor reach, counted post-Reset compute-PSO carry | `c77-final` binary-identical, consent crossed at f1200, `0` GPU faults | `0` | **`1,335 → 16`** (`compute_dispatch_carried = 3,235`) | `0` | Host-side mesh PSO compile burst stalled a submission past the 10 s wire timeout at f1825; streak census unchanged (`18` rows / `14` bands); lit-world gate open |
+| Cycle 78 | `091cbe75`, `0f669733`, `feaf4fb4`, `556f0c39`, `61188920` | v3 submit commit/backpressure and lazy PSO variants off the device state lock, transactional XMem physical-page mapping, non-blocking guest-VA ledger, bounded live glyph byte probe | `c78-final` binary-identical, consent crossed at f1200, **`0` GPU faults, `0` refused submissions, `0` wire timeouts** | `0` | 9,203 submits / 0 refused; `compute_unbound = 0` | `0` | **The 10 s submit stall and `METAL_SESSION_LOST` are gone** (worst first bind 10,007 → 2,834 ms). The crash becomes a title-side deliberate fatal write (`+0x23cf683`); `+0x4e9b54a` did not reproduce. World gate open: UI-only passes, streaks `18` rows / `14` bands |
 
 ---
 
@@ -566,3 +567,163 @@ Logs: `.swarm/logs/c77-validation-*.log`.
 4. 686 unresolved compute root views and 16 first-generation compute refusals.
 5. Run the alias-disabled control boot for the mesh pipeline `13209` fault and
    read the now-attributed `shader=` value.
+
+### Cycle 78 — Submit/Compile Decoupling, Transactional Guest Mapping and the Glyph Probe
+
+**Cycle 78 commits on `integrate/metal-arm64`:** `091cbe75` (v3 submit commit and PSO variants off the state lock), `2af5ed0e` (decisive first-attempt probe), `7de57d59` (merge `C78-DECOUPLE-PSO-COMPILE-LOCK`), `0f669733` (transactional XMem mapping, buffered ledger), `2800ccb9` (merge `C78-VMEM-NONCONSECUTIVE-AND-4E9B54A`), `feaf4fb4` (variant cache never held across a compile; bounded GPU-wait watchdog), `556f0c39` (live glyph byte capture and synthetic projection proof), `44455c19` (merge `C78-GLYPH-LIVE-BYTES-AND-FIX`), `61188920` (non-indexed capture, pipeline lists, `all` sweep), and the Cycle 78 documentation commit at the branch tip.
+
+Cycle 78 started from the Cycle 77 frontier rather than from a fresh hypothesis:
+a submission was stalling past the 10 s wire timeout at world load, the
+`+0x4e9b54a` container walk had a stale slot nobody could attribute, and the
+vector-glyph streaks had been instrumented only by synthetic fixtures. The
+first two became measurable facts; the third became an instrument and a narrowed
+mechanism, not a fix.
+
+**A submission no longer commits or waits under the device state lock
+(`091cbe75`, `feaf4fb4`).** `c77-final`'s host main thread was parked for more
+than 25 s inside `submit_v3 → commit_async → wait_on_buffer →
+-[MTLCommandBuffer waitUntilCompleted]` while it held the single
+`DirectMetalTransport::state` mutex: the in-flight admission itself was a GPU
+wait under the lock, so every other submission, present and pipeline insert
+queued behind it. The v3 path is now split into brief state-lock phases around
+`prepare_v3`, residency and encode; `await_slot`, `commit` and every GPU
+readback run with no `DeviceState` guard alive. A narrow `commit_order` mutex
+keeps fence reservation and commit order equal to the old lock order, a
+`ListClaimGuard` answers a retried duplicate as `AlreadyExecuted` during the
+lock-free window, and a `commit_wait` bucket separates the post-lock wait from
+`submit_hold`. Lazily compiled colour-format, depth-only and colour-pass
+variants are pre-built from a plan collected under a short lock hold, so
+`newRenderPipelineState…` never runs under the state mutex; the variant cache
+mutex is likewise never held across a compile. Two GPU tests make the property
+falsifiable through a test-only compile delay: with eight workers each inside a
+200 ms compile, a submit plus present of an already-compiled pipeline measures
+**321 µs wall / 596 µs state-lock wait**, and a submission parked on
+backpressure gives a duplicate submit and a registration **0 µs** lock wait. On
+the pre-change code the same probes measured 7.87 s and 5.69 s of lock wait.
+Only the legacy v1 synchronous batch and the synchronous UAV helper still wait
+with a state guard; both are now named as deliberate exceptions in code.
+
+**Guest physical-page mapping is transactional (`0f669733`).** The old
+`XMemMapPhysicalPages` unmapped the destination before validating pages, and
+`map()` released the placeholder before `MapViewOfFile3`; a mid-span failure
+therefore left the title's address free for another view to take — the exact
+shape that would explain foreign shader-like bytes at the `+0x4e9b54a` slot.
+A portable planner (`xmem/plan.rs`) now validates every page, run and address
+before any mutation; a failed map restores a same-size placeholder at the
+title's address; the scatter request and `map_alias` validate everything first.
+The guest-VA ledger records through a bounded queue drained by one writer
+thread, so logging never runs or blocks under the physical-page lock; the
+ordering is stated at the call sites. `c78-armed1` then ran with
+`VICTORY_GUEST_VA_TRACE=1` for a whole boot with no hang (167,228 maps, 32,622
+unmaps, 195,786 records dropped past the 4,096 cap), which answers the Cycle 77
+question about the ledger's own cost.
+
+**The live stall is gone; the frontier moved to the title.** `c78-final` is
+binary-identical, crosses consent at frame 1200, presents **1,837 frames**,
+submits 9,203 lists with **0 refused**, records **0 GPU faults**, has **no**
+wire submit timeout, **no** `METAL_SESSION_LOST` and **no**
+`submit_gpu_wait_stalled` line, and its host exits 0. The worst guest first
+bind fell from **10,007 ms** to **2,834 ms**. What remains is throughput and the
+title's own behaviour: `c78-final` compiled 14,865 pipelines (`pso` 86.9 s
+total, 649 ms max) and `c78-armed1` recorded 1,880 creations costing 544.9 s
+with the compile gate at `cap=4 peak_active=4 violations=0`. The crash that
+does occur is no longer a wild-pointer walk: `+0x23cf683` disassembles to
+`movl $0x4d8bd421,0x0`, the title's deliberate fatal write, reached from a
+worker thread whose caller tests an unset callback pointer. `+0x4e9b54a` did
+not reproduce in any Cycle 78 boot.
+
+**The glyph probe and what the bytes say (`556f0c39`, `61188920`).**
+`VICTORY_METAL_GLYPH_PROBE` accepts `auto`, `all`, or up to eight pipeline ids;
+it writes at most eight captures of at most 64 KiB each to a directory outside
+the repository and logs only paths and byte counts. A GPU test proves the
+projection-binding mechanism with fixtures — the per-draw block as entry 1
+gives `right_edge=32` and 5,752/16,384 drawn pixels, the projection block gives
+`right_edge=0` and 8,192/16,384 — and the live captures identify the shape:
+six-vertex white quads, `triangle_list`, `uint16` indices `(0,1,2, 3,2,1)`,
+stride 16 with a dynamic descriptor stride, `short2` position at `+8`; the
+text-run pipeline's first 64 vertices decode to the i16 extremes
+`-32765 … 32764`, which is what projects a quad to the window edge. **No
+production fix is claimed**: the 256-byte vertex window cannot yet correlate
+the extreme vertex with a census row, and clamping or special-casing without
+that correlation would be a guess. The next measurement is a 2 KiB window on
+the text-run pipeline and a comparison against the index buffer at the census
+rows.
+
+**ADR-C78-1 — Commit and PSO creation outside the submit lock.** A v3
+submission never commits, never waits for in-flight GPU backpressure, and never
+creates a lazily compiled pipeline variant while the device state lock is held;
+a narrow commit-order mutex preserves fence/commit order, and a claimed list
+identity keeps `AlreadyExecuted` exact. Reversible;
+`device.rs`, `registry.rs`, `pipeline_timing.rs`.
+
+**ADR-C78-2 — Transactional guest page mapping.** Every page and run of a span
+is validated before a placeholder is released; a failed map restores a
+placeholder at the title address; the guest-VA ledger records through a bounded
+queue drained by one writer thread. Reversible; `xmem.rs`, `xmem/plan.rs`,
+`guest_va.rs`.
+
+**ADR-C78-3 — The glyph capture is an instrument, not a fix.** Captures are
+opt-in, bounded, outside the repository, and never log bytes; a production fix
+must be justified by a live byte correlation, not by the synthetic shape alone.
+Reversible; `draw_probe.rs`, `device.rs`, `c78_glyph_bytes_gpu.rs`.
+
+**Live measurements (Apple M4 Max, 16 CPU cores, 64 GiB, macOS 27.0, optimized
+`diag` on both sides, 1280 × 720 window, 3840 × 2160 probe surface, 540 s
+requested window, 600 s guard, `VICTORY_METAL_INPUT_KIND=gamepad`, armed GPU
+fault recorder, framegraph probe at `every:600`).**
+
+| Boot | Commits | Present frames | Refused submissions | GPU faults | Wire timeout / session loss | Outcome |
+|---|---|---:|---:|---:|---|---|
+| `c77-final` | `88da045e` | 1,824 | 0 | 0 | **yes**, 10 s submit timeout | `METAL_SESSION_LOST reason=reconnect_refused` |
+| `c78-armed1` | `feaf4fb4` + ledger | 1,927 | 0 | 0 | none | host exit 0; fatal write `+0x23cf683` |
+| `c78-armed2` | `44455c19` | 1,905 | 0 | 0 | none | probe `auto`, 4 captures |
+| `c78-armed3` | `61188920` | 1,824 | 0 | 0 | none | armed ids missed (host-side id shift) |
+| `c78-armed4` | `61188920` | 1,830 | 0 | 1 | none | `all` sweep, 8 captures; one GPU page fault (sub 3811, render#0, pipeline 12331) |
+| **`c78-final`** | `61188920` (binary-identical) | **1,837** | **0** | **0** | **none** | fatal write `+0x23cf683`; gate not met |
+
+**Host attribution at shutdown.**
+
+| Counter | `c77-final` | `c78-final` |
+|---|---|---|
+| state-lock hold during submit | main thread parked >25 s in `waitUntilCompleted` | `submit_hold` 2,529 ms total / 258 ms max |
+| post-lock commit wait | folded into the held lock | `commit_wait` 16 ms total / 0 ms max |
+| guest first-bind worst case | 10,007 ms (timeout) | 2,834 ms |
+| PSO creations / total | 1,880 / 544.9 s (`c78-armed1`) | 14,865 / 86.9 s |
+
+**Negative results.** The armed id list captured nothing because pipeline ids
+are assigned by the host in registration order and move with the host binary;
+the `all` sweep is the id-independent arm. `auto` selected four UI quads whose
+extent was an artefact of a non-normalised `short2` decode (`±32765`), i.e.
+false positives. The glyph mechanism is narrowed but not fixed. `+0x4e9b54a`
+did not reproduce, so the mapping fix is not proven to clear it. The persistent
+binary archive stays off (its two recorded risks) and is recorded as the lead
+for the 544 s PSO total rather than used.
+
+**Validation.** `c78-validate.sh` ran the matrix twice: 49 steps on `feaf4fb4`
+and 50 steps on `61188920`, all passing. Both `diag` builds, the four lib
+suites, every `c66`–`c78` GPU target under `MTL_DEBUG_LAYER=1` one at a time
+inside the GPU lock (including `c78_pso_decouple_gpu`, `c78_submit_lock_gpu`,
+`c78_glyph_bytes_gpu` and `c78_xmem_mapping`), both `--all-targets` checks and
+`git diff --check`. Logs: `.swarm/logs/c78-validation-*.log`.
+
+| Suite | Passed | Failed | Ignored |
+|---|---:|---:|---:|
+| `victory-shader` | 380 + integration | 0 | 2 |
+| `victory-gpu --lib` | 715 | 0 | 1 |
+| `victory-metal --lib` | 947 | 0 | 11 |
+| `victory-hle --lib` | 89 | 0 | 0 |
+
+**Open gates.**
+1. The world still never loads: the post-consent surface is the uniform loading
+   screen (`scene_passes = 2`, uniform `32,32,44,255`) and the title aborts in a
+   worker thread at `+0x23cf683` after a 30 s first-bind window. Name the
+   subsystem whose callback (`0x1471b6348`) is still null.
+2. PSO throughput: 544.9 s of host PSO time for 1,878 distinct pipelines at
+   `cap = 4`; the persistent archive is the lever, with its two recorded risks.
+3. Glyph streaks: the probe is in place and the text-run pipeline reads the i16
+   position extremes; the next measurement is a 2 KiB vertex window and a
+   census-row correlation.
+4. `+0x4e9b54a` is unreproduced since the transactional mapping fix; keep the
+   ledger armed and probe the page when it recurs.
+5. 686 unresolved compute root views and 16 first-generation compute refusals
+   remain from Cycle 77.
