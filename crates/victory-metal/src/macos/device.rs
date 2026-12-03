@@ -9556,6 +9556,63 @@ pub fn reset_attachment_format_refusal_count() {
     ATTACHMENT_FORMAT_NOTES.store(0, Ordering::Relaxed);
 }
 
+/// Bounded deciding-handle evidence for a pass colour attachment whose
+/// resolved storage format disagrees with the format the pass's first pipeline
+/// was built for and no pixel-format view bridges them.
+///
+/// A G-buffer target is never a packed 4-4-4-4 surface, so this line is what
+/// separates a title that genuinely names a block-compressed or packed
+/// attachment (unrecoverable, refused by name) from a host-side handle/format
+/// resolution defect. It names the attachment handle, its generation, the live
+/// storage format, the wire RTV view format, the chosen and desired formats and
+/// the registry registration row. Numbers and fixed words only.
+fn note_attachment_format_decision(
+    state: &DeviceState,
+    slot: usize,
+    allocation_id: u64,
+    generation: u32,
+    storage: PixelFormat,
+    view_format: u32,
+    chosen: PixelFormat,
+    desired: PixelFormat,
+) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NOTES: AtomicU64 = AtomicU64::new(0);
+    if NOTES.fetch_add(1, Ordering::Relaxed) >= 8 {
+        return;
+    }
+    let (registry_format, registry_usage) = state
+        .texture_registry
+        .as_ref()
+        .and_then(|registry| registry.get(allocation_id))
+        .map(|entry| {
+            let desc = entry.desc();
+            (
+                desc.format.name(),
+                format!(
+                    "rt={} sr={} sw={} ds={}",
+                    desc.usage.render_target,
+                    desc.usage.shader_read,
+                    desc.usage.shader_write,
+                    desc.usage.depth_stencil,
+                ),
+            )
+        })
+        .unwrap_or(("none", "none".to_string()));
+    eprintln!(
+        "victory-metal-host: attachment_format_decision slot={slot} id={allocation_id:#x} \
+         generation={generation} storage_mtl={} storage={} view_format={view_format} \
+         chosen_mtl={} chosen={} desired_mtl={} desired={} registry_format={registry_format} \
+         registry_usage={registry_usage} outcome=format-disagreement",
+        storage.mtl_pixel_format(),
+        storage.name(),
+        chosen.mtl_pixel_format(),
+        chosen.name(),
+        desired.mtl_pixel_format(),
+        desired.name(),
+    );
+}
+
 /// Resolves a transport texture handle through the ADR-013 texture registry.
 fn resolve_registered_texture(state: &DeviceState, handle: u64) -> Option<objc::Id> {
     // A handle registered as a view object resolves to that distinct
@@ -9575,6 +9632,7 @@ fn resolve_binding_slots(
     allocations: &HashMap<(u64, u32), VmBufferId>,
     bindings: &[wire::BufferBinding],
     start_slot: usize,
+    site: &'static str,
 ) -> Result<Vec<BoundRange>, PrepareAbort> {
     let mut resolved = Vec::with_capacity(bindings.len());
     for (index, binding) in bindings.iter().enumerate() {
@@ -9602,7 +9660,7 @@ fn resolve_binding_slots(
         // C70B: a table's base register is not automatically a Metal buffer
         // index. The value must pass the same `0..=30` provenance gate as
         // every other bind before it reaches a compute encoder.
-        let slot = crate::macos::bindings::validate_metal_buffer_index(slot)
+        let slot = crate::macos::bindings::validate_metal_buffer_index_at(site, slot)
             .map_err(PrepareAbort::Error)?;
         resolved.push((buffer, offset, slot));
     }
@@ -12570,6 +12628,145 @@ fn set_root_constants_block(
         bytes: block,
     });
     Ok(())
+}
+
+/// Applies one wire root-constants write through a bound pipeline ABI.
+///
+/// This is the single implementation of the translated-constants rule for both
+/// domains and for a write that arrived before its pipeline selection (see the
+/// `pending_stage_constants` deferral in the prepared-segment builders).
+///
+/// A stage-addressed `USER_DATA` slot (`0xff00..=0xff04`) names the stage's
+/// reflected user-data block; it is *not* a Metal buffer index and must never
+/// reach `setBytes:atIndex:`. A plain wire slot resolves through the plan. The
+/// write is accepted inertly when the signature declares no constants parameter
+/// at all (ADR-084); every other undeclared or overrunning write keeps its
+/// named refusal.
+#[allow(clippy::too_many_arguments)]
+fn apply_abi_root_constants(
+    transport: &DirectMetalTransport,
+    abi: &PipelineAbi,
+    root_plan: Option<&RootParameterPlan>,
+    pipeline_id: u64,
+    wire_slot: u16,
+    bytes: &[u8],
+    domain: RootDomain,
+    mesh_family: bool,
+    pending: &mut AbiPending,
+) -> Result<(), PrepareAbort> {
+    if accept_inert_undeclared_constants(transport, abi, pipeline_id, wire_slot, domain) {
+        return Ok(());
+    }
+    let staged = stage_user_data_slot(abi, wire_slot, bytes, domain, mesh_family)
+        .inspect_err(|_| transport.count_abi_refusal())?;
+    let slot = match staged {
+        Some(slot) => slot,
+        None => resolve_wire_root_argument(
+            transport,
+            abi,
+            root_plan,
+            pipeline_id,
+            wire_slot,
+            RootArgumentSite::constants(domain),
+        )?,
+    };
+    if slot.kind() != RootParameterKind::Constants {
+        transport.count_abi_refusal();
+        let reason = non_constant_root_refusal(domain);
+        let (space, register) = wire_slot_identity(&slot);
+        root_refusal_census::note(domain, wire_slot, space, register, reason);
+        return Err(MetalError::InvalidArg(reason).into());
+    }
+    let offset = if staged.is_some() {
+        0
+    } else {
+        planned_constants_offset(root_plan, wire_slot)
+    };
+    let overrun = root_constants_overrun_refusal(domain);
+    if let Err(abort) =
+        set_root_constants_block(pending, slot, usize::from(wire_slot), bytes, offset, overrun)
+    {
+        transport.count_abi_refusal();
+        let (space, register) = wire_slot_identity(&slot);
+        root_refusal_census::note(
+            domain,
+            wire_slot,
+            space,
+            register,
+            abort_reason(&abort, overrun),
+        );
+        return Err(abort);
+    }
+    // The write reached the reflected block: count it at the one place it is
+    // actually applied, so a deferred replay and a direct write cannot double
+    // count and an inert acceptance cannot look applied.
+    transport.count_root_constants_applied();
+    Ok(())
+}
+
+/// Whether a wire root-constants slot is a translated stage `USER_DATA` address.
+fn stage_addressed_constants(slot: u16) -> bool {
+    user_data_stage(usize::from(slot)).is_some()
+}
+
+/// Records one stage-addressed write seen before its pipeline ABI, replacing a
+/// previous value for the same slot (D3D12 root state persists).
+fn defer_stage_constants(
+    deferred: &mut Vec<crate::wire_v3::RootConstantsV3>,
+    constants: &crate::wire_v3::RootConstantsV3,
+) {
+    deferred.retain(|held| held.slot != constants.slot);
+    deferred.push(constants.clone());
+}
+
+/// Applies any graphics stage-addressed write that was deferred until the
+/// pipeline selection naming its block.
+#[allow(clippy::too_many_arguments)]
+fn replay_stage_constants(
+    transport: &DirectMetalTransport,
+    abi: Option<&PipelineAbi>,
+    root_plan: Option<&RootParameterPlan>,
+    pipeline_id: u64,
+    mesh_family: bool,
+    deferred: &mut Vec<crate::wire_v3::RootConstantsV3>,
+    pending: &mut AbiPending,
+) -> Result<(), PrepareAbort> {
+    let Some(active) = abi else {
+        return Ok(());
+    };
+    for held in deferred.drain(..) {
+        apply_abi_root_constants(
+            transport,
+            active,
+            root_plan,
+            pipeline_id,
+            held.slot,
+            &held.bytes,
+            RootDomain::Graphics,
+            mesh_family,
+            pending,
+        )?;
+    }
+    Ok(())
+}
+
+/// Names a stage-addressed write that never found a pipeline ABI.
+///
+/// A `USER_DATA` slot only exists for a translated-signature pipeline, so a
+/// segment that never bound an ABI cannot address the block at any Metal index.
+/// The write is counted and named once instead of being sent to the encoder as
+/// a bogus `setBytes` index or silently dropped.
+fn note_stage_constants_unbound(transport: &DirectMetalTransport, domain: RootDomain, slot: u16) {
+    transport.count_inert_undeclared_constants();
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NOTES: AtomicU64 = AtomicU64::new(0);
+    if NOTES.fetch_add(1, Ordering::Relaxed) < 8 {
+        eprintln!(
+            "victory-metal-host: stage_user_data_unbound domain={} wire_slot={slot} \
+             outcome=accepted-inertly",
+            domain.noun(),
+        );
+    }
 }
 
 /// The wire `(space, register)` identity of a resolved slot, clamped to the
@@ -16743,6 +16940,11 @@ fn prepare_compute_segment(
     // declares them, replayed through its ABI when it is selected.
     let mut pending_tables: Vec<crate::wire_v3::DescriptorTableV3> = Vec::new();
     let mut pending_views: Vec<crate::wire_v3::RootBufferView> = Vec::new();
+    // A translated stage USER_DATA write may be recorded before the pipeline
+    // that declares it (D3D12 root state persists). Such a slot is a stage
+    // address, not a Metal buffer index, so it waits here for the ABI instead of
+    // reaching `setBytes:atIndex:` with a value at or above 31.
+    let mut pending_stage_constants: Vec<crate::wire_v3::RootConstantsV3> = Vec::new();
     let mut current_pipeline_id = 0u64;
     for &index in indexes {
         let command = &commands[index];
@@ -16751,6 +16953,21 @@ fn prepare_compute_segment(
             CommandV3::SetComputePipeline(pipeline) => {
                 let pso = resolve_compute_pipeline(state, pipeline.pipeline_id)?;
                 abi = pipeline_abi(state, pipeline.pipeline_id);
+                if let Some(active) = abi.as_ref() {
+                    for held in pending_stage_constants.drain(..) {
+                        apply_abi_root_constants(
+                            transport,
+                            active,
+                            root_plan,
+                            pipeline.pipeline_id,
+                            held.slot,
+                            &held.bytes,
+                            RootDomain::Compute,
+                            false,
+                            &mut pending,
+                        )?;
+                    }
+                }
                 retain_pending_for_compute_layout(transport, &mut pending, abi.as_ref());
                 apply_pending_heaps(
                     state,
@@ -16791,6 +17008,21 @@ fn prepare_compute_segment(
             CommandV3::SetPipeline(pipeline) => {
                 let pso = resolve_compute_pipeline(state, pipeline.pipeline_id)?;
                 abi = pipeline_abi(state, pipeline.pipeline_id);
+                if let Some(active) = abi.as_ref() {
+                    for held in pending_stage_constants.drain(..) {
+                        apply_abi_root_constants(
+                            transport,
+                            active,
+                            root_plan,
+                            pipeline.pipeline_id,
+                            held.slot,
+                            &held.bytes,
+                            RootDomain::Compute,
+                            false,
+                            &mut pending,
+                        )?;
+                    }
+                }
                 retain_pending_for_compute_layout(transport, &mut pending, abi.as_ref());
                 apply_pending_heaps(
                     state,
@@ -16873,7 +17105,7 @@ fn prepare_compute_segment(
                         threads: dispatch.threads as usize,
                         threads_per_group,
                     },
-                    bindings: resolve_binding_slots(state, allocations, &dispatch.bindings, 0)?,
+                    bindings: resolve_binding_slots(state, allocations, &dispatch.bindings, 0, "dispatch-bindings")?,
                 }));
             }
             CommandV3::Dispatch3d(dispatch) => {
@@ -16934,7 +17166,7 @@ fn prepare_compute_segment(
                             depth: dispatch.threads_per_group[2] as usize,
                         },
                     },
-                    bindings: resolve_binding_slots(state, allocations, &dispatch.bindings, 0)?,
+                    bindings: resolve_binding_slots(state, allocations, &dispatch.bindings, 0, "dispatch-bindings")?,
                 }));
             }
             CommandV3::DispatchMesh(_) => {
@@ -17033,82 +17265,32 @@ fn prepare_compute_segment(
                     // the following dispatch still encodes; a declaring
                     // signature keeps the resolution and the fail-closed
                     // refusal below.
-                    if accept_inert_undeclared_constants(
+                    apply_abi_root_constants(
                         transport,
                         active,
+                        root_plan,
                         current_pipeline_id,
-                        constants.slot,
-                        RootDomain::Compute,
-                    ) {
-                        continue;
-                    }
-                    let staged = stage_user_data_slot(
-                        active,
                         constants.slot,
                         &constants.bytes,
                         RootDomain::Compute,
                         false,
-                    )
-                    .inspect_err(|_| transport.count_abi_refusal())?;
-                    let slot = match staged {
-                        Some(slot) => slot,
-                        None => resolve_wire_root_argument(
-                            transport,
-                            active,
-                            root_plan,
-                            current_pipeline_id,
-                            constants.slot,
-                            RootArgumentSite::constants(RootDomain::Compute),
-                        )?,
-                    };
-                    if slot.kind() != RootParameterKind::Constants {
-                        transport.count_abi_refusal();
-                        let reason = non_constant_root_refusal(RootDomain::Compute);
-                        let (space, register) = wire_slot_identity(&slot);
-                        root_refusal_census::note(
-                            RootDomain::Compute,
-                            constants.slot,
-                            space,
-                            register,
-                            reason,
-                        );
-                        return Err(MetalError::InvalidArg(reason).into());
-                    }
-                    let offset = if staged.is_some() {
-                        0
-                    } else {
-                        planned_constants_offset(root_plan, constants.slot)
-                    };
-                    let overrun = root_constants_overrun_refusal(RootDomain::Compute);
-                    if let Err(abort) = set_root_constants_block(
                         &mut pending,
-                        slot,
-                        usize::from(constants.slot),
-                        &constants.bytes,
-                        offset,
-                        overrun,
-                    ) {
-                        transport.count_abi_refusal();
-                        let (space, register) = wire_slot_identity(&slot);
-                        root_refusal_census::note(
-                            RootDomain::Compute,
-                            constants.slot,
-                            space,
-                            register,
-                            abort_reason(&abort, overrun),
-                        );
-                        return Err(abort);
-                    }
-                    transport.count_root_constants_applied();
+                    )?;
+                } else if stage_addressed_constants(constants.slot) {
+                    // The write precedes the pipeline that declares its block.
+                    // `0xFF04` is a Wire v3 stage address, never a Metal buffer
+                    // index; defer it so the following pipeline selection binds
+                    // it through the argument buffer.
+                    defer_stage_constants(&mut pending_stage_constants, constants);
                 } else {
-                    // C70B: with no bound ABI there is no reflected `setBytes`
-                    // index to translate the wire root slot into. Forwarding
-                    // the raw slot here is how `0xFF04` (the Wire v3
-                    // `UserDataStage::Compute` kind code) reached
-                    // `setBytes:atIndex:` and failed with `index(65284) must be
-                    // < 31`. A slot is not a Metal buffer index; refuse it
-                    // before the encoder when it is not one.
-                    let slot = crate::macos::bindings::validate_metal_buffer_index(
+                    // With no bound ABI there is no reflected `setBytes` index
+                    // to translate the wire root slot into. Forwarding a raw
+                    // slot here is how `0xFF04` reached `setBytes:atIndex:` and
+                    // failed with `index(65284) must be < 31`. A plain slot is
+                    // not a Metal buffer index; refuse it before the encoder
+                    // when it is not one.
+                    let slot = crate::macos::bindings::validate_metal_buffer_index_at(
+                        "compute-root-constants",
                         usize::from(constants.slot),
                     )
                     .map_err(|error| {
@@ -17163,6 +17345,7 @@ fn prepare_compute_segment(
                         allocations,
                         &buffer_table_bindings(table)?,
                         usize::from(table.base_register),
+                        "compute-table",
                     )?));
                 }
             }
@@ -17245,6 +17428,12 @@ fn prepare_compute_segment(
                 .into());
             }
         }
+    }
+    // A stage USER_DATA write with no ABI to address it: the segment had no
+    // translated pipeline selection. Name and count it instead of letting the
+    // wire stage address reach a Metal buffer index.
+    for held in pending_stage_constants {
+        note_stage_constants_unbound(transport, RootDomain::Compute, held.slot);
     }
     Ok(ops)
 }
@@ -17488,6 +17677,20 @@ fn prepare_render_segment(    state: &mut DeviceState,
             && let Some(twin) = srgb_twin(*desired, info.format)
         {
             format = twin;
+        }
+        if let Some(desired) = desired_formats.as_ref().and_then(|formats| formats.get(index))
+            && format != *desired
+        {
+            note_attachment_format_decision(
+                state,
+                index,
+                color.allocation_id,
+                color.generation,
+                info.format,
+                color.view_format,
+                format,
+                *desired,
+            );
         }
         color_formats.push(format);
         let base_texture = texture;
@@ -18182,6 +18385,11 @@ fn build_render_ops(
     // declares them, replayed through its ABI when it is selected.
     let mut pending_tables: Vec<crate::wire_v3::DescriptorTableV3> = Vec::new();
     let mut pending_views: Vec<crate::wire_v3::RootBufferView> = Vec::new();
+    // A translated stage USER_DATA write may be recorded before the pipeline
+    // that declares it (D3D12 root state persists, and graphics root state is
+    // carried into the pass). The slot is a stage address, not a Metal buffer
+    // index, so it waits for the ABI instead of reaching a `set*Bytes` index.
+    let mut pending_stage_constants: Vec<crate::wire_v3::RootConstantsV3> = Vec::new();
     // Last-applied encoder state, so a repeated Set command emits no redundant
     // Metal call inside one sub-pass.
     let mut last_rasterizer: StateDedup<RasterizerState> = StateDedup::default();
@@ -18405,6 +18613,15 @@ fn build_render_ops(
                         .and_then(|state| crate::macos::state::depth_test_state(state.raw()));
                 }
                 abi = pipeline_abi(state, pipeline.pipeline_id);
+                replay_stage_constants(
+                    transport,
+                    abi.as_ref(),
+                    root_plan,
+                    pipeline.pipeline_id,
+                    false,
+                    &mut pending_stage_constants,
+                    &mut pending,
+                )?;
                 retain_pending_for_layout(transport, &mut pending, abi.as_ref(), false);
                 apply_pending_heaps(
                     state,
@@ -18633,6 +18850,15 @@ fn build_render_ops(
                         .and_then(|state| crate::macos::state::depth_test_state(state.raw()));
                 }
                 abi = pipeline_abi(state, pipeline.pipeline_id);
+                replay_stage_constants(
+                    transport,
+                    abi.as_ref(),
+                    root_plan,
+                    pipeline.pipeline_id,
+                    false,
+                    &mut pending_stage_constants,
+                    &mut pending,
+                )?;
                 retain_pending_for_layout(transport, &mut pending, abi.as_ref(), false);
                 apply_pending_heaps(
                     state,
@@ -18786,6 +19012,15 @@ fn build_render_ops(
                     }
                 }
                 abi = pipeline_abi(state, pipeline.pipeline_id);
+                replay_stage_constants(
+                    transport,
+                    abi.as_ref(),
+                    root_plan,
+                    pipeline.pipeline_id,
+                    true,
+                    &mut pending_stage_constants,
+                    &mut pending,
+                )?;
                 retain_pending_for_layout(transport, &mut pending, abi.as_ref(), true);
                 apply_pending_heaps(
                     state,
@@ -19060,90 +19295,30 @@ fn build_render_ops(
                 // domain.
                 transport.count_root_constants_write();
                 if let Some(active) = abi.as_ref() {
-                    // ADR-084: a translated signature that declares no
-                    // constants parameter at all has no shader that can read
-                    // this write, so accept it inertly instead of refusing the
-                    // whole submission. The safety gate is the declared count:
-                    // a signature that declares one keeps the resolution and
-                    // fail-closed refusal below.
-                    if accept_inert_undeclared_constants(
+                    // ADR-084 and the translated-constants rule live in one
+                    // implementation shared with the compute arm and with a
+                    // write replayed after a deferred pipeline selection.
+                    apply_abi_root_constants(
                         transport,
                         active,
+                        root_plan,
                         current_pipeline_id,
-                        constants.slot,
-                        RootDomain::Graphics,
-                    ) {
-                        continue;
-                    }
-                    // Converted ABI: resolve the wire slot through the
-                    // translated root signature (by the plan's register
-                    // identity when the guest sent one), then write the bytes
-                    // at the reflected constant slot (inline in the top-level
-                    // argument buffer, or a dedicated setBytes index).
-                    let staged = stage_user_data_slot(
-                        active,
                         constants.slot,
                         &constants.bytes,
                         RootDomain::Graphics,
                         mesh_pipeline.is_some(),
-                    )
-                    .inspect_err(|_| transport.count_abi_refusal())?;
-                    let slot = match staged {
-                        Some(slot) => slot,
-                        None => resolve_wire_root_argument(
-                            transport,
-                            active,
-                            root_plan,
-                            current_pipeline_id,
-                            constants.slot,
-                            RootArgumentSite::constants(RootDomain::Graphics),
-                        )?,
-                    };
-                    if slot.kind() != RootParameterKind::Constants {
-                        transport.count_abi_refusal();
-                        let reason = non_constant_root_refusal(RootDomain::Graphics);
-                        let (space, register) = wire_slot_identity(&slot);
-                        root_refusal_census::note(
-                            RootDomain::Graphics,
-                            constants.slot,
-                            space,
-                            register,
-                            reason,
-                        );
-                        return Err(MetalError::InvalidArg(reason).into());
-                    }
-                    let offset = if staged.is_some() {
-                        0
-                    } else {
-                        planned_constants_offset(root_plan, constants.slot)
-                    };
-                    let overrun = root_constants_overrun_refusal(RootDomain::Graphics);
-                    if let Err(abort) = set_root_constants_block(
                         &mut pending,
-                        slot,
-                        usize::from(constants.slot),
-                        &constants.bytes,
-                        offset,
-                        overrun,
-                    ) {
-                        transport.count_abi_refusal();
-                        let (space, register) = wire_slot_identity(&slot);
-                        root_refusal_census::note(
-                            RootDomain::Graphics,
-                            constants.slot,
-                            space,
-                            register,
-                            abort_reason(&abort, overrun),
-                        );
-                        return Err(abort);
-                    }
-                    transport.count_root_constants_applied();
+                    )?;
+                } else if stage_addressed_constants(constants.slot) {
+                    // The write is a stage address recorded before the pipeline
+                    // that declares its block; defer it for that selection.
+                    defer_stage_constants(&mut pending_stage_constants, constants);
                 } else {
-                    // C70B: no bound ABI means no reflected `setBytes` index.
-                    // The wire root slot is not a Metal buffer index; the same
-                    // `0xFF04` class that reached compute `setBytes` is refused
-                    // here before any encoder exists.
-                    let slot = crate::macos::bindings::validate_metal_buffer_index(
+                    // No bound ABI means no reflected `setBytes` index. The wire
+                    // root slot is not a Metal buffer index; refuse it before
+                    // any encoder exists when it is not one.
+                    let slot = crate::macos::bindings::validate_metal_buffer_index_at(
+                        "render-root-constants",
                         usize::from(constants.slot),
                     )
                     .map_err(|error| {
@@ -19199,6 +19374,7 @@ fn build_render_ops(
                             allocations,
                             &buffer_table_bindings(table)?,
                             usize::from(table.base_register),
+                            "render-table",
                         )?
                         .into_iter()
                         .map(|(buffer, offset, slot)| BoundVertex {
@@ -19340,7 +19516,7 @@ fn build_render_ops(
                     },
                     threads_per_object_threadgroup: mesh.threads_per_object_threadgroup,
                     threads_per_mesh_threadgroup: mesh.threads_per_mesh_threadgroup,
-                    bindings: resolve_binding_slots(state, allocations, &dispatch.bindings, 0)?,
+                    bindings: resolve_binding_slots(state, allocations, &dispatch.bindings, 0, "dispatch-bindings")?,
                 });
             }
             CommandV3::Draw(draw) => {
@@ -20243,6 +20419,11 @@ fn build_render_ops(
         false,
         current_pipeline_id,
     )?;
+    // A stage USER_DATA write that no selected ABI could address. Name and
+    // count it; the stage address is never handed to a `set*Bytes` index.
+    for held in &pending_stage_constants {
+        note_stage_constants_unbound(transport, RootDomain::Graphics, held.slot);
+    }
     Ok(ops)
 }
 
@@ -22483,9 +22664,11 @@ impl DirectMetalTransport {
                             }
                             PreparedComputeOp::Bytes { slot, bytes } => {
                                 // C70B: the last gate before `setBytes:atIndex:`.
-                                let slot = crate::macos::bindings::validate_metal_buffer_index(
-                                    *slot,
-                                )?;
+                                let slot =
+                                    crate::macos::bindings::validate_metal_buffer_index_at(
+                                        "compute-setbytes",
+                                        *slot,
+                                    )?;
                                 // SAFETY: registry-held buffer, validated range.
                                 unsafe {
                                     msg_send_set_bytes(enc, bytes.as_ptr(), bytes.len(), slot);
@@ -22493,9 +22676,11 @@ impl DirectMetalTransport {
                             }
                             PreparedComputeOp::Bind(bindings) => {
                                 for (buffer, offset, slot) in bindings {
-                                    let slot = crate::macos::bindings::validate_metal_buffer_index(
-                                        *slot,
-                                    )?;
+                                    let slot =
+                                        crate::macos::bindings::validate_metal_buffer_index_at(
+                                            "compute-buffer-bind",
+                                            *slot,
+                                        )?;
                                     // SAFETY: registry-held buffer, validated range.
                                     unsafe {
                                         objc::msg_send_set_buffer(enc, *buffer, *offset, slot);

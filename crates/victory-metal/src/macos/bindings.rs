@@ -1611,10 +1611,29 @@ impl BindingManifest {
 /// `set*Buffer:atIndex:` / `set*Bytes:atIndex:` call site funnels through this
 /// check so such a value can never reach the encoder. The refusal is counted and
 /// the first eight occurrences name the offending value on stderr.
+///
+/// Call sites that know which binding they were about to issue use
+/// [`validate_metal_buffer_index_at`] so the refusal names its operands.
 pub fn validate_metal_buffer_index(index: usize) -> Result<usize, MetalError> {
+    validate_metal_buffer_index_at("unspecified", index)
+}
+
+/// Validate one Metal buffer argument index and name the binding site on
+/// refusal.
+///
+/// `site` is a fixed word (`"compute-root-constants"`, `"vertex-stream"`, …),
+/// never guest text, so a boot log states *which* binding carried a value at or
+/// above 31. The wire slot itself is `index`; the fixed-class error stays
+/// [`MetalError::InvalidArg`] because the wire slot cannot travel in a
+/// `&'static str`. The first eight refusals print the `site=… index=…` pair and
+/// the pair is retained for the submission census.
+pub fn validate_metal_buffer_index_at(
+    site: &'static str,
+    index: usize,
+) -> Result<usize, MetalError> {
     if index >= MAX_METAL_BUFFER_ARGUMENT_INDEX {
         BIND_INDEX_INVALID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        note_invalid_bind_index(index);
+        note_invalid_bind_index(site, index);
         return Err(MetalError::InvalidArg(
             "Metal buffer argument index must be below 31",
         ));
@@ -1622,15 +1641,33 @@ pub fn validate_metal_buffer_index(index: usize) -> Result<usize, MetalError> {
     Ok(index)
 }
 
-fn note_invalid_bind_index(index: usize) {
+/// The last `(site, index)` pair refused by
+/// [`validate_metal_buffer_index_at`], for the hardware/unit proof.
+///
+/// This is evidence only: production never reads it back.
+pub fn last_invalid_bind_index() -> Option<(&'static str, usize)> {
+    LAST_INVALID_BIND
+        .lock()
+        .ok()
+        .and_then(|last| *last)
+}
+
+fn note_invalid_bind_index(site: &'static str, index: usize) {
+    if let Ok(mut last) = LAST_INVALID_BIND.lock() {
+        *last = Some((site, index));
+    }
     use std::sync::atomic::{AtomicU64, Ordering};
     static NOTES: AtomicU64 = AtomicU64::new(0);
     if NOTES.fetch_add(1, Ordering::Relaxed) < 8 {
         eprintln!(
-            "victory-metal-host: bind_index_invalid index={index} outcome=refused-before-encoder"
+            "victory-metal-host: bind_index_invalid site={site} index={index} \
+             outcome=refused-before-encoder"
         );
     }
 }
+
+static LAST_INVALID_BIND: std::sync::Mutex<Option<(&'static str, usize)>> =
+    std::sync::Mutex::new(None);
 
 static MANIFESTS_BUILT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static MANIFEST_ENTRIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
