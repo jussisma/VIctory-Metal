@@ -3202,6 +3202,39 @@ fn publish_translated_table_entries(
     });
 }
 
+/// The descriptor a root table already bound for the buffer whose first byte
+/// is `handle`, when a later entry of that same table reads exactly there.
+///
+/// A title may place a root table's first descriptor immediately before the
+/// constant buffer it names (its per-draw block), so the table's next entry
+/// is read at `handle + stride`, the buffer's own first byte. Those bytes are
+/// record data, not a descriptor: decoding them as an RDNA 2 buffer names an
+/// address outside the resource heap (the guest read of `record + 0x80`
+/// faulted as "reserved, never committed"). When the slot is the start of a
+/// buffer the same root table already enumerated, that bound descriptor *is*
+/// the one the program names — the console program's second descriptor is the
+/// per-draw constant block it wrote there — so return its kind and range
+/// instead of reading the block's first record as a descriptor. Any other
+/// slot is not this case and stays the caller's named gap; this never invents
+/// a descriptor from data bytes.
+#[cfg(any(windows, test))]
+fn bound_buffer_at(
+    entries: &[crate::native_metal::bindings::DescriptorEntry],
+    kind: victory_metal::wire_v3::DescriptorKind,
+    handle: u64,
+) -> Option<(
+    victory_metal::wire_v3::DescriptorKind,
+    crate::native_metal::bindings::GuestBinding,
+)> {
+    use crate::native_metal::bindings::DescriptorEntry;
+    entries.iter().find_map(|entry| match entry {
+        DescriptorEntry::Buffer(binding) if binding.address == handle && binding.len != 0 => {
+            Some((kind, *binding))
+        }
+        _ => None,
+    })
+}
+
 /// Publishes one stage's translated-table entries with the list lock already
 /// held.
 ///
@@ -3233,7 +3266,24 @@ pub(crate) fn publish_translated_tables_locked(
             .and_then(|heaps| bindings::heap_for_handle(heaps, handle))
             .map(|(heap, samplers)| (samplers, heap.stride));
         let slot = if heaps.is_none() || bound.is_some() {
-            read_descriptor_slot(bound, handle).slot
+            // A request slot that starts a buffer this root table already
+            // bound is that buffer's data, not a descriptor (its first record
+            // decoded as an RDNA 2 buffer names uncommitted memory). Bind the
+            // descriptor the table already named for the block instead.
+            let reused = (!crate::descriptor::tagged(handle))
+                .then(|| {
+                    let stage = match domain {
+                        crate::native_metal::producer::RootSignatureStage::Graphics => 0,
+                        crate::native_metal::producer::RootSignatureStage::Compute => 1,
+                    };
+                    list.last_table_bind(stage, root)
+                        .and_then(|bind| bound_buffer_at(&bind.entries, bind.kind, handle))
+                })
+                .flatten();
+            reused.map_or_else(
+                || read_descriptor_slot(bound, handle).slot,
+                |(kind, binding)| DescriptorSlot::Live(kind, binding),
+            )
         } else {
             DescriptorSlot::Empty
         };
@@ -7794,6 +7844,46 @@ mod tests {
         atomic::{AtomicUsize, Ordering},
     };
     use tracing::{Event, Metadata, Subscriber, span};
+
+    /// Cycle 74: a table read that starts a buffer the same root table already
+    /// bound resolves to that bound descriptor, never to the record bytes at
+    /// the slot (which decoded to an address outside the resource heap).
+    #[test]
+    fn a_table_slot_that_starts_a_bound_buffer_reuses_that_descriptor() {
+        use crate::native_metal::bindings::{DescriptorEntry, GuestBinding};
+        use victory_metal::wire_v3::DescriptorKind;
+
+        let block = GuestBinding {
+            address: 0x2000,
+            len: 0x600,
+        };
+        let entries = [DescriptorEntry::Buffer(block)];
+        assert_eq!(
+            bound_buffer_at(&entries, DescriptorKind::Cbv, 0x2000),
+            Some((DescriptorKind::Cbv, block)),
+            "the slot is the bound block's first byte: the block's own CBV"
+        );
+        assert_eq!(
+            bound_buffer_at(&entries, DescriptorKind::Cbv, 0x2020),
+            None,
+            "only the block's start aliases entry 1; a slot inside it is not reused"
+        );
+        let textures = [DescriptorEntry::Texture(7)];
+        assert_eq!(
+            bound_buffer_at(&textures, DescriptorKind::Srv, 0x2000),
+            None,
+            "a texture entry names no buffer to reuse"
+        );
+        let empty = GuestBinding {
+            address: 0x2000,
+            len: 0,
+        };
+        assert_eq!(
+            bound_buffer_at(&[DescriptorEntry::Buffer(empty)], DescriptorKind::Cbv, 0x2000),
+            None,
+            "a zero-length range is not a descriptor"
+        );
+    }
 
     struct PipelineBinds(Arc<AtomicUsize>);
 
