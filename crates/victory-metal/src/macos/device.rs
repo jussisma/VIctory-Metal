@@ -21029,6 +21029,20 @@ fn prepare_blit_segment(
                         .checked_add(copy.extent[1])
                         .is_none_or(|end| end > level_height)
                 {
+                    tracing::error!(
+                        destination = format_args!("{:#x}", copy.destination_allocation_id),
+                        mip,
+                        slice,
+                        width = info.width,
+                        height = info.height,
+                        mip_levels = info.mip_levels,
+                        level_width,
+                        level_height,
+                        origin = ?copy.origin,
+                        extent = ?copy.extent,
+                        format = raw_mtl_pixel_format(texture),
+                        "buffer-to-texture copy exceeds the destination extent"
+                    );
                     return Err(MetalError::InvalidArg(
                         "buffer-to-texture copy exceeds the destination extent",
                     )
