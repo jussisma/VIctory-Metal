@@ -385,6 +385,13 @@ struct Recorder {
     submission_order: VecDeque<usize>,
     encoders: HashMap<usize, EncoderTrail>,
     bindings: HashMap<u64, Vec<BufferBinding>>,
+    /// Stable shader identity a mesh pipeline handle was registered with.
+    ///
+    /// The wire handle is not a shader, so the recorder stores the identity the
+    /// registration path already produced (`shader_id` of the mesh entry point).
+    /// A lookup here keeps the encoding path allocation-free while still naming
+    /// the real stage when the production bind site only knows the handle.
+    pipeline_shaders: HashMap<u64, u64>,
     ring: TrailRing,
     next_op: u64,
     signatures: SignatureSet,
@@ -401,6 +408,7 @@ impl Recorder {
             submission_order: VecDeque::new(),
             encoders: HashMap::new(),
             bindings: HashMap::new(),
+            pipeline_shaders: HashMap::new(),
             ring: TrailRing::new(),
             next_op: 1,
             signatures: SignatureSet {
@@ -457,6 +465,27 @@ impl Recorder {
             },
         );
         self.bindings.entry(op).or_default();
+    }
+
+    /// Records the stable shader identity of one registered mesh pipeline.
+    ///
+    /// Called by the registration path, which is the only place that knows the
+    /// entry point name. The identity is later resolved by
+    /// [`Self::update_encoder_identity`] when a bind site can name the pipeline
+    /// handle but not its shader. `0` is the reserved unknown value and is never
+    /// stored.
+    fn note_pipeline_shader(&mut self, pipeline_id: u64, shader: u64) {
+        if pipeline_id == 0 || shader == 0 {
+            return;
+        }
+        self.pipeline_shaders.insert(pipeline_id, shader);
+    }
+
+    /// Stable shader identity registered for a pipeline handle, if any.
+    fn shader_for_pipeline(&self, pipeline_id: u64) -> Option<u64> {
+        (pipeline_id != 0)
+            .then(|| self.pipeline_shaders.get(&pipeline_id).copied())
+            .flatten()
     }
 
     /// Records the pipeline and/or shader an already-created encoder now has.
@@ -1471,11 +1500,52 @@ pub fn note_encoder_pipeline(encoder: objc::Id, pipeline_id: u64, shader: Option
     }
     let label = {
         let mut recorder = lock_recorder();
+        // A mesh bind site knows the registered handle but not the entry point;
+        // the registration path stored that identity when it created the
+        // pipeline. `shader` still wins when the caller passes it explicitly.
+        let shader = shader.or_else(|| recorder.shader_for_pipeline(pipeline_id));
         recorder.update_encoder_identity(encoder as usize, Some(pipeline_id), shader)
     };
     if let Some(label) = label {
         set_label(encoder, &label);
     }
+}
+
+/// Records the stable shader identity of one registered mesh pipeline.
+///
+/// The registration path is the only place that knows the entry point name, so
+/// it calls this once per handle with `shader_id(entry)`. Later
+/// [`note_encoder_pipeline`] calls that can name the handle but not the shader
+/// resolve through this map, so a live mesh fault prints the real identity
+/// instead of `shader=?`. Disarmed this is one relaxed atomic load: no lock, no
+/// map and no allocation. `0` is the reserved unknown value and is ignored.
+pub fn note_pipeline_shader(pipeline_id: u64, shader: u64) {
+    if !armed() || pipeline_id == 0 || shader == 0 {
+        return;
+    }
+    lock_recorder().note_pipeline_shader(pipeline_id, shader);
+}
+
+/// Test-only: every encoder label currently in the bounded encode trail.
+///
+/// Production never reads the trail back; a hardware test uses this to prove
+/// the label a real submission installed without depending on the private ring.
+#[doc(hidden)]
+pub fn trail_labels_for_tests() -> Vec<String> {
+    let recorder = lock_recorder();
+    recorder
+        .ring
+        .entries
+        .iter()
+        .map(|entry| {
+            encoder_label(
+                entry.index,
+                entry.kind,
+                entry.pipeline_id,
+                entry.shader,
+            )
+        })
+        .collect()
 }
 
 /// Records the shader identity on a live encoder whose pipeline id is not
@@ -2024,6 +2094,65 @@ mod tests {
         assert_eq!(facts.len(), 2, "old identity must survive: {facts:?}");
         assert!(facts[0].label.contains("pipe=42"), "{facts:?}");
         assert!(facts[1].label.contains("pipe=77"), "{facts:?}");
+    }
+
+    #[test]
+    fn registered_pipeline_shader_resolves_when_the_bind_names_only_the_handle() {
+        let mut recorder = Recorder::new();
+        let mut next_op = recorder.next_op;
+        let op = recorder
+            .ring
+            .push(
+                TrailEntry {
+                    op: 0,
+                    sequence: 9,
+                    frame: 1,
+                    kind: SiteKind::Render,
+                    index: 0,
+                    pipeline_id: 0,
+                    shader: 0,
+                },
+                &mut next_op,
+            )
+            .expect("first row fits");
+        recorder.next_op = next_op;
+        recorder.remember_encoder(0x2000, 9, op, 0, 0);
+        recorder.note_pipeline_shader(42, 0xabc);
+
+        let shader = recorder.shader_for_pipeline(42);
+        let label = recorder
+            .update_encoder_identity(0x2000, Some(42), shader)
+            .expect("registered encoder updates");
+        assert_eq!(
+            label,
+            "pass=0 kind=render pipe=42 shader=0000000000000abc"
+        );
+
+        // A handle with no registered shader stays explicitly unknown. Use a
+        // fresh encoder so the previous identity cannot carry over.
+        assert_eq!(recorder.shader_for_pipeline(43), None);
+        let mut next_op = recorder.next_op;
+        let second_op = recorder
+            .ring
+            .push(
+                TrailEntry {
+                    op: 0,
+                    sequence: 9,
+                    frame: 1,
+                    kind: SiteKind::Render,
+                    index: 1,
+                    pipeline_id: 0,
+                    shader: 0,
+                },
+                &mut next_op,
+            )
+            .expect("second row fits");
+        recorder.next_op = next_op;
+        recorder.remember_encoder(0x2001, 9, second_op, 0, 0);
+        let unknown = recorder
+            .update_encoder_identity(0x2001, Some(43), recorder.shader_for_pipeline(43))
+            .expect("pipeline change updates");
+        assert!(unknown.contains("shader=?"), "{unknown}");
     }
 
     #[test]
