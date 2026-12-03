@@ -3568,7 +3568,12 @@ impl DirectMetalTransport {
             fragment_entry,
             spec,
         )?;
-        self.register_mesh_pipeline(pipeline)
+        let id = self.register_mesh_pipeline(pipeline)?;
+        crate::macos::gpu_fault::note_pipeline_shader(
+            id.0,
+            crate::macos::gpu_fault::shader_id(mesh_entry),
+        );
+        Ok(id)
     }
 
     /// Loads precompiled mesh/object/fragment metallibs and registers the
@@ -3595,7 +3600,12 @@ impl DirectMetalTransport {
             fragment_entry,
             spec,
         )?;
-        self.register_mesh_pipeline(pipeline)
+        let id = self.register_mesh_pipeline(pipeline)?;
+        crate::macos::gpu_fault::note_pipeline_shader(
+            id.0,
+            crate::macos::gpu_fault::shader_id(mesh_entry),
+        );
+        Ok(id)
     }
 
     /// Creates and registers a **depth-only** mesh pipeline from MSL source.
@@ -3613,7 +3623,12 @@ impl DirectMetalTransport {
     ) -> Result<VmPipelineId, MetalError> {
         let pipeline =
             MeshPipeline::compile_msl_depth_only(self, source, mesh_entry, object_entry, spec)?;
-        self.register_mesh_pipeline(pipeline)
+        let id = self.register_mesh_pipeline(pipeline)?;
+        crate::macos::gpu_fault::note_pipeline_shader(
+            id.0,
+            crate::macos::gpu_fault::shader_id(mesh_entry),
+        );
+        Ok(id)
     }
 
     /// Loads precompiled mesh metallibs and registers a **depth-only** mesh
@@ -3637,7 +3652,12 @@ impl DirectMetalTransport {
             object_library,
             spec,
         )?;
-        self.register_mesh_pipeline(pipeline)
+        let id = self.register_mesh_pipeline(pipeline)?;
+        crate::macos::gpu_fault::note_pipeline_shader(
+            id.0,
+            crate::macos::gpu_fault::shader_id(mesh_entry),
+        );
+        Ok(id)
     }
 
     /// Creates the shared 64x64 RGBA8 host render target on first use.
@@ -21954,6 +21974,15 @@ impl DirectMetalTransport {
         }
         .map_err(registry_error)?;
         state.content_pipelines.insert(handle, pipeline);
+        // The wire handle names the pipeline, not its shader. Record the mesh
+        // entry point's stable identity so a later bind that only knows this
+        // handle still prints `shader=<hash>` on a fault line.
+        if stage == PipelineStage::Mesh {
+            crate::macos::gpu_fault::note_pipeline_shader(
+                handle,
+                crate::macos::gpu_fault::shader_id(entry),
+            );
+        }
         note_constants_declaration(&abi, handle, pipeline_domain_word(stage));
         state.abis.insert(handle, abi);
         Ok(())
@@ -22040,6 +22069,16 @@ impl DirectMetalTransport {
             register_hold.elapsed(),
         );
         state.content_pipelines.insert(handle, pipeline);
+        if stage == PipelineStage::Mesh
+            && let Some(mesh) = stages
+                .iter()
+                .find(|library| library.role == crate::macos::registry::FunctionRole::Mesh)
+        {
+            crate::macos::gpu_fault::note_pipeline_shader(
+                handle,
+                crate::macos::gpu_fault::shader_id(mesh.entry),
+            );
+        }
         note_constants_declaration(&abi, handle, pipeline_domain_word(stage));
         state.abis.insert(handle, abi);
         Ok(())
