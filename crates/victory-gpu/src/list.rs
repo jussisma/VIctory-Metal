@@ -5195,11 +5195,19 @@ extern "system" fn copy_texture_region(
             // destination X/Y was nonzero; the box's right/bottom/back is what
             // decides whether it leaves the source.
             // SAFETY: the title passes a source box or null.
+            let format = crate::resource::title_format(dst.resource).unwrap_or(0);
+            let block_to_texel = crate::resource::title_format(src.resource)
+                .and_then(crate::resource::element)
+                .zip(crate::resource::element(format))
+                .is_some_and(|((_, source_block), (_, destination_block))| {
+                    source_block == 4 && destination_block == 1
+                });
             let region = crate::native_metal::copy::plan_texture_region_box(
                 from_extent,
                 to_extent,
                 [x, y, z],
                 unsafe { source_box.as_ref() }.copied(),
+                block_to_texel,
             )
             .map_err(|why| {
                 ProducerError::unsupported_opcode(
@@ -5213,7 +5221,6 @@ extern "system" fn copy_texture_region(
             if let (Some(handle), Some(slot)) = (source_texture, upload_slot) {
                 flush_dirty_texture_uploads(producer, &[handle], slot);
             }
-            let format = crate::resource::title_format(dst.resource).unwrap_or(0);
             let result = producer.copy_texture_region(
                 from,
                 to,

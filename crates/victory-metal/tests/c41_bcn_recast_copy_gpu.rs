@@ -291,9 +291,7 @@ fn uint_texels_recast_into_bcn_blocks_with_exact_bytes() {
     for (index, case) in COPY_RECAST.iter().enumerate() {
         let source = SOURCE + (index as u64) * 2;
         let destination = DESTINATION + (index as u64) * 2;
-        // A reverse-direction case names the compressed side first, so the
-        // edges swap with it: the addressed (uncompressed) box is always the
-        // 16-texel one and the block side the 64-texel one.
+        // The wire box uses source texels in both directions.
         let (source_edge, destination_edge) = if case.source.is_block_compressed() {
             (RECAST_DESTINATION_EDGE, RECAST_SOURCE_EDGE)
         } else {
@@ -307,7 +305,7 @@ fn uint_texels_recast_into_bcn_blocks_with_exact_bytes() {
             case.destination,
             source_edge,
             destination_edge,
-            [RECAST_SOURCE_EDGE, RECAST_SOURCE_EDGE, 1],
+            [source_edge, source_edge, 1],
             (index + 1) as u32,
         );
         assert_eq!(
@@ -551,6 +549,8 @@ fn bcn_recast_mip_tails_round_trip_exact_bytes() {
         let mut reverse = *forward;
         reverse.src = forward.dst;
         reverse.dst = wire_subresource(output);
+        let edge = (4u32 >> mip).max(1);
+        reverse.size = [edge, edge, 1];
         round_trip.commands.push(CommandV3::CopyTextureRegion(reverse));
         let (reply, _) = transport.submit_v3_with_stats(&round_trip, &ids).unwrap();
         assert_eq!(reply.status, ReplyStatus::Ok);

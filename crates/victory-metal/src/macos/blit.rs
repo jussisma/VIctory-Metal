@@ -583,12 +583,8 @@ fn storage_bytes(mtl: usize) -> Option<StorageBytes> {
 
 /// Classifies one copy from the two raw pixel formats and the two boxes.
 ///
-/// `size` is the box the guest addressed, in the *uncompressed* side's texel
-/// units: a guest that type-puns a compressed surface as an uncompressed one
-/// addresses its blocks as texels, so the compressed box is four times the
-/// addressed one in each axis. `source_level` and `destination_level` are the
-/// copied mip levels' extents, used to refuse a recast whose block box would
-/// leave the destination rather than letting a later box check guess why.
+/// `size` is the source box in source texels. The remaining mip extents are
+/// measured from each copy origin in that texture's own texels.
 ///
 /// The rules are enforced, never assumed:
 ///
@@ -686,21 +682,24 @@ fn classify_recast(
     if size.contains(&0) {
         return Err(CopyRefusal::RecastExtent);
     }
-    let compressed_level = match direction {
-        RecastDirection::TexelToBlock => destination_level,
-        RecastDirection::BlockToTexel => source_level,
-    };
-    let mut block_box = size;
+    let source_box = size;
+    let mut destination_box = size;
     for axis in 0..2 {
-        if size[axis] > compressed_level[axis].div_ceil(4) {
-            return Err(CopyRefusal::RecastExtent);
-        }
-        block_box[axis] = size[axis].saturating_mul(4).min(compressed_level[axis]);
+        destination_box[axis] = match direction {
+            RecastDirection::TexelToBlock => {
+                if size[axis] > destination_level[axis].div_ceil(4) {
+                    return Err(CopyRefusal::RecastExtent);
+                }
+                size[axis].saturating_mul(4).min(destination_level[axis])
+            }
+            RecastDirection::BlockToTexel => {
+                if !size[axis].is_multiple_of(4) && size[axis] != source_level[axis] {
+                    return Err(CopyRefusal::RecastExtent);
+                }
+                size[axis].div_ceil(4)
+            }
+        };
     }
-    let (source_box, destination_box) = match direction {
-        RecastDirection::TexelToBlock => (size, block_box),
-        RecastDirection::BlockToTexel => (block_box, size),
-    };
     if box_leaves_level(source_box, source_level)
         || box_leaves_level(destination_box, destination_level)
     {
@@ -2346,7 +2345,7 @@ mod tests {
         );
         assert_eq!(plan.source_box, [16, 16, 1]);
         assert_eq!(plan.destination_box, [64, 64, 1]);
-        let plan = classify_copy(130, 103, [16, 16, 1], level, [16, 16, 1]);
+        let plan = classify_copy(130, 103, [64, 64, 1], level, [16, 16, 1]);
         assert_eq!(
             plan.relation,
             CopyRelation::TexelRecast(RecastDirection::BlockToTexel)

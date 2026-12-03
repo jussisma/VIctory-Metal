@@ -649,12 +649,18 @@ pub fn plan_texture_region_box(
     destination_extent: [u32; 3],
     destination_origin: [u32; 3],
     source_box: Option<[u32; 6]>,
+    block_to_texel: bool,
 ) -> Result<TextureRegionBox, &'static str> {
     let (source_origin, size) = decode_texture_box(source_extent, source_box)?;
+    let destination_size = if block_to_texel {
+        [size[0].div_ceil(4), size[1].div_ceil(4), size[2]]
+    } else {
+        size
+    };
     for (start, extent, limit) in [
-        (destination_origin[0], size[0], destination_extent[0]),
-        (destination_origin[1], size[1], destination_extent[1]),
-        (destination_origin[2], size[2], destination_extent[2]),
+        (destination_origin[0], destination_size[0], destination_extent[0]),
+        (destination_origin[1], destination_size[1], destination_extent[1]),
+        (destination_origin[2], destination_size[2], destination_extent[2]),
     ] {
         if start.checked_add(extent).is_none_or(|end| end > limit) {
             return Err("CopyTextureRegion: destination box outside its subresource");
@@ -1086,6 +1092,7 @@ mod tests {
             [8, 4, 1],
             [3, 0, 0],
             Some([1, 1, 0, 3, 2, 1]),
+            false,
         )
         .expect("a box inside both subresources");
         assert_eq!(plan.source_origin, [1, 1, 0]);
@@ -1094,14 +1101,29 @@ mod tests {
     }
 
     #[test]
+    fn a_block_source_keeps_its_texel_box_for_the_wire() {
+        let plan = plan_texture_region_box(
+            [16, 16, 1],
+            [4, 4, 1],
+            [1, 1, 0],
+            Some([4, 4, 0, 16, 16, 1]),
+            true,
+        )
+        .expect("three source blocks fit the remaining destination texels");
+        assert_eq!(plan.source_origin, [4, 4, 0]);
+        assert_eq!(plan.destination_origin, [1, 1, 0]);
+        assert_eq!(plan.size, [12, 12, 1]);
+    }
+
+    #[test]
     fn a_null_box_is_the_whole_source_and_must_fit_the_destination() {
-        let plan = plan_texture_region_box([8, 4, 1], [8, 4, 1], [0, 0, 0], None)
+        let plan = plan_texture_region_box([8, 4, 1], [8, 4, 1], [0, 0, 0], None, false)
             .expect("the whole source fits an equal destination");
         assert_eq!(plan.source_origin, [0, 0, 0]);
         assert_eq!(plan.size, [8, 4, 1]);
 
         assert_eq!(
-            plan_texture_region_box([8, 4, 1], [8, 4, 1], [1, 0, 0], None)
+            plan_texture_region_box([8, 4, 1], [8, 4, 1], [1, 0, 0], None, false)
                 .expect_err("a whole-source copy at X=1 does not fit"),
             "CopyTextureRegion: destination box outside its subresource"
         );
@@ -1112,12 +1134,12 @@ mod tests {
         // The pre-Cycle-74 check compared `dest.x + size` with the source
         // extent. The box's right edge is what decides it.
         assert_eq!(
-            plan_texture_region_box([8, 4, 1], [8, 4, 1], [0, 0, 0], Some([0, 0, 0, 9, 4, 1]))
+            plan_texture_region_box([8, 4, 1], [8, 4, 1], [0, 0, 0], Some([0, 0, 0, 9, 4, 1]), false)
                 .expect_err("right beyond the source"),
             "CopyTextureRegion: source box outside its subresource"
         );
         assert!(
-            plan_texture_region_box([8, 4, 1], [8, 4, 1], [4, 0, 0], Some([0, 0, 0, 4, 4, 1]))
+            plan_texture_region_box([8, 4, 1], [8, 4, 1], [4, 0, 0], Some([0, 0, 0, 4, 4, 1]), false)
                 .is_ok(),
             "a valid box copied to a nonzero destination is not a source overflow"
         );

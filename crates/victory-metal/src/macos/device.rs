@@ -9027,9 +9027,7 @@ fn copy_formats_match(
 /// relabel case creates a temporary pixel-format view of the *source* so both
 /// ends of the blit report one format, which is the only way Metal accepts an
 /// sRGB/linear pair. The recast case builds the texture -> buffer -> texture
-/// pair, and scales the compressed side's origin by four for the same reason
-/// its box is four times the addressed one: the guest addresses blocks as
-/// texels.
+/// pair using the source and destination texel origins supplied on the wire.
 #[allow(clippy::too_many_arguments)]
 fn prepare_copy_plan(
     plan: blit::CopyPlan,
@@ -9086,15 +9084,6 @@ fn prepare_copy_plan(
             })
         }
         relation @ (blit::CopyRelation::TexelRecast(_) | blit::CopyRelation::DepthPlane) => {
-            let (source_origin, destination_origin) = match relation {
-                blit::CopyRelation::TexelRecast(blit::RecastDirection::TexelToBlock) => {
-                    (source_origin, scale_origin(destination_origin))
-                }
-                blit::CopyRelation::TexelRecast(blit::RecastDirection::BlockToTexel) => {
-                    (scale_origin(source_origin), destination_origin)
-                }
-                _ => (source_origin, destination_origin),
-            };
             Ok(PreparedBlitOp::CopyTextureRecast(blit::TextureRecast::new(
                 source,
                 source_origin,
@@ -9171,16 +9160,7 @@ fn level_box_axis_outside(
     })
 }
 
-/// A block-addressed origin in texels.
-fn scale_origin(origin: [usize; 3]) -> [usize; 3] {
-    [
-        origin[0].saturating_mul(4),
-        origin[1].saturating_mul(4),
-        origin[2],
-    ]
-}
-
-/// Level extent of one mip in texels (blocks for a block-compressed format).
+/// Level extent of one mip in texels.
 fn copy_level_extent(geometry: &crate::macos::render::TextureGeometry, mip: u32) -> [usize; 3] {
     let shift = mip.min(31);
     [
@@ -9308,29 +9288,13 @@ fn classify_copy_or_refuse(
     source_subresource: (usize, usize),
     destination_subresource: (usize, usize),
 ) -> Result<CopyDecision, MetalError> {
-    let source_plan_origin = if TextureFormat::from_mtl_pixel_format(src.mtl_format)
-        .is_some_and(TextureFormat::is_block_compressed)
-    {
-        scale_origin(source_origin)
-    } else {
-        source_origin
-    };
-    let destination_plan_origin = if TextureFormat::from_mtl_pixel_format(dst.mtl_format)
-        .is_some_and(TextureFormat::is_block_compressed)
-    {
-        scale_origin(destination_origin)
-    } else {
-        destination_origin
-    };
-    // Recast coordinates on the compressed side address blocks. Plan against
-    // the remaining mip extent so only the final block can be partial.
     let plan = blit::classify_copy(
         src.mtl_format,
         dst.mtl_format,
         size,
-        std::array::from_fn(|axis| source_level[axis].saturating_sub(source_plan_origin[axis])),
+        std::array::from_fn(|axis| source_level[axis].saturating_sub(source_origin[axis])),
         std::array::from_fn(|axis| {
-            destination_level[axis].saturating_sub(destination_plan_origin[axis])
+            destination_level[axis].saturating_sub(destination_origin[axis])
         }),
     );
     let blit::CopyRelation::Refuse(reason) = plan.relation else {
@@ -9338,15 +9302,16 @@ fn classify_copy_or_refuse(
         // refused *before* an encoder exists. Boot #101 answered one such copy
         // from the blit encoder, after the encoder had already been created; a
         // validation refusal must never encode or tear down a command buffer.
-        let (source_origin, destination_origin) = match plan.relation {
-            blit::CopyRelation::TexelRecast(blit::RecastDirection::TexelToBlock) => {
-                (source_origin, scale_origin(destination_origin))
+        for (format, origin) in [(src.mtl_format, source_origin), (dst.mtl_format, destination_origin)] {
+            if TextureFormat::from_mtl_pixel_format(format)
+                .is_some_and(TextureFormat::is_block_compressed)
+                && (!origin[0].is_multiple_of(4) || !origin[1].is_multiple_of(4))
+            {
+                return Err(MetalError::InvalidArg(
+                    "a block-compressed copy origin must be block-aligned",
+                ));
             }
-            blit::CopyRelation::TexelRecast(blit::RecastDirection::BlockToTexel) => {
-                (scale_origin(source_origin), destination_origin)
-            }
-            _ => (source_origin, destination_origin),
-        };
+        }
         if let Some(axis) = level_box_axis_outside(source_origin, plan.source_box, source_level) {
             note_attachment_miss(format_args!(
                 "copy source box outside its subresource origin={source_origin:?} \
@@ -9379,7 +9344,8 @@ fn classify_copy_or_refuse(
     note_attachment_miss(format_args!(
         "copy pixel formats do not match src_mtl={} src={} src_mip={} src_slice={} \
          dst_mtl={} dst={} dst_mip={} dst_slice={} \
-         src_level={}x{} dst_level={}x{} size={}x{}x{} relation={}",
+         src_level={}x{} dst_level={}x{} src_origin={source_origin:?} \
+         dst_origin={destination_origin:?} size={}x{}x{} relation={}",
         src.mtl_format,
         mtl_format_name(src.mtl_format),
         source_subresource.0,
@@ -29301,7 +29267,7 @@ fragment float4 vm_host_fragment(VOut in [[stage_in]]) {
             CopyRelation::TexelRecast(RecastDirection::TexelToBlock)
         );
         assert_eq!(
-            relation(130, 103, [16, 16, 1]),
+            relation(130, 103, [64, 64, 1]),
             CopyRelation::TexelRecast(RecastDirection::BlockToTexel)
         );
         // A sRGB BC1 destination keeps the relabel, not the recast.

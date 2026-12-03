@@ -217,6 +217,65 @@ fn allocations(ids: &[u64]) -> HashMap<(u64, u32), VmBufferId> {
     ids.iter().map(|id| ((*id, 1), VmBufferId(*id))).collect()
 }
 
+#[test]
+fn a_recast_preserves_nonzero_texel_origins_in_both_directions() {
+    let transport = open_transport();
+    let atlas = DESTINATION;
+    let output = DESTINATION + 1;
+    for (id, format, edge) in [
+        (SOURCE, TextureFormat::Rg32Uint, 8),
+        (atlas, TextureFormat::Bc1Rgba, 64),
+        (output, TextureFormat::Rg32Uint, 8),
+    ] {
+        transport
+            .register_registry_texture(id, texture_desc(format, edge, TextureUsage::sampled()))
+            .unwrap();
+    }
+    let input = pattern(8 * 8 * 8);
+    transport
+        .upload_registry_texture_region(
+            SOURCE, registry_subresource(), &input, 64, [0; 3], [8, 8, 1],
+        )
+        .unwrap();
+
+    let ids = allocations(&[SOURCE, atlas, output]);
+    let raw_origin = [2, 1, 0];
+    let atlas_origin = [48, 52, 0];
+    let atlas_size = [16, 12, 1];
+    let mut forward = copy_region(SOURCE, atlas, [4, 3, 1]);
+    let CommandV3::CopyTextureRegion(copy) = &mut forward.commands[0] else {
+        unreachable!();
+    };
+    copy.src_origin = raw_origin;
+    copy.dst_origin = atlas_origin;
+    let (reply, _) = transport.submit_v3_with_stats(&forward, &ids).unwrap();
+    assert_eq!(reply.status, ReplyStatus::Ok);
+    transport.wait_for_gpu().unwrap();
+    let expected: Vec<_> = (1..4)
+        .flat_map(|row| input[row * 64 + 16..row * 64 + 48].iter().copied())
+        .collect();
+    let atlas_bytes = transport
+        .read_registry_texture_region(atlas, registry_subresource(), atlas_origin, atlas_size)
+        .unwrap();
+    assert_eq!(exact_rows(&atlas_bytes, 32, 3), expected);
+
+    let output_origin = [3, 2, 0];
+    let mut reverse = copy_region(atlas, output, atlas_size);
+    reverse.sequence = 2;
+    let CommandV3::CopyTextureRegion(copy) = &mut reverse.commands[0] else {
+        unreachable!();
+    };
+    copy.src_origin = atlas_origin;
+    copy.dst_origin = output_origin;
+    let (reply, _) = transport.submit_v3_with_stats(&reverse, &ids).unwrap();
+    assert_eq!(reply.status, ReplyStatus::Ok);
+    transport.wait_for_gpu().unwrap();
+    let output_bytes = transport
+        .read_registry_texture_region(output, registry_subresource(), output_origin, [4, 3, 1])
+        .unwrap();
+    assert_eq!(exact_rows(&output_bytes, 32, 3), expected);
+}
+
 /// Pair 1 with a source box that fits the live BC7 level: 512x128 raw texels
 /// are exactly the whole 1024x1024 BC7 level, and the one-texel-per-block map
 /// would need a 2048-wide destination.
