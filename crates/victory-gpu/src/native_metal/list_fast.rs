@@ -398,7 +398,7 @@ fn record_table(
     table: victory_metal::wire_v3::DescriptorTableV3,
     space: u16,
     site: RecordSite<'_>,
-) -> Result<(), ProducerError> {
+) -> Result<u16, ProducerError> {
     #[cfg(windows)]
     {
         let texture_handles = crate::list::table_texture_handles_small(&table);
@@ -409,20 +409,20 @@ fn record_table(
                 uploads,
             );
         }
-        match stage {
+        let mask = match stage {
             DescriptorStage::Graphics => {
                 list.producer_mut()
                     .set_graphics_descriptor_table_at(table, space)?;
                 list.producer_mut()
-                    .record_user_data_table(RootSignatureStage::Graphics, slot, handle, first_entry);
+                    .record_user_data_table(RootSignatureStage::Graphics, slot, handle, first_entry)
             }
             DescriptorStage::Compute => {
                 list.producer_mut()
                     .set_compute_descriptor_table_at(table, space)?;
                 list.producer_mut()
-                    .record_user_data_table(RootSignatureStage::Compute, slot, handle, first_entry);
+                    .record_user_data_table(RootSignatureStage::Compute, slot, handle, first_entry)
             }
-        }
+        };
         crate::list::note_translated_dirty(
             site.this(),
             match stage {
@@ -430,6 +430,7 @@ fn record_table(
                 DescriptorStage::Compute => RootSignatureStage::Compute,
             },
         );
+        Ok(mask)
     }
     #[cfg(not(windows))]
     {
@@ -444,8 +445,8 @@ fn record_table(
                     .set_compute_descriptor_table_at(table, space)?;
             }
         }
+        Ok(0)
     }
-    Ok(())
 }
 
 /// Records one descriptor-table bind, returning what the list must retain.
@@ -478,8 +479,13 @@ pub fn record_bind_descriptor_table(
         DescriptorStage::Graphics => 0,
         DescriptorStage::Compute => 1,
     };
+    let domain = match stage {
+        DescriptorStage::Graphics => RootSignatureStage::Graphics,
+        DescriptorStage::Compute => RootSignatureStage::Compute,
+    };
+    let mask = list.producer().table_stage_mask(domain, slot);
     if !reference
-        && let Some(last) = list.last_table_bind(stage_index, slot)
+        && let Some(last) = list.last_table_bind(stage_index, slot, mask)
         && last.matches(handle, slot, run.kind, &run.entries)
     {
         let table = last.table.clone();
@@ -585,15 +591,17 @@ pub fn record_bind_descriptor_table(
         victory_shader::emit::ROOT_CBV_SPACE as u16
     };
     let (table, pins) = binding.into_parts();
-    let memo = crate::native_metal::producer::LastTableBind {
+    let mut memo = crate::native_metal::producer::LastTableBind {
         handle,
         slot,
         kind: run.kind,
         entries: run.entries.clone(),
         table: table.clone(),
         resolver_generation: crate::native_metal::bindings::resolver_generation(),
+        mask,
+        generation: 0,
     };
-    if let Err(error) = record_table(
+    match record_table(
         list,
         stage,
         slot,
@@ -603,8 +611,11 @@ pub fn record_bind_descriptor_table(
         space,
         site,
     ) {
-        pins.release();
-        return Err(error);
+        Ok(recorded_mask) => memo.mask = recorded_mask,
+        Err(error) => {
+            pins.release();
+            return Err(error);
+        }
     }
     list.set_last_table_bind(stage_index, memo);
     Ok(DescriptorPins::Held(pins))
