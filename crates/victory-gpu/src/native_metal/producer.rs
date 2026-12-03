@@ -160,8 +160,8 @@ use victory_shader::emit::USER_DATA_SPACE;
 use victory_shader::native::{NativeProgram, ResourceType, RootType};
 
 /// One translated shader's exact packed user-data reads.
-#[derive(Debug)]
-pub(crate) struct StageUserData {
+#[derive(Debug, Clone)]
+pub struct StageUserData {
     pub stage: UserDataStage,
     pub dwords: u32,
     pub entries: Vec<victory_shader::emit::UserData>,
@@ -176,6 +176,46 @@ enum UserDataRoot {
 }
 
 type TranslatedTableEntries = BTreeMap<(u16, u16), Option<DescriptorTableV3>>;
+
+/// Every stage bit of [`UserDataStage`], used by a bind recorded before any
+/// pipeline declared an exact read set: it serves whichever stage reads the
+/// slot later, exactly like D3D12's global root state.
+const ALL_STAGES: u16 = 0x1f;
+
+/// One descriptor-table bind, owned by the stages that read its root slot.
+///
+/// A title can bind a different table for the same root parameter for
+/// different shader stages: the console's root state is per stage, so a
+/// fragment stage's texture table must not replace the vertex stage's constant
+/// table at the same slot. `mask` names the stages that declared a read of the
+/// slot when this bind was recorded; a stage selects the newest bind whose
+/// mask contains it, and falls back to the single-stage/global state when no
+/// per-stage bind names it.
+#[derive(Debug)]
+struct StageTableBind {
+    mask: u16,
+    generation: u64,
+    table: DescriptorTableV3,
+}
+
+/// The guest handle and first entry a table bind enumerated, per stage mask.
+#[derive(Debug, Clone, Copy)]
+struct StageRootBind {
+    mask: u16,
+    generation: u64,
+    root: UserDataRoot,
+}
+
+/// One descriptor the active stages read beyond the bound run, with the stage
+/// mask that reads it. The wire heap cell is per `(root, index)`, so the mask
+/// only tells the host which stage the resolved entry belongs to.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TableRequest {
+    pub root: u16,
+    pub index: u16,
+    pub address: u64,
+    pub mask: u16,
+}
 
 /// The user-data dword a translated table root carries: its run's byte offset
 /// in the translated heap, `index * descriptor size` (32 bytes for views, 16
@@ -1754,6 +1794,20 @@ struct GraphicsState {
     emitted_user_data_dwords: u32,
     views: BTreeMap<u16, RootBufferView>,
     tables: BTreeMap<(u16, u16), DescriptorTableV3>,
+    /// Descriptor-table binds owned by the stages that read the root slot.
+    ///
+    /// The console root state is per shader stage: one stage's table may not
+    /// replace another stage's table for the same root parameter. The
+    /// `tables` map above stays the global/last-writer state (the wire's own
+    /// root argument and the plan use it); this map is what a stage reads.
+    stage_tables: BTreeMap<u16, Vec<StageTableBind>>,
+    /// The guest handle and first entry each per-stage table bind enumerated.
+    stage_roots: BTreeMap<u16, Vec<StageRootBind>>,
+    /// The stage mask each resolved translated entry was published for.
+    translated_table_entry_masks: BTreeMap<(u16, u16), u16>,
+    /// Bumped by every per-stage table/root bind, so a stage selects the newest
+    /// bind whose mask contains it.
+    stage_table_epoch: u64,
     /// Last `SetPixelShaderDepthOrder` value, kept for a consistent read.
     pixel_shader_depth_order: Option<u32>,
     /// Last `SetShadingRate` value, kept for a consistent read.
@@ -1828,6 +1882,15 @@ struct ComputeState {
     emitted_user_data_dwords: u32,
     views: BTreeMap<u16, RootBufferView>,
     tables: BTreeMap<(u16, u16), DescriptorTableV3>,
+    /// Descriptor-table binds owned by the stage that reads the root slot (see
+    /// [`GraphicsState::stage_tables`]).
+    stage_tables: BTreeMap<u16, Vec<StageTableBind>>,
+    /// The guest handle and first entry each per-stage table bind enumerated.
+    stage_roots: BTreeMap<u16, Vec<StageRootBind>>,
+    /// The stage mask each resolved translated entry was published for.
+    translated_table_entry_masks: BTreeMap<(u16, u16), u16>,
+    /// Bumped by every per-stage table/root bind.
+    stage_table_epoch: u64,
 }
 
 /// The compute binding a guest `Reset` carries into the next generation.
@@ -2537,7 +2600,7 @@ impl MetalProducer {
     }
 
     /// Selects the exact emitted layouts independently of title root state.
-    pub(crate) fn bind_stage_user_data(
+    pub fn bind_stage_user_data(
         &mut self,
         domain: RootSignatureStage,
         stages: Arc<[StageUserData]>,
@@ -2556,6 +2619,187 @@ impl MetalProducer {
         self.note_translated_tables_changed(domain);
     }
 
+    /// The stage mask that reads `slot` in `domain`'s current stage layout.
+    ///
+    /// A table bind updates only the stages that declared a read of the slot,
+    /// so a later fragment-stage bind cannot replace the table a vertex stage
+    /// reads at the same root parameter. A bind recorded before the pipeline
+    /// declares the slot belongs to no stage yet and serves every stage.
+    fn stage_mask_for(&self, domain: RootSignatureStage, slot: u16) -> u16 {
+        let stages = match domain {
+            RootSignatureStage::Graphics => &self.graphics.stage_user_data,
+            RootSignatureStage::Compute => &self.compute.stage_user_data,
+        };
+        let mut mask = 0u16;
+        if let Some(stages) = stages {
+            for stage in stages.iter() {
+                if stage
+                    .tables
+                    .iter()
+                    .any(|&(read_slot, _)| u16::from(read_slot) == slot)
+                {
+                    mask |= stage.stage.mask();
+                }
+            }
+        }
+        if mask == 0 { ALL_STAGES } else { mask }
+    }
+
+    /// The stage mask a bind to `slot` will be recorded under.
+    ///
+    /// The list uses it to memo the same bind for the same readers.
+    #[inline]
+    pub(crate) fn table_stage_mask(&self, domain: RootSignatureStage, slot: u16) -> u16 {
+        self.stage_mask_for(domain, slot)
+    }
+
+    /// The next generation a per-stage table/root bind carries.
+    fn next_stage_table_epoch(&mut self, domain: RootSignatureStage) -> u64 {
+        let epoch = match domain {
+            RootSignatureStage::Graphics => &mut self.graphics.stage_table_epoch,
+            RootSignatureStage::Compute => &mut self.compute.stage_table_epoch,
+        };
+        *epoch += 1;
+        *epoch
+    }
+
+    /// Stores one descriptor-table bind under the stage mask that reads it.
+    fn record_stage_table(
+        &mut self,
+        domain: RootSignatureStage,
+        root: u16,
+        table: DescriptorTableV3,
+        mask: u16,
+        generation: u64,
+    ) {
+        let table = StageTableBind {
+            mask,
+            generation,
+            table,
+        };
+        let entries = match domain {
+            RootSignatureStage::Graphics => &mut self.graphics.stage_tables,
+            RootSignatureStage::Compute => &mut self.compute.stage_tables,
+        }
+        .entry(root)
+        .or_default();
+        if let Some(existing) = entries
+            .iter_mut()
+            .find(|known| known.mask == mask)
+        {
+            *existing = table;
+        } else {
+            entries.push(table);
+        }
+    }
+
+    /// Stores one table's guest root binding under the stage mask that reads it.
+    fn record_stage_root(
+        &mut self,
+        domain: RootSignatureStage,
+        slot: u16,
+        root: UserDataRoot,
+        mask: u16,
+        generation: u64,
+    ) {
+        let bind = StageRootBind {
+            mask,
+            generation,
+            root,
+        };
+        let entries = match domain {
+            RootSignatureStage::Graphics => &mut self.graphics.stage_roots,
+            RootSignatureStage::Compute => &mut self.compute.stage_roots,
+        }
+        .entry(slot)
+        .or_default();
+        if let Some(existing) = entries
+            .iter_mut()
+            .find(|known| known.mask == mask)
+        {
+            *existing = bind;
+        } else {
+            entries.push(bind);
+        }
+    }
+
+    /// The newest per-stage table bind whose mask contains `mask`.
+    ///
+    /// `None` leaves the caller on the global last-writer state, so a
+    /// single-stage title (and a bind recorded before any pipeline declared a
+    /// read) keeps the pre-Cycle-81 behaviour byte for byte.
+    fn select_stage_table(
+        &self,
+        domain: RootSignatureStage,
+        root: u16,
+        mask: u16,
+    ) -> Option<(u64, &DescriptorTableV3)> {
+        let tables = match domain {
+            RootSignatureStage::Graphics => &self.graphics.stage_tables,
+            RootSignatureStage::Compute => &self.compute.stage_tables,
+        };
+        tables
+            .get(&root)?
+            .iter()
+            .filter(|bind| bind.mask & mask != 0)
+            .max_by_key(|bind| bind.generation)
+            .map(|bind| (bind.generation, &bind.table))
+    }
+
+    /// The newest per-stage guest root binding whose mask contains `mask`.
+    fn select_stage_root(
+        &self,
+        domain: RootSignatureStage,
+        slot: u16,
+        mask: u16,
+    ) -> Option<(u64, UserDataRoot)> {
+        let roots = match domain {
+            RootSignatureStage::Graphics => &self.graphics.stage_roots,
+            RootSignatureStage::Compute => &self.compute.stage_roots,
+        };
+        roots
+            .get(&slot)?
+            .iter()
+            .filter(|bind| bind.mask & mask != 0)
+            .max_by_key(|bind| bind.generation)
+            .map(|bind| (bind.generation, bind.root))
+    }
+
+    /// The table a stage reads at `slot`: its own newest bind when one names
+    /// it, otherwise the global last-writer table.
+    fn table_for_stage(
+        &self,
+        domain: RootSignatureStage,
+        slot: u16,
+        mask: u16,
+    ) -> Option<&DescriptorTableV3> {
+        if let Some((_, table)) = self.select_stage_table(domain, slot, mask) {
+            return Some(table);
+        }
+        let tables = match domain {
+            RootSignatureStage::Graphics => &self.graphics.tables,
+            RootSignatureStage::Compute => &self.compute.tables,
+        };
+        tables.get(&(slot, slot))
+    }
+
+    /// The guest root binding a stage reads at `slot`.
+    fn root_for_stage(
+        &self,
+        domain: RootSignatureStage,
+        slot: u16,
+        mask: u16,
+    ) -> Option<UserDataRoot> {
+        if let Some((_, root)) = self.select_stage_root(domain, slot, mask) {
+            return Some(root);
+        }
+        let roots = match domain {
+            RootSignatureStage::Graphics => &self.graphics.user_data_roots,
+            RootSignatureStage::Compute => &self.compute.user_data_roots,
+        };
+        roots.get(&slot).copied()
+    }
+
     #[cfg(any(windows, test))]
     pub(crate) fn record_user_data_view(
         &mut self,
@@ -2566,28 +2810,39 @@ impl MetalProducer {
         self.record_user_data_root(domain, slot, UserDataRoot::View(address));
     }
 
-    #[cfg(windows)]
-    pub(crate) fn record_user_data_table(
+    /// Records the guest handle a table bind enumerated and clears the
+    /// translated entries the bind supersedes for its stages.
+    ///
+    /// Returns the stage mask the bind was stored under, so the list can memo
+    /// the same bind for the same stages.
+    #[cfg(any(windows, test, target_os = "macos"))]
+    pub fn record_user_data_table(
         &mut self,
         domain: RootSignatureStage,
         slot: u16,
         handle: u64,
         first_entry: usize,
-    ) {
-        self.record_user_data_root(
-            domain,
-            slot,
-            UserDataRoot::Table {
-                handle,
-                first_entry: first_entry as u16,
-            },
-        );
+    ) -> u16 {
+        let root = UserDataRoot::Table {
+            handle,
+            first_entry: first_entry as u16,
+        };
+        self.record_user_data_root(domain, slot, root);
+        let mask = self.stage_mask_for(domain, slot);
+        let generation = self.next_stage_table_epoch(domain);
+        self.record_stage_root(domain, slot, root, mask, generation);
         self.translated_table_entries_mut(domain)
             .retain(|(root, _), _| *root != slot);
+        let entry_masks = match domain {
+            RootSignatureStage::Graphics => &mut self.graphics.translated_table_entry_masks,
+            RootSignatureStage::Compute => &mut self.compute.translated_table_entry_masks,
+        };
+        entry_masks.retain(|(root, _), _| *root != slot);
         self.note_translated_tables_changed(domain);
+        mask
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, test, target_os = "macos"))]
     fn translated_table_entries_mut(
         &mut self,
         domain: RootSignatureStage,
@@ -2636,42 +2891,50 @@ impl MetalProducer {
     }
 
     /// Live descriptors beyond the first typed run, at offsets read by the active stages.
+    ///
+    /// Each entry names the stage mask that reads it: the same root slot can
+    /// carry a different table for a different stage, and the published entry
+    /// must be resolved against the table the *reading* stage bound, not the
+    /// last table another stage wrote.
     #[cfg(any(windows, test, target_os = "macos"))]
     pub(crate) fn translated_table_requests(
         &self,
         domain: RootSignatureStage,
-    ) -> Vec<(u16, u16, u64)> {
-        let (stages, roots, tables, extra) = match domain {
+    ) -> Vec<TableRequest> {
+        let (stages, extra) = match domain {
             RootSignatureStage::Graphics => (
                 &self.graphics.stage_user_data,
-                &self.graphics.user_data_roots,
-                &self.graphics.tables,
                 &self.graphics.translated_table_entries,
             ),
             RootSignatureStage::Compute => (
                 &self.compute.stage_user_data,
-                &self.compute.user_data_roots,
-                &self.compute.tables,
                 &self.compute.translated_table_entries,
             ),
         };
         let Some(stages) = stages else {
             return Vec::new();
         };
-        let mut requests = BTreeMap::new();
+        // `(root, index)` is one physical translated heap cell. When two stages
+        // name it, the newest bind owns the cell and both masks are recorded so
+        // the wire slice is still accepted for each reader.
+        let mut requests: BTreeMap<(u16, u16), (u64, u16, u64)> = BTreeMap::new();
         for stage in stages.iter() {
+            let mask = stage.stage.mask();
             for &(slot, dwords) in &stage.tables {
                 let root = u16::from(slot);
                 let Some(UserDataRoot::Table {
                     handle,
                     first_entry,
-                }) = roots.get(&root)
+                }) = self.root_for_stage(domain, root, mask)
                 else {
                     continue;
                 };
-                let Some(table) = tables.get(&(root, root)) else {
+                let Some(table) = self.table_for_stage(domain, root, mask) else {
                     continue;
                 };
+                let generation = self
+                    .select_stage_table(domain, root, mask)
+                    .map_or(0, |(generation, _)| generation);
                 let byte_offset = u64::from(dwords) * 4;
                 let stride = crate::native_metal::bindings::descriptor_increment(table.kind);
                 let index = byte_offset / stride;
@@ -2697,7 +2960,8 @@ impl MetalProducer {
                         eprintln!(
                             "c39b1024 request root={root} table_slot={slot} dwords={dwords} \
                              byte_offset={byte_offset} stride={stride} index={index} \
-                             first_entry={first_entry} table_len={} dropped={}",
+                             first_entry={first_entry} table_len={} dropped={} \
+                             stage_mask={mask:#x} gen={generation}",
                             table.bindings.len(),
                             !byte_offset.is_multiple_of(stride)
                                 || index >= victory_metal::wire_v3::MAX_DESCRIPTOR_BINDINGS_V3 as u64,
@@ -2710,19 +2974,36 @@ impl MetalProducer {
                     continue;
                 }
                 let index = index as u16;
-                if index < *first_entry + table.bindings.len() as u16
+                if index < first_entry + table.bindings.len() as u16
                     || extra.contains_key(&(root, index))
                 {
                     continue;
                 }
                 if let Some(address) = handle.checked_add(byte_offset) {
-                    requests.insert((root, index), address);
+                    match requests.entry((root, index)) {
+                        std::collections::btree_map::Entry::Vacant(entry) => {
+                            entry.insert((address, mask, generation));
+                        }
+                        std::collections::btree_map::Entry::Occupied(mut entry) => {
+                            let known = entry.get_mut();
+                            if generation > known.2 {
+                                *known = (address, mask, generation);
+                            } else if generation == known.2 {
+                                known.1 |= mask;
+                            }
+                        }
+                    }
                 }
             }
         }
         requests
             .into_iter()
-            .map(|((root, index), address)| (root, index, address))
+            .map(|((root, index), (address, mask, _))| TableRequest {
+                root,
+                index,
+                address,
+                mask,
+            })
             .collect()
     }
 
@@ -2732,14 +3013,23 @@ impl MetalProducer {
         domain: RootSignatureStage,
         root: u16,
         index: u16,
+        mask: u16,
         table: Option<DescriptorTableV3>,
     ) {
+        let present = table.is_some();
         self.translated_table_entries_mut(domain)
             .insert((root, index), table);
+        if present {
+            let masks = match domain {
+                RootSignatureStage::Graphics => &mut self.graphics.translated_table_entry_masks,
+                RootSignatureStage::Compute => &mut self.compute.translated_table_entry_masks,
+            };
+            masks.insert((root, index), mask);
+        }
         self.dirty.user_data |= domain == RootSignatureStage::Graphics;
     }
 
-    #[cfg(any(windows, test))]
+    #[cfg(any(windows, test, target_os = "macos"))]
     fn record_user_data_root(&mut self, domain: RootSignatureStage, slot: u16, root: UserDataRoot) {
         match domain {
             RootSignatureStage::Graphics => {
@@ -2764,20 +3054,18 @@ impl MetalProducer {
             TRANSLATED_HEAP_RESET, TRANSLATED_HEAP_SET, translated_heap_register,
         };
         use victory_shader::emit::{ROOT_SRV_VIEW, ROOT_UAV_VIEW};
-        let (stages, roots, views, tables, extra) = match domain {
+        let (stages, views, extra, entry_masks) = match domain {
             RootSignatureStage::Graphics => (
                 &self.graphics.stage_user_data,
-                &self.graphics.user_data_roots,
                 &self.graphics.views,
-                &self.graphics.tables,
                 &self.graphics.translated_table_entries,
+                &self.graphics.translated_table_entry_masks,
             ),
             RootSignatureStage::Compute => (
                 &self.compute.stage_user_data,
-                &self.compute.user_data_roots,
                 &self.compute.views,
-                &self.compute.tables,
                 &self.compute.translated_table_entries,
+                &self.compute.translated_table_entry_masks,
             ),
         };
         let Some(stages) = stages else {
@@ -2785,8 +3073,9 @@ impl MetalProducer {
         };
         let mut slices: BTreeMap<u8, (u16, bool)> = BTreeMap::new();
         for stage in stages.iter() {
+            let stage_mask = stage.stage.mask();
             for entry in &stage.entries {
-                let root = roots.get(&u16::from(entry.slot));
+                let root = self.root_for_stage(domain, u16::from(entry.slot), stage_mask);
                 let reads_table = matches!(
                     (entry.root, root),
                     (RootType::Table, Some(UserDataRoot::Table { .. }))
@@ -2797,7 +3086,7 @@ impl MetalProducer {
                 ) && matches!(entry.dword, ROOT_SRV_VIEW | ROOT_UAV_VIEW);
                 if reads_table || reads_view {
                     let (mask, write) = slices.entry(entry.slot).or_default();
-                    *mask |= stage.stage.mask();
+                    *mask |= stage_mask;
                     *write |= reads_view && entry.dword == ROOT_UAV_VIEW;
                 }
             }
@@ -2806,9 +3095,72 @@ impl MetalProducer {
         for (slot, (mask, write)) in slices {
             let root = u16::from(slot);
             let set = TRANSLATED_HEAP_SET + root;
-            match roots[&root] {
-                UserDataRoot::Table { first_entry, .. } => {
-                    if let Some(table) = tables.get(&(root, root)) {
+
+            // A stage that reads this root slot with a bound table selects the
+            // newest bind whose stage mask contains it. When two stages hold
+            // different binds (the live shape: the vertex stage's constant
+            // table and the fragment stage's texture table at one root slot),
+            // each stage's table is emitted with its own stage mask.
+            let mut groups: BTreeMap<u64, (u16, u16, DescriptorTableV3)> = BTreeMap::new();
+            for stage in stages.iter() {
+                let stage_mask = stage.stage.mask();
+                if !stage
+                    .entries
+                    .iter()
+                    .any(|entry| u16::from(entry.slot) == root)
+                {
+                    continue;
+                }
+                let Some(UserDataRoot::Table { first_entry, .. }) =
+                    self.root_for_stage(domain, root, stage_mask)
+                else {
+                    continue;
+                };
+                let Some((generation, table)) =
+                    self.select_stage_table(domain, root, stage_mask)
+                else {
+                    continue;
+                };
+                let group = groups
+                    .entry(generation)
+                    .or_insert_with(|| (0, first_entry, table.clone()));
+                group.0 |= stage_mask;
+            }
+            if groups.len() >= 2 {
+                // Emit the highest-priority reader last so the vertex stage's
+                // table (the lowest stage ordinal) is the base the heap keeps.
+                for (_, (group_mask, first_entry, mut table)) in groups.into_iter().rev() {
+                    table.set = set;
+                    table.base_register =
+                        translated_heap_register(group_mask, first_entry) | TRANSLATED_HEAP_RESET;
+                    commands.push(table);
+                }
+                for (&(_, index), table) in extra.range((root, 0)..=(root, u16::MAX)) {
+                    if let Some(table) = table {
+                        let entry_mask = entry_masks
+                            .get(&(root, index))
+                            .copied()
+                            .unwrap_or(mask);
+                        let mut table = table.clone();
+                        table.set = set;
+                        table.base_register = translated_heap_register(entry_mask, index);
+                        commands.push(table);
+                    }
+                }
+                continue;
+            }
+
+            // One bind serves every reading stage: emit it exactly as before
+            // the per-stage split (byte-identical for a single stage).
+            let selected = self
+                .root_for_stage(domain, root, mask)
+                .or_else(|| self.global_root(domain, root));
+            match selected {
+                Some(UserDataRoot::Table { first_entry, .. }) => {
+                    let table = self
+                        .table_for_stage(domain, root, mask)
+                        .or_else(|| self.global_table(domain, root));
+                    if let Some(table) = table {
                         let mut table = table.clone();
                         table.set = set;
                         table.base_register =
@@ -2817,14 +3169,18 @@ impl MetalProducer {
                     }
                     for (&(_, index), table) in extra.range((root, 0)..=(root, u16::MAX)) {
                         if let Some(table) = table {
+                            let entry_mask = entry_masks
+                                .get(&(root, index))
+                                .copied()
+                                .unwrap_or(mask);
                             let mut table = table.clone();
                             table.set = set;
-                            table.base_register = translated_heap_register(mask, index);
+                            table.base_register = translated_heap_register(entry_mask, index);
                             commands.push(table);
                         }
                     }
                 }
-                UserDataRoot::View(_) => {
+                Some(UserDataRoot::View(_)) => {
                     let Some(view) = views.get(&root) else {
                         continue;
                     };
@@ -2853,9 +3209,33 @@ impl MetalProducer {
                         })],
                     });
                 }
+                None => {}
             }
         }
         Ok(commands)
+    }
+
+    /// The global (last-writer) guest root binding for `slot`.
+    fn global_root(&self, domain: RootSignatureStage, slot: u16) -> Option<UserDataRoot> {
+        match domain {
+            RootSignatureStage::Graphics => self.graphics.user_data_roots.get(&slot).copied(),
+            RootSignatureStage::Compute => self.compute.user_data_roots.get(&slot).copied(),
+        }
+    }
+
+    /// Test/diagnostic seam: the translated graphics heap slices a draw emits.
+    #[cfg(any(windows, test, target_os = "macos"))]
+    #[doc(hidden)]
+    pub fn staged_graphics_tables(&self) -> Result<Vec<DescriptorTableV3>, ProducerError> {
+        self.staged_tables(RootSignatureStage::Graphics)
+    }
+
+    /// The global (last-writer) table for `slot`.
+    fn global_table(&self, domain: RootSignatureStage, slot: u16) -> Option<&DescriptorTableV3> {
+        match domain {
+            RootSignatureStage::Graphics => self.graphics.tables.get(&(slot, slot)),
+            RootSignatureStage::Compute => self.compute.tables.get(&(slot, slot)),
+        }
     }
 
     fn staged_constants_commands(
@@ -2864,20 +3244,16 @@ impl MetalProducer {
     ) -> Result<Option<Vec<RootConstantsV3>>, ProducerError> {
         use victory_metal::wire_v3::translated_heap_index;
         use victory_shader::emit::{ROOT_SRV_VIEW, ROOT_UAV_VIEW, ROOT_VIEW_OFFSET};
-        let (stages, roots, constants, views, tables) = match domain {
+        let (stages, constants, views) = match domain {
             RootSignatureStage::Graphics => (
                 &self.graphics.stage_user_data,
-                &self.graphics.user_data_roots,
                 &self.graphics.constants,
                 &self.graphics.views,
-                &self.graphics.tables,
             ),
             RootSignatureStage::Compute => (
                 &self.compute.stage_user_data,
-                &self.compute.user_data_roots,
                 &self.compute.constants,
                 &self.compute.views,
-                &self.compute.tables,
             ),
         };
         let Some(stages) = stages else {
@@ -2885,6 +3261,7 @@ impl MetalProducer {
         };
         let mut commands = Vec::with_capacity(stages.len());
         for stage in stages.iter() {
+            let stage_mask = stage.stage.mask();
             let len = stage.dwords as usize * 4;
             if len == 0 || len > MAX_ROOT_CONSTANT_BYTES_V3 {
                 return Err(ProducerError::unsupported_opcode(
@@ -2895,7 +3272,8 @@ impl MetalProducer {
             let mut bytes = vec![0u8; len];
             for entry in &stage.entries {
                 let slot = u16::from(entry.slot);
-                let value = match (entry.root, roots.get(&slot)) {
+                let root = self.root_for_stage(domain, slot, stage_mask);
+                let value = match (entry.root, root) {
                     (RootType::Constants, None) => {
                         let start = entry.dword as usize * 4;
                         constants
@@ -2933,10 +3311,11 @@ impl MetalProducer {
                         translated_heap_index(entry.slot, stage.title_memory)
                     }
                     (RootType::Table, Some(UserDataRoot::Table { .. })) => {
-                        tables.get(&(slot, slot)).map_or(0, |table| {
-                            let sampler = table.kind == DescriptorKind::Sampler;
-                            translated_table_handle(entry.slot, stage.title_memory, sampler)
-                        })
+                        self.table_for_stage(domain, slot, stage_mask)
+                            .map_or(0, |table| {
+                                let sampler = table.kind == DescriptorKind::Sampler;
+                                translated_table_handle(entry.slot, stage.title_memory, sampler)
+                            })
                     }
                     _ => 0,
                 };
@@ -4461,6 +4840,15 @@ impl MetalProducer {
             entries,
         );
         self.record_root_argument(argument)?;
+        let mask = self.stage_mask_for(RootSignatureStage::Compute, table.set);
+        let generation = self.next_stage_table_epoch(RootSignatureStage::Compute);
+        self.record_stage_table(
+            RootSignatureStage::Compute,
+            table.set,
+            table.clone(),
+            mask,
+            generation,
+        );
         self.compute
             .tables
             .insert((table.set, table.base_register), table);
@@ -4570,6 +4958,39 @@ impl MetalProducer {
         );
         self.record_root_argument(argument)?;
         let key = (table.set, table.base_register);
+        let mask = self.stage_mask_for(RootSignatureStage::Graphics, table.set);
+        let generation = self.next_stage_table_epoch(RootSignatureStage::Graphics);
+        #[cfg(all(windows, feature = "diagnostics"))]
+        if std::env::var_os("VICTORY_METAL_HEAP_AUDIT").is_some() {
+            use std::sync::Mutex;
+            static SEEN: Mutex<Vec<(u16, u16, DescriptorKind, u16)>> = Mutex::new(Vec::new());
+            let fresh = {
+                let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+                let key = (table.set, mask, table.kind, table.base_register);
+                if seen.len() >= 256 || seen.contains(&key) {
+                    false
+                } else {
+                    seen.push(key);
+                    true
+                }
+            };
+            if fresh {
+                eprintln!(
+                    "c81 per-stage bind root={} mask={mask:#x} kind={:?} base={:#x} entries={} gen={generation}",
+                    table.set,
+                    table.kind,
+                    table.base_register,
+                    table.bindings.len(),
+                );
+            }
+        }
+        self.record_stage_table(
+            RootSignatureStage::Graphics,
+            table.set,
+            table.clone(),
+            mask,
+            generation,
+        );
         self.graphics.tables.insert(key, table);
         self.dirty.tables.insert(key);
         self.note_translated_tables_changed(RootSignatureStage::Graphics);
@@ -6544,6 +6965,11 @@ pub(crate) struct LastTableBind {
     pub entries: Vec<DescriptorEntry>,
     pub table: DescriptorTableV3,
     pub resolver_generation: u64,
+    /// The stage mask that read the slot when this bind was recorded.
+    pub mask: u16,
+    /// Bind order within the list, so a stage selects its newest applicable
+    /// bind instead of the last table any stage wrote.
+    pub generation: u64,
 }
 
 impl LastTableBind {
@@ -6587,6 +7013,8 @@ pub struct MetalList {
     /// The last recorded descriptor table per stage (`Graphics == 0`,
     /// `Compute == 1`) and root slot, for the repeated-bind fast path.
     last_table_binds: [Vec<LastTableBind>; 2],
+    /// Bind order for [`LastTableBind::generation`].
+    last_table_generation: u64,
 }
 
 impl MetalList {
@@ -6604,31 +7032,49 @@ impl MetalList {
             named: BTreeSet::new(),
             first_drop: None,
             last_table_binds: [Vec::new(), Vec::new()],
+            last_table_generation: 0,
         })
     }
 
-    /// The last recorded descriptor table of `stage` (`0` graphics, `1`
-    /// compute) bound to root `slot`, if any.
+    /// The newest descriptor table of `stage` (`0` graphics, `1` compute)
+    /// bound to root `slot` whose stage mask contains `mask`.
+    ///
+    /// A stage that reads the slot selects its own newest bind. The last table
+    /// another stage wrote at the same root parameter is never returned for it;
+    /// a title that binds only one table for every stage still sees that table
+    /// (its mask contains every reader).
     #[inline]
-    pub(crate) fn last_table_bind(&self, stage: usize, slot: u16) -> Option<&LastTableBind> {
+    pub(crate) fn last_table_bind(
+        &self,
+        stage: usize,
+        slot: u16,
+        mask: u16,
+    ) -> Option<&LastTableBind> {
         self.last_table_binds
             .get(stage)?
             .iter()
-            .find(|bind| bind.slot == slot)
+            .filter(|bind| bind.slot == slot && (mask == 0 || bind.mask & mask != 0))
+            .max_by_key(|bind| bind.generation)
     }
 
-    /// Remembers the descriptor table a bind just recorded, per root slot.
+    /// Remembers the descriptor table a bind just recorded, per root slot and
+    /// stage mask.
     ///
     /// A title binds one table per root slot in a stable sequence, so keying
-    /// by slot makes the repeated bind of a draw hit. The list keeps at most
-    /// [`MAX_REMEMBERED_TABLE_SLOTS`] slots; a title with more falls back to
-    /// the descriptor-table cache for the rest.
+    /// by `(slot, mask)` makes the repeated bind of a draw hit. The list keeps
+    /// at most [`MAX_REMEMBERED_TABLE_SLOTS`] entries; a title with more falls
+    /// back to the descriptor-table cache for the rest.
     #[inline]
-    pub(crate) fn set_last_table_bind(&mut self, stage: usize, bind: LastTableBind) {
+    pub(crate) fn set_last_table_bind(&mut self, stage: usize, mut bind: LastTableBind) {
         let Some(binds) = self.last_table_binds.get_mut(stage) else {
             return;
         };
-        if let Some(existing) = binds.iter_mut().find(|known| known.slot == bind.slot) {
+        self.last_table_generation += 1;
+        bind.generation = self.last_table_generation;
+        if let Some(existing) = binds
+            .iter_mut()
+            .find(|known| known.slot == bind.slot && known.mask == bind.mask)
+        {
             *existing = bind;
         } else if binds.len() < MAX_REMEMBERED_TABLE_SLOTS {
             binds.push(bind);

@@ -29,10 +29,21 @@
 
 #![cfg(target_os = "macos")]
 
+use std::sync::Arc;
+
 use victory_gpu::descriptor::{constant_view, write_constant_view};
 use victory_gpu::list::{bound_buffer_at, reach_named_table_entries};
 use victory_gpu::native_metal::bindings::{DescriptorEntry, DescriptorSlot, GuestBinding};
-use victory_metal::wire_v3::DescriptorKind;
+use victory_gpu::native_metal::producer::{
+    MetalProducer, RootSignatureStage, StageUserData,
+};
+use victory_metal::wire::BufferBinding;
+use victory_metal::wire_v3::{
+    DescriptorKind, DescriptorTableEntryV3, DescriptorTableV3, UserDataStage,
+    translated_heap_register, TRANSLATED_HEAP_SET,
+};
+use victory_shader::emit::UserData;
+use victory_shader::native::RootType;
 
 /// The per-draw constant block's byte length (the live shape).
 const BLOCK_BYTES: u64 = 0x600;
@@ -192,4 +203,215 @@ fn a_raw_descriptor_naming_another_page_keeps_its_handling() {
 fn the_input_records_are_the_size_the_test_assumes() {
     // Guard the synthetic layout: the record must fit before the block end.
     assert!(RECORD_BYTES as u64 <= BLOCK_OFFSET + BLOCK_BYTES - ENTRY_OFFSET);
+}
+
+/// One translated stage that reads `slot 1` at each of `reads`.
+fn table_stage(stage: UserDataStage, reads: &[(u8, u32)]) -> StageUserData {
+    StageUserData {
+        stage,
+        dwords: 4,
+        entries: reads
+            .iter()
+            .enumerate()
+            .map(|(index, &(slot, dword))| UserData {
+                index: index as u32,
+                slot,
+                root: RootType::Table,
+                dword,
+            })
+            .collect(),
+        title_memory: false,
+        tables: reads.to_vec(),
+    }
+}
+
+fn bound_table(
+    kind: DescriptorKind,
+    bindings: Vec<DescriptorTableEntryV3>,
+) -> DescriptorTableV3 {
+    DescriptorTableV3 {
+        set: 1,
+        base_register: 1,
+        kind,
+        bindings,
+    }
+}
+
+/// The vertex stage's constant table at root slot 1 must survive the fragment
+/// stage's later texture-table bind to the same slot.
+///
+/// The live shape: the banded text vertex program reads root slot 1 at entries
+/// 0, 3 and 4, and entry 3 is the 4x4 projection. A fragment-stage pipeline
+/// rebinds root slot 1 to its texture table. Before per-stage ownership the
+/// producer kept one table per `(slot, slot)` key, so the fragment table
+/// replaced the vertex table and entry 3 resolved to texture/registry data.
+///
+/// This test binds the two tables while their own stage is the slot's only
+/// reader, then binds the draw's two-stage layout. The staged graphics heap
+/// slices must carry a vertex-masked table with entry 3 still the projection
+/// block, and a separate fragment-masked texture table.
+///
+/// Forced-seam control: routing every bind through one global table (the
+/// base-revision behaviour) leaves only the last table, so the vertex-masked
+/// slice is absent and this test fails at the `expect`.
+#[test]
+fn a_fragment_table_cannot_replace_the_vertex_table_at_one_root_slot() {
+    use victory_shader::emit::ROOT_CBV_SPACE;
+
+    const VERTEX_BLOCK_ALLOC: u64 = 0xC81A;
+    const PROJECTION_ALLOC: u64 = 0xC81B;
+    const FRAGMENT_TEXTURE: u64 = 0xE232_0000;
+    const PROJECTION_OFFSET: u64 = 0x160;
+
+    let block = DescriptorTableEntryV3::Buffer(BufferBinding {
+        allocation_id: VERTEX_BLOCK_ALLOC,
+        generation: 1,
+        offset: BLOCK_OFFSET,
+        length: BLOCK_BYTES,
+    });
+    let projection = DescriptorTableEntryV3::Buffer(BufferBinding {
+        allocation_id: PROJECTION_ALLOC,
+        generation: 1,
+        offset: PROJECTION_OFFSET,
+        length: 0x40,
+    });
+    // Entries 0..3 cover the vertex's fixed reads; entry 3 is the projection.
+    let vertex_table = bound_table(
+        DescriptorKind::Cbv,
+        vec![block, block, block, projection],
+    );
+    let fragment_table = bound_table(
+        DescriptorKind::Srv,
+        vec![DescriptorTableEntryV3::Texture(FRAGMENT_TEXTURE)],
+    );
+
+    let vertex_stage = table_stage(UserDataStage::Vertex, &[(1, 0), (1, 24), (1, 32)]);
+    let fragment_stage = table_stage(UserDataStage::Fragment, &[(1, 0)]);
+
+    let mut producer = MetalProducer::new(0xC81, 1).expect("producer");
+
+    // The vertex stage is the slot's reader when its constant table binds.
+    producer.bind_stage_user_data(
+        RootSignatureStage::Graphics,
+        Arc::from(vec![vertex_stage.clone()]),
+    );
+    producer
+        .set_graphics_descriptor_table_at(vertex_table, ROOT_CBV_SPACE as u16)
+        .expect("the vertex table is a legal binding");
+    let _vertex_mask = producer.record_user_data_table(
+        RootSignatureStage::Graphics,
+        1,
+        0xF43F_340,
+        0,
+    );
+
+    // A fragment-stage pipeline later binds its texture table to the same root
+    // slot. It must not replace the vertex table.
+    producer.bind_stage_user_data(
+        RootSignatureStage::Graphics,
+        Arc::from(vec![fragment_stage.clone()]),
+    );
+    producer
+        .set_graphics_descriptor_table_at(fragment_table, ROOT_CBV_SPACE as u16)
+        .expect("the fragment table is a legal binding");
+    let _fragment_mask = producer.record_user_data_table(
+        RootSignatureStage::Graphics,
+        1,
+        0xF43F_360,
+        0,
+    );
+
+    // The draw's pipeline reads root slot 1 from both stages.
+    producer.bind_stage_user_data(
+        RootSignatureStage::Graphics,
+        Arc::from(vec![vertex_stage, fragment_stage]),
+    );
+
+    let slices = producer
+        .staged_graphics_tables()
+        .expect("the staged heap slices build");
+    let heap_set = TRANSLATED_HEAP_SET + 1;
+    let vertex = slices
+        .iter()
+        .find(|slice| {
+            slice.set == heap_set
+                && slice.base_register & 0x1f == UserDataStage::Vertex.mask()
+        })
+        .expect("the vertex stage keeps its own table at root slot 1");
+    assert_eq!(vertex.kind, DescriptorKind::Cbv);
+    assert_eq!(
+        vertex.base_register & !(0x1f | 0x8000),
+        translated_heap_register(0, 0),
+        "the vertex slice keeps the bind's first entry"
+    );
+    assert_eq!(vertex.bindings.len(), 4);
+    let DescriptorTableEntryV3::Buffer(entry3) = vertex.bindings[3] else {
+        panic!("the vertex entry 3 is a buffer binding: {vertex:?}");
+    };
+    assert_eq!(
+        entry3.offset, PROJECTION_OFFSET,
+        "the vertex CBV entry 3 survives the fragment table bind"
+    );
+    assert_eq!(entry3.allocation_id, PROJECTION_ALLOC);
+
+    let fragment = slices
+        .iter()
+        .find(|slice| {
+            slice.set == heap_set
+                && slice.base_register & 0x1f == UserDataStage::Fragment.mask()
+        })
+        .expect("the fragment stage keeps its own table at root slot 1");
+    assert_eq!(fragment.kind, DescriptorKind::Srv);
+    assert_eq!(
+        fragment.bindings,
+        vec![DescriptorTableEntryV3::Texture(FRAGMENT_TEXTURE)],
+        "the fragment slice carries its texture table, not the vertex table"
+    );
+
+    eprintln!(
+        "c81 per-stage verdict: case=two-stage slot=1 vertex_kind={:?} \
+         vertex_entry3={:#x}+{:#x} fragment_kind={:?} slices={}",
+        vertex.kind,
+        entry3.offset,
+        entry3.length,
+        fragment.kind,
+        slices.len(),
+    );
+}
+
+/// A single-stage title keeps the pre-Cycle-81 byte shape: one heap slice, the
+/// bound table's own entries, no per-stage split.
+#[test]
+fn a_single_stage_table_keeps_one_heap_slice() {
+    use victory_shader::emit::ROOT_CBV_SPACE;
+
+    let block = DescriptorTableEntryV3::Buffer(BufferBinding {
+        allocation_id: 0xC81A,
+        generation: 1,
+        offset: BLOCK_OFFSET,
+        length: BLOCK_BYTES,
+    });
+    let table = bound_table(DescriptorKind::Cbv, vec![block]);
+
+    let mut producer = MetalProducer::new(0xC82, 1).expect("producer");
+    producer.bind_stage_user_data(
+        RootSignatureStage::Graphics,
+        Arc::from(vec![table_stage(UserDataStage::Vertex, &[(1, 0)])]),
+    );
+    producer
+        .set_graphics_descriptor_table_at(table, ROOT_CBV_SPACE as u16)
+        .expect("table binds");
+    producer.record_user_data_table(RootSignatureStage::Graphics, 1, 0xF43F_340, 0);
+
+    let slices = producer
+        .staged_graphics_tables()
+        .expect("the staged heap slices build");
+    assert_eq!(slices.len(), 1, "one stage binds one heap slice");
+    assert_eq!(slices[0].set, TRANSLATED_HEAP_SET + 1);
+    assert_eq!(
+        slices[0].base_register & 0x1f,
+        UserDataStage::Vertex.mask(),
+        "the single stage owns the slice"
+    );
+    assert_eq!(slices[0].bindings.len(), 1);
 }

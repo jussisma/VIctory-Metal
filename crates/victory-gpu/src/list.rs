@@ -3448,7 +3448,15 @@ pub(crate) fn publish_translated_tables_locked(
     }
     let upload_slot = uploads;
     let heaps = list.producer().descriptor_heaps().copied();
-    for (root, index, handle) in requests {
+    let stage = match domain {
+        crate::native_metal::producer::RootSignatureStage::Graphics => 0,
+        crate::native_metal::producer::RootSignatureStage::Compute => 1,
+    };
+    for request in requests {
+        let root = request.root;
+        let index = request.index;
+        let handle = request.address;
+        let stage_mask = request.mask;
         let bound_heap = heaps
             .as_ref()
             .and_then(|heaps| bindings::heap_for_handle(heaps, handle));
@@ -3463,12 +3471,11 @@ pub(crate) fn publish_translated_tables_locked(
             // root table already bound for the slot is the one it names.
             if crate::descriptor::tagged(handle) {
                 let committed = read_descriptor_slot(bound, handle).slot;
-                let stage = match domain {
-                    crate::native_metal::producer::RootSignatureStage::Graphics => 0,
-                    crate::native_metal::producer::RootSignatureStage::Compute => 1,
-                };
+                // Resolve the entry against the table the *reading stage*
+                // bound, so a fragment stage's table cannot hide the vertex
+                // stage's constant block at the same root slot.
                 let reused = list
-                    .last_table_bind(stage, root)
+                    .last_table_bind(stage, root, stage_mask)
                     .and_then(|bind| bound_buffer_at(&bind.entries, bind.kind, handle));
                 match (committed, reused) {
                     (DescriptorSlot::Live(_, named), Some((kind, block)))
@@ -3483,14 +3490,9 @@ pub(crate) fn publish_translated_tables_locked(
                 // slot that decodes to a record whose target is guest memory
                 // wins; otherwise the buffer this root table already bound for
                 // the same first byte wins (the live per-draw block shape).
-                let mut reused = {
-                    let stage = match domain {
-                        crate::native_metal::producer::RootSignatureStage::Graphics => 0,
-                        crate::native_metal::producer::RootSignatureStage::Compute => 1,
-                    };
-                    list.last_table_bind(stage, root)
-                        .and_then(|bind| bound_buffer_at(&bind.entries, bind.kind, handle))
-                };
+                let mut reused = list
+                    .last_table_bind(stage, root, stage_mask)
+                    .and_then(|bind| bound_buffer_at(&bind.entries, bind.kind, handle));
                 let mut resolved = reach_named_table_entries(
                     bound_heap.as_ref().map(|(heap, _)| heap),
                     0,
@@ -3623,8 +3625,13 @@ pub(crate) fn publish_translated_tables_locked(
             }
             DescriptorSlot::Empty
             | DescriptorSlot::Unresolvable("a raw RDNA 2 buffer descriptor is empty") => {
-                list.producer_mut()
-                    .record_translated_table_entry(domain, root, index, None);
+                list.producer_mut().record_translated_table_entry(
+                    domain,
+                    root,
+                    index,
+                    stage_mask,
+                    None,
+                );
                 continue;
             }
             DescriptorSlot::Unresolvable(why) => {
@@ -3721,7 +3728,7 @@ pub(crate) fn publish_translated_tables_locked(
             flush_dirty_texture_uploads(list.producer_mut(), &texture_handles, upload_slot);
         }
         list.producer_mut()
-            .record_translated_table_entry(domain, root, index, Some(table));
+            .record_translated_table_entry(domain, root, index, stage_mask, Some(table));
         retain_on_list(this, &tokens);
     }
     list.producer_mut().note_translated_tables_published(domain);
