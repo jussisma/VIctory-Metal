@@ -227,8 +227,12 @@ pub(crate) struct TableRequest {
 /// (`translated_heap_index(slot, title_memory)`). It is never the title's GPU
 /// descriptor handle, so neither the guest heap's `gpu_base` nor a nonzero
 /// console descriptor base is subtracted here.
-fn translated_table_handle(slot: u8, title_memory: bool, sampler: bool) -> u32 {
-    victory_metal::wire_v3::translated_heap_index(slot, title_memory && !sampler)
+fn translated_table_handle(slot: u8, plane: u32, title_memory: bool, sampler: bool) -> u32 {
+    // The root slot alone is not a table's identity: each single-stage read
+    // set owns a plane after plane 0, so a fragment or compute table at the
+    // same `(slot, entry)` cannot overwrite the vertex table's cells.
+    (victory_metal::wire_v3::translated_heap_index(slot, title_memory && !sampler)
+        + plane * victory_metal::wire_v3::MAX_DESCRIPTOR_BINDINGS_V3 as u32)
         * if sampler { 16 } else { 32 }
 }
 
@@ -3105,12 +3109,99 @@ impl MetalProducer {
         }
     }
 
+    /// The stage mask a heap slice for `root` is emitted under in the
+    /// single-group path: every stage whose entry reads the slot as a table or
+    /// a root view (the union `staged_tables` writes to the base register).
+    fn translated_reader_mask(&self, domain: RootSignatureStage, root: u16) -> u16 {
+        use victory_shader::emit::{ROOT_SRV_VIEW, ROOT_UAV_VIEW};
+        let stages = match domain {
+            RootSignatureStage::Graphics => &self.graphics.stage_user_data,
+            RootSignatureStage::Compute => &self.compute.stage_user_data,
+        };
+        let Some(stages) = stages else {
+            return 0;
+        };
+        let mut mask = 0u16;
+        for stage in stages.iter() {
+            let stage_mask = stage.stage.mask();
+            let bound = self.root_for_stage(domain, root, stage_mask);
+            for entry in &stage.entries {
+                if u16::from(entry.slot) != root {
+                    continue;
+                }
+                let reads_table = matches!(
+                    (entry.root, bound),
+                    (RootType::Table, Some(UserDataRoot::Table { .. }))
+                );
+                let reads_view = matches!(
+                    (entry.root, bound),
+                    (RootType::Descriptor, Some(UserDataRoot::View(_)))
+                ) && matches!(entry.dword, ROOT_SRV_VIEW | ROOT_UAV_VIEW);
+                if reads_table || reads_view {
+                    mask |= stage_mask;
+                }
+            }
+        }
+        mask
+    }
+
+    /// The plane `staged_tables` places the table a stage reads at `root`.
+    ///
+    /// Mirrors the emit grouping exactly: a distinct per-stage table keeps its
+    /// own plane, while a shared multi-stage group (one generation serving
+    /// several stages) stays in plane 0 and every member reads that plane.
+    fn translated_emit_plane(
+        &self,
+        domain: RootSignatureStage,
+        root: u16,
+        stage_mask: u16,
+    ) -> u32 {
+        use victory_metal::wire_v3::translated_heap_plane;
+        let stages = match domain {
+            RootSignatureStage::Graphics => &self.graphics.stage_user_data,
+            RootSignatureStage::Compute => &self.compute.stage_user_data,
+        };
+        let Some(stages) = stages else {
+            return translated_heap_plane(stage_mask);
+        };
+        let mut groups: BTreeMap<u64, u16> = BTreeMap::new();
+        for stage in stages.iter() {
+            let mask = stage.stage.mask();
+            if !stage
+                .entries
+                .iter()
+                .any(|entry| u16::from(entry.slot) == root)
+            {
+                continue;
+            }
+            let Some(UserDataRoot::Table { .. }) = self.root_for_stage(domain, root, mask) else {
+                continue;
+            };
+            let Some((generation, _)) = self.select_stage_table(domain, root, mask) else {
+                continue;
+            };
+            *groups.entry(generation).or_insert(0) |= mask;
+        }
+        if groups.len() >= 2 {
+            return groups
+                .values()
+                .find(|mask| **mask & stage_mask != 0)
+                .map_or_else(
+                    || translated_heap_plane(stage_mask),
+                    |mask| translated_heap_plane(*mask),
+                );
+        }
+        let union = self.translated_reader_mask(domain, root);
+        translated_heap_plane(if union == 0 { stage_mask } else { union })
+    }
+
     fn staged_tables(
         &self,
         domain: RootSignatureStage,
     ) -> Result<Vec<DescriptorTableV3>, ProducerError> {
         use victory_metal::wire_v3::{
-            TRANSLATED_HEAP_RESET, TRANSLATED_HEAP_SET, translated_heap_register,
+            MAX_DESCRIPTOR_BINDINGS_V3, TRANSLATED_HEAP_RESET, TRANSLATED_HEAP_SET,
+            translated_heap_plane, translated_heap_register,
         };
         use victory_shader::emit::{ROOT_SRV_VIEW, ROOT_UAV_VIEW};
         let (stages, views, extra, entry_masks) = match domain {
@@ -3189,9 +3280,13 @@ impl MetalProducer {
                 // Emit the highest-priority reader last so the vertex stage's
                 // table (the lowest stage ordinal) is the base the heap keeps.
                 for (_, (group_mask, first_entry, mut table)) in groups.into_iter().rev() {
+                    let plane_cells = translated_heap_plane(group_mask)
+                        * MAX_DESCRIPTOR_BINDINGS_V3 as u32;
                     table.set = set;
-                    table.base_register =
-                        translated_heap_register(group_mask, first_entry) | TRANSLATED_HEAP_RESET;
+                    table.base_register = translated_heap_register(
+                        group_mask,
+                        first_entry + plane_cells as u16,
+                    ) | TRANSLATED_HEAP_RESET;
                     commands.push(table);
                 }
                 for (&(_, index), table) in extra.range((root, 0)..=(root, u16::MAX)) {
@@ -3200,9 +3295,14 @@ impl MetalProducer {
                             .get(&(root, index))
                             .copied()
                             .unwrap_or(mask);
+                        let plane_cells = translated_heap_plane(entry_mask)
+                            * MAX_DESCRIPTOR_BINDINGS_V3 as u32;
                         let mut table = table.clone();
                         table.set = set;
-                        table.base_register = translated_heap_register(entry_mask, index);
+                        table.base_register = translated_heap_register(
+                            entry_mask,
+                            index + plane_cells as u16,
+                        );
                         commands.push(table);
                     }
                 }
@@ -3220,10 +3320,14 @@ impl MetalProducer {
                         .table_for_stage(domain, root, mask)
                         .or_else(|| self.global_table(domain, root));
                     if let Some(table) = table {
+                        let plane_cells =
+                            translated_heap_plane(mask) * MAX_DESCRIPTOR_BINDINGS_V3 as u32;
                         let mut table = table.clone();
                         table.set = set;
-                        table.base_register =
-                            translated_heap_register(mask, first_entry) | TRANSLATED_HEAP_RESET;
+                        table.base_register = translated_heap_register(
+                            mask,
+                            first_entry + plane_cells as u16,
+                        ) | TRANSLATED_HEAP_RESET;
                         commands.push(table);
                     }
                     for (&(_, index), table) in extra.range((root, 0)..=(root, u16::MAX)) {
@@ -3232,9 +3336,14 @@ impl MetalProducer {
                                 .get(&(root, index))
                                 .copied()
                                 .unwrap_or(mask);
+                            let plane_cells = translated_heap_plane(entry_mask)
+                                * MAX_DESCRIPTOR_BINDINGS_V3 as u32;
                             let mut table = table.clone();
                             table.set = set;
-                            table.base_register = translated_heap_register(entry_mask, index);
+                            table.base_register = translated_heap_register(
+                                entry_mask,
+                                index + plane_cells as u16,
+                            );
                             commands.push(table);
                         }
                     }
@@ -3252,9 +3361,12 @@ impl MetalProducer {
                     // refused at encode instead of binding this one view.
                     let (offset, length, _) = translated_view_slice(view)
                         .map_err(translated_view_range_refusal)?;
+                    let plane_cells =
+                        translated_heap_plane(mask) * MAX_DESCRIPTOR_BINDINGS_V3 as u32;
                     commands.push(DescriptorTableV3 {
                         set,
-                        base_register: translated_heap_register(mask, 0) | TRANSLATED_HEAP_RESET,
+                        base_register: translated_heap_register(mask, plane_cells as u16)
+                            | TRANSLATED_HEAP_RESET,
                         kind: if write {
                             DescriptorKind::Uav
                         } else {
@@ -3367,13 +3479,29 @@ impl MetalProducer {
                     (RootType::Descriptor, Some(UserDataRoot::View(_)))
                         if matches!(entry.dword, ROOT_SRV_VIEW | ROOT_UAV_VIEW) =>
                     {
+                        // A root view's slice is emitted under the slot's whole
+                        // reader mask, so its plane is that mask's plane.
+                        let readers = self.translated_reader_mask(domain, slot);
+                        let plane = victory_metal::wire_v3::translated_heap_plane(if readers == 0 {
+                            stage_mask
+                        } else {
+                            readers
+                        });
                         translated_heap_index(entry.slot, stage.title_memory)
+                            + plane * victory_metal::wire_v3::MAX_DESCRIPTOR_BINDINGS_V3 as u32
                     }
                     (RootType::Table, Some(UserDataRoot::Table { .. })) => {
                         self.table_for_stage(domain, slot, stage_mask)
                             .map_or(0, |table| {
                                 let sampler = table.kind == DescriptorKind::Sampler;
-                                translated_table_handle(entry.slot, stage.title_memory, sampler)
+                                let plane =
+                                    self.translated_emit_plane(domain, slot, stage_mask);
+                                translated_table_handle(
+                                    entry.slot,
+                                    plane,
+                                    stage.title_memory,
+                                    sampler,
+                                )
                             })
                     }
                     _ => 0,
@@ -12257,22 +12385,49 @@ mod tests {
             let index = translated_heap_index(slot, false);
             assert_eq!(
                 index,
-                (u32::from(slot) + 1) * MAX_DESCRIPTOR_BINDINGS_V3 as u32,
-                "the translated run for root slot {slot} starts after the reserved prefix"
+                MAX_DESCRIPTOR_BINDINGS_V3 as u32
+                    + u32::from(slot)
+                        * MAX_DESCRIPTOR_BINDINGS_V3 as u32
+                        * victory_metal::wire_v3::TRANSLATED_HEAP_PLANES,
+                "root slot {slot} reserves one plane run per stage bit after plane 0"
             );
-            let value = translated_table_handle(slot, false, false);
+            let value = translated_table_handle(slot, 0, false, false);
             assert_eq!(value, index * 32, "views are 32-byte descriptors");
             assert_eq!(value >> 5, index, "the shader recovers the index with >> 5");
-            let sampler = translated_table_handle(slot, false, true);
+            let sampler = translated_table_handle(slot, 0, false, true);
             assert_eq!(sampler >> 4, translated_heap_index(slot, false));
         }
 
         // The live pipeline's root constant is 0x400. It is the host's own
-        // offset for root slot 0 (index 32), not a title GPU handle:
-        // 0x400 >> 5 == 32, and the host places root slot 0 at index 32.
+        // offset for root slot 0 plane 0 (index 32), not a title GPU handle:
+        // 0x400 >> 5 == 32, and the host places root slot 0 plane 0 at index 32.
         assert_eq!(translated_heap_index(0, false), 32);
-        assert_eq!(translated_table_handle(0, false, false), 0x400);
-        assert_eq!(translated_table_handle(0, false, false) >> 5, 32);
+        assert_eq!(translated_table_handle(0, 0, false, false), 0x400);
+        assert_eq!(translated_table_handle(0, 0, false, false) >> 5, 32);
+
+        // Cycle 82: a distinct compute table at the same root slot points one
+        // plane (four stage bits) after the vertex table, so the two cannot
+        // overwrite each other's heap cells.
+        use victory_metal::wire_v3::{UserDataStage, translated_heap_plane};
+        assert_eq!(translated_heap_plane(UserDataStage::Vertex.mask()), 0);
+        assert_eq!(translated_heap_plane(UserDataStage::Fragment.mask()), 1);
+        assert_eq!(translated_heap_plane(UserDataStage::Compute.mask()), 4);
+        assert_eq!(
+            translated_heap_plane(
+                UserDataStage::Vertex.mask() | UserDataStage::Fragment.mask()
+            ),
+            0,
+            "a shared multi-stage group stays in plane 0"
+        );
+        assert_eq!(
+            translated_table_handle(0, 4, false, false),
+            (32 + 4 * MAX_DESCRIPTOR_BINDINGS_V3 as u32) * 32,
+            "the compute table's user-data dword names its own plane"
+        );
+        assert_ne!(
+            translated_table_handle(0, 4, false, false),
+            translated_table_handle(0, 0, false, false)
+        );
 
         // Re-basing it to the reserved prefix (index 0) would be a different
         // run: root slot 0 does not live there.
