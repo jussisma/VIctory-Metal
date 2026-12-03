@@ -80,9 +80,14 @@ pub enum Bucket {
     /// Cycle 73B: the nested part of a submission hold spent waiting for an
     /// in-flight slot to free (GPU backpressure) before commit.
     Backpressure,
+    /// Cycle 78: the post-lock commit/backpressure wait of one v3 submission,
+    /// from the released state lock through `commit` (and, for a traced
+    /// submission, its own `waitUntilCompleted`). Before C78 this time was
+    /// folded into `submit_hold` because the commit ran under the state lock.
+    CommitWait,
 }
 
-const BUCKETS: usize = 22;
+const BUCKETS: usize = 23;
 
 /// Number of buckets in a per-request breakdown (`[u64; BUCKET_COUNT]`).
 pub const BUCKET_COUNT: usize = BUCKETS;
@@ -115,6 +120,7 @@ const NAMES: [&str; BUCKETS] = [
     "residency",
     "encode",
     "backpressure",
+    "commit_wait",
 ];
 
 static TOTAL_US: [AtomicU64; BUCKETS] = [const { AtomicU64::new(0) }; BUCKETS];
@@ -439,13 +445,14 @@ mod tests {
         // index (and the log line's field order) is unchanged. Cycle 73
         // appends `registry` after it for the state-lock hold attribution.
         // Cycle 73B appends the state-lock hold terms after `registry`, again
-        // leaving every earlier index unchanged.
-        assert_eq!(BUCKET_COUNT, 22);
+        // leaving every earlier index unchanged. Cycle 78 appends `commit_wait`.
+        assert_eq!(BUCKET_COUNT, 23);
         assert_eq!(bucket_name(index(Bucket::Reply)), "reply");
         assert_eq!(bucket_name(index(Bucket::Register)), "register");
         assert_eq!(bucket_name(index(Bucket::Registry)), "registry");
-        assert_eq!(index(Bucket::Register), BUCKET_COUNT - 7);
-        assert_eq!(index(Bucket::Registry), BUCKET_COUNT - 6);
+        assert_eq!(index(Bucket::Register), BUCKET_COUNT - 8);
+        assert_eq!(index(Bucket::Registry), BUCKET_COUNT - 7);
+        assert_eq!(bucket_name(index(Bucket::CommitWait)), "commit_wait");
         assert_eq!(bucket_name(index(Bucket::RegisterHold)), "register_hold");
         assert_eq!(bucket_name(index(Bucket::SubmitHold)), "submit_hold");
         assert_eq!(bucket_name(index(Bucket::Residency)), "residency");

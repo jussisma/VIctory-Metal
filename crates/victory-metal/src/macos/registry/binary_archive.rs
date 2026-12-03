@@ -108,10 +108,48 @@ pub(super) fn compile(
     key: Key,
     error: &mut Id,
 ) -> Result<Id, CompileRefusal> {
+    if let Some(delay) = test_compile_delay() {
+        run_test_compile_delay(delay);
+    }
     if let Some(Some(archive)) = ARCHIVE.get() {
         return archive.compile(device, descriptor, kind, key, error);
     }
     create_pipeline(device, descriptor, kind, 0, error, None)
+}
+
+/// Test-only compile delay, armed only when the environment names it.
+///
+/// C78 uses it to make a pipeline creation deterministically long so a GPU test
+/// can prove a submission or registration never waits on the device state lock
+/// for a compile. Production never sets the variable, so the hook is inert.
+fn test_compile_delay() -> Option<std::time::Duration> {
+    std::env::var("VICTORY_METAL_TEST_COMPILE_DELAY_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|value| *value > 0)
+        .map(std::time::Duration::from_millis)
+}
+
+static TEST_COMPILE_ENTERED: AtomicUsize = AtomicUsize::new(0);
+static TEST_COMPILE_ACTIVE: AtomicUsize = AtomicUsize::new(0);
+
+fn run_test_compile_delay(delay: std::time::Duration) {
+    TEST_COMPILE_ENTERED.fetch_add(1, Ordering::Relaxed);
+    TEST_COMPILE_ACTIVE.fetch_add(1, Ordering::Relaxed);
+    std::thread::sleep(delay);
+    TEST_COMPILE_ACTIVE.fetch_sub(1, Ordering::Relaxed);
+}
+
+/// `(entered, active)` observations of the C78 test-only compile delay.
+///
+/// `entered` counts every creation that took the delay, `active` how many are
+/// inside it right now. Both are zero unless `VICTORY_METAL_TEST_COMPILE_DELAY_MS`
+/// was set before the first compile.
+pub fn compile_test_hook_stats() -> (usize, usize) {
+    (
+        TEST_COMPILE_ENTERED.load(Ordering::Relaxed),
+        TEST_COMPILE_ACTIVE.load(Ordering::Relaxed),
+    )
 }
 
 // The SDK's MTLPipelineOptionFailOnBinaryArchiveMiss lets a successful
