@@ -1297,6 +1297,8 @@ pub(crate) fn copy_buffer_to_texture(
 pub(crate) struct RegionLayout {
     /// Exact bytes one copied row occupies, without any pitch padding.
     pub(crate) row_bytes: usize,
+    /// Number of buffer rows, one per block row for compressed formats.
+    pub(crate) rows: usize,
     /// Byte alignment one row pitch and source offset must respect: one texel
     /// for an uncompressed format, one 4x4 block for a BC format.
     pub(crate) alignment: usize,
@@ -1330,6 +1332,7 @@ pub(crate) fn region_layout(
             .ok_or(MetalError::InvalidArg("texture row size overflows usize"))?;
         return Ok(RegionLayout {
             row_bytes,
+            rows: size[1],
             alignment,
         });
     }
@@ -1348,6 +1351,7 @@ pub(crate) fn region_layout(
         .ok_or(MetalError::InvalidArg("texture row size overflows usize"))?;
     Ok(RegionLayout {
         row_bytes,
+        rows: size[1] / 4,
         alignment: block_bytes,
     })
 }
@@ -1387,15 +1391,8 @@ fn upload_layout(
             "texture upload row pitch is not aligned to one texel or block",
         ));
     }
-    // A block-compressed copy has one buffer row per 4x4 block row, so an
-    // 8-texel-tall BC box is two buffer rows, not eight.
-    let rows = if format.is_block_compressed() {
-        size[1] / 4
-    } else {
-        size[1]
-    };
     let needed = bytes_per_row
-        .checked_mul(rows - 1)
+        .checked_mul(layout.rows - 1)
         .and_then(|pitched_rows| pitched_rows.checked_add(layout.row_bytes))
         .ok_or(MetalError::InvalidArg(
             "texture upload byte range overflows",

@@ -497,3 +497,67 @@ fn a_readback_into_a_non_share_backed_destination_is_refused_and_writes_nothing(
 fn the_test_format_matches_the_guest_code() {
     assert_eq!(R16_UINT_DXGI, 57);
 }
+
+#[test]
+fn a_compressed_readback_fits_two_pitched_block_rows_at_the_end_of_a_buffer() {
+    const EXTENT: [u32; 3] = [8, 8, 1];
+    const PITCH: usize = 32;
+    const ROW_BYTES: usize = 16;
+    const OFFSET: usize = PAGE - PITCH - ROW_BYTES;
+    const SENTINEL: u8 = 0xCC;
+
+    let mut destination = HostPage::zeroed(PAGE);
+    destination.write(OFFSET - 1, &[SENTINEL; 1 + PITCH + ROW_BYTES]);
+    let transport = DirectMetalTransport::new().expect("Metal device for block-copy proof");
+    // SAFETY: the aligned destination page outlives the transport and GPU work.
+    let destination_id =
+        unsafe { transport.register_zerocopy(destination.raw(), PAGE) }.expect("destination page");
+    let desc = TextureDesc {
+        format: TextureFormat::Bc1Rgba,
+        ..r16(EXTENT[0], EXTENT[1])
+    };
+    transport
+        .register_registry_texture(TEXTURE_HANDLE, desc)
+        .expect("BC1 texture");
+    let input: [u8; ROW_BYTES * 2] = std::array::from_fn(|i| (i * 7 + 11) as u8);
+    transport
+        .upload_registry_texture_region(
+            TEXTURE_HANDLE,
+            TextureSubresource::single(0, 0),
+            &input,
+            ROW_BYTES,
+            [0; 3],
+            EXTENT,
+        )
+        .expect("upload two known BC1 block rows");
+    let status = submit(
+        &transport,
+        1,
+        vec![CommandV3::CopyTextureToBuffer(CopyTextureToBuffer {
+            source_allocation_id: TEXTURE_HANDLE,
+            source_generation: GENERATION,
+            destination_allocation_id: DESTINATION_HANDLE,
+            destination_generation: GENERATION,
+            offset: OFFSET as u64,
+            bytes_per_row: PITCH as u32,
+            bytes_per_image: 0,
+            extent: EXTENT,
+            mip_level: 0,
+            slice: 0,
+            origin: [0; 3],
+        })],
+        &[(DESTINATION_HANDLE, destination_id)],
+        &[(TEXTURE_HANDLE, VmBufferId(TEXTURE_HANDLE))],
+    );
+    assert_eq!(status, ReplyStatus::Ok);
+    wait(&transport);
+
+    let bytes = destination.bytes();
+    assert_eq!(bytes[OFFSET - 1], SENTINEL);
+    assert_eq!(&bytes[OFFSET..OFFSET + ROW_BYTES], &input[..ROW_BYTES]);
+    assert_eq!(
+        &bytes[OFFSET + ROW_BYTES..OFFSET + PITCH],
+        &[SENTINEL; PITCH - ROW_BYTES],
+    );
+    assert_eq!(&bytes[OFFSET + PITCH..], &input[ROW_BYTES..]);
+}

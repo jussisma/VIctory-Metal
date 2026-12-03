@@ -21136,7 +21136,7 @@ fn prepare_blit_segment(
                     ],
                 )?;
                 let row_bytes = layout.row_bytes as u64;
-                let rows = u64::from(copy.extent[1]);
+                let rows = layout.rows as u64;
                 let bytes_per_row = u64::from(copy.bytes_per_row);
                 if bytes_per_row < row_bytes {
                     return Err(MetalError::InvalidArg(
