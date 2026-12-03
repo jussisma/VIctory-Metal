@@ -463,6 +463,391 @@ pub fn upload_guest_texture_range<S: WireV3Sink + ?Sized>(
     submit_resolved_upload(sink, &range, request)
 }
 
+/// One validated texture -> buffer readback.
+///
+/// `destination_offset` is the in-footprint byte offset of the first row, so a
+/// caller that names the footprint's own base as the share window adds only
+/// this value. `needed` is the exact byte span from the footprint start through
+/// the final copied row: a destination buffer shorter than that cannot hold the
+/// readback and is refused, never truncated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TextureReadbackPlan {
+    /// In-footprint byte offset of the first destination row.
+    pub destination_offset: u64,
+    /// Exact bytes the footprint's copied rows span, from its start.
+    pub needed: u64,
+    /// Destination row pitch in bytes.
+    pub bytes_per_row: u32,
+    /// Source box origin in texels.
+    pub source_origin: [u32; 3],
+    /// Copied box size in texels.
+    pub extent: [u32; 3],
+}
+
+/// Validates one texture -> buffer readback against the live source extent and
+/// the title's destination footprint.
+///
+/// D3D12 semantics: a null source box is the whole source subresource and a
+/// present box is `[left, top, front, right, bottom, back]` **inside** that
+/// subresource. `destination_origin` is the destination footprint texel the box
+/// starts at. The destination pitch must be at least one source row and a
+/// multiple of the format's texel (or block) size, and the box must fit both
+/// the source subresource and the destination footprint. Every refusal is a
+/// fixed name; nothing is rounded, truncated or zero-filled.
+pub fn plan_texture_readback(
+    source_extent: [u32; 3],
+    source_format: u32,
+    footprint_format: u32,
+    footprint_width: u32,
+    footprint_height: u32,
+    row_pitch: u32,
+    footprint_offset: u64,
+    destination_len: u64,
+    destination_origin: [u32; 3],
+    source_box: Option<[u32; 6]>,
+) -> Result<TextureReadbackPlan, &'static str> {
+    let footprint = crate::resource::PlacedFootprint {
+        offset: 0,
+        format: footprint_format,
+        width: footprint_width,
+        height: footprint_height,
+        depth: 1,
+        row_pitch,
+    };
+    if footprint.format != source_format {
+        return Err("CopyTextureRegion: a readback footprint format differs from its source");
+    }
+    if footprint.row_pitch == 0 || footprint.width == 0 || footprint.height == 0 {
+        return Err("CopyTextureRegion: an empty readback footprint");
+    }
+    let (source_origin, extent) = decode_texture_box(source_extent, source_box)?;
+    // One array slice (or one 3D image) per readback, matching the host blit.
+    if extent[2] != 1 {
+        return Err("CopyTextureRegion: a readback of more than one depth slice");
+    }
+    if destination_origin[2] != 0 {
+        return Err("CopyTextureRegion: a readback destination starts on a depth slice");
+    }
+    for (start, size, limit) in [
+        (
+            destination_origin[0],
+            extent[0],
+            footprint.width,
+        ),
+        (
+            destination_origin[1],
+            extent[1],
+            footprint.height,
+        ),
+    ] {
+        if start.checked_add(size).is_none_or(|end| end > limit) {
+            return Err("CopyTextureRegion: the readback box leaves its destination footprint");
+        }
+    }
+    let (element, block) = crate::resource::element(footprint.format)
+        .ok_or("CopyTextureRegion: a readback footprint format has no texel size")?;
+    let row_blocks = u64::from(extent[0]).div_ceil(block);
+    let row_bytes = row_blocks
+        .checked_mul(element)
+        .ok_or("CopyTextureRegion: the readback row overflows")?;
+    let pitch = u64::from(footprint.row_pitch);
+    if pitch < row_bytes {
+        return Err("CopyTextureRegion: the readback row pitch is smaller than one row");
+    }
+    if !pitch.is_multiple_of(element) {
+        return Err("CopyTextureRegion: the readback row pitch is misaligned for its format");
+    }
+    // `rows` yields the exact first-row offset (which includes the X origin's
+    // texel bytes) and the last row's extent, so a pitched copy from that
+    // offset reads only bytes the footprint owns.
+    let rows = footprint
+        .rows([destination_origin[0], destination_origin[1], 0], extent)
+        .ok_or("CopyTextureRegion: the readback box leaves its destination footprint")?;
+    let first = rows
+        .first()
+        .copied()
+        .ok_or("CopyTextureRegion: an empty readback box")?;
+    let last = rows
+        .last()
+        .copied()
+        .ok_or("CopyTextureRegion: an empty readback box")?;
+    let needed = last
+        .0
+        .checked_add(last.1)
+        .ok_or("CopyTextureRegion: the readback range overflows")?;
+    if footprint_offset
+        .checked_add(needed)
+        .is_none_or(|end| end > destination_len)
+    {
+        return Err("CopyTextureRegion: the readback footprint is outside its buffer");
+    }
+    Ok(TextureReadbackPlan {
+        destination_offset: first.0,
+        needed,
+        bytes_per_row: footprint.row_pitch,
+        source_origin,
+        extent,
+    })
+}
+
+/// One validated texture -> texture region copy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TextureRegionBox {
+    /// Source box origin inside the source subresource.
+    pub source_origin: [u32; 3],
+    /// Destination box origin inside the destination subresource.
+    pub destination_origin: [u32; 3],
+    /// Copied box size in texels.
+    pub size: [u32; 3],
+}
+
+/// Decodes a `CopyTextureRegion` source box against the source subresource.
+///
+/// A null box is the whole source subresource. A present box is
+/// `[left, top, front, right, bottom, back]` **inside** that subresource, so
+/// the source origin is the box's left/top/front and the size is its extent.
+/// Conflating the destination offset with the source origin (the pre-Cycle-74
+/// shape) silently read the wrong texels and refused valid boxes whose
+/// destination X/Y was nonzero, because it checked `dest.x + size` against the
+/// *source* extent instead of the box's own `right`.
+pub fn decode_texture_box(
+    source_extent: [u32; 3],
+    source_box: Option<[u32; 6]>,
+) -> Result<([u32; 3], [u32; 3]), &'static str> {
+    let (origin, size) = match source_box {
+        Some([left, top, front, right, bottom, back]) => {
+            let (Some(width), Some(height), Some(depth)) = (
+                right.checked_sub(left),
+                bottom.checked_sub(top),
+                back.checked_sub(front),
+            ) else {
+                return Err("CopyTextureRegion: an inverted source box");
+            };
+            ([left, top, front], [width, height, depth])
+        }
+        None => ([0, 0, 0], source_extent),
+    };
+    if size.contains(&0) {
+        return Err("CopyTextureRegion: an empty source box");
+    }
+    for (start, extent, limit) in [
+        (origin[0], size[0], source_extent[0]),
+        (origin[1], size[1], source_extent[1]),
+        (origin[2], size[2], source_extent[2]),
+    ] {
+        if start.checked_add(extent).is_none_or(|end| end > limit) {
+            return Err("CopyTextureRegion: source box outside its subresource");
+        }
+    }
+    Ok((origin, size))
+}
+
+/// Plans one texture -> texture region copy: the source box against its own
+/// subresource, the destination origin against the destination subresource.
+pub fn plan_texture_region_box(
+    source_extent: [u32; 3],
+    destination_extent: [u32; 3],
+    destination_origin: [u32; 3],
+    source_box: Option<[u32; 6]>,
+) -> Result<TextureRegionBox, &'static str> {
+    let (source_origin, size) = decode_texture_box(source_extent, source_box)?;
+    for (start, extent, limit) in [
+        (destination_origin[0], size[0], destination_extent[0]),
+        (destination_origin[1], size[1], destination_extent[1]),
+        (destination_origin[2], size[2], destination_extent[2]),
+    ] {
+        if start.checked_add(extent).is_none_or(|end| end > limit) {
+            return Err("CopyTextureRegion: destination box outside its subresource");
+        }
+    }
+    Ok(TextureRegionBox {
+        source_origin,
+        destination_origin,
+        size,
+    })
+}
+
+/// Exact bytes one footprint spans, as a `usize` length for a staging ring.
+pub(crate) fn upload_ring_len(
+    footprint: &crate::resource::PlacedFootprint,
+) -> Result<usize, &'static str> {
+    upload_ring_len_fields(
+        footprint.format,
+        footprint.width,
+        footprint.height,
+        footprint.depth,
+        footprint.row_pitch,
+    )
+}
+
+/// [`upload_ring_len`] for a caller that has only the footprint's fields (a
+/// test or an encoder that already decoded them).
+pub fn upload_ring_len_fields(
+    format: u32,
+    width: u32,
+    height: u32,
+    depth: u32,
+    row_pitch: u32,
+) -> Result<usize, &'static str> {
+    let footprint = crate::resource::PlacedFootprint {
+        offset: 0,
+        format,
+        width,
+        height,
+        depth,
+        row_pitch,
+    };
+    let bytes = footprint
+        .bytes()
+        .ok_or("CopyTextureRegion: an upload footprint's format")?;
+    usize::try_from(bytes).map_err(|_| "CopyTextureRegion: the upload footprint exceeds usize")
+}
+
+/// Copies exactly `ring.len()` source bytes into the ring, never zero-filling
+/// and never reading past the source.
+///
+/// This is the whole fallback copy: the ring is sized to the footprint's exact
+/// `needed` bytes, so the destination pitches and row layout are unchanged and
+/// a short source is a named refusal instead of a partly-copied ring.
+pub fn stage_upload_ring(ring: &mut [u8], source: &[u8]) -> Result<(), &'static str> {
+    if source.len() < ring.len() {
+        return Err("CopyTextureRegion: the upload source is shorter than its footprint");
+    }
+    ring.copy_from_slice(&source[..ring.len()]);
+    Ok(())
+}
+
+/// Why a guest upload could not be staged into a share-backed ring.
+#[derive(Debug)]
+pub enum UploadStagingError {
+    /// No share directory is configured, so no host-visible file can be made.
+    NoShareDirectory,
+    /// The share directory could not be scanned or opened.
+    Directory(String),
+    /// A share file could not be created.
+    Create(String),
+    /// The staged bytes could not be written or the file could not be sized.
+    Write(String),
+    /// An empty footprint is not an upload.
+    Empty,
+    /// The host refused the new allocation registration.
+    Registration(BufferRegistrationError),
+}
+
+impl std::fmt::Display for UploadStagingError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoShareDirectory => {
+                write!(f, "no VICTORY_METAL_SHARE_DIR for the upload ring")
+            }
+            Self::Directory(error) | Self::Create(error) | Self::Write(error) => {
+                write!(f, "{error}")
+            }
+            Self::Empty => write!(f, "an empty upload footprint is not an upload"),
+            Self::Registration(error) => write!(f, "{error}"),
+        }
+    }
+}
+
+impl std::error::Error for UploadStagingError {}
+
+impl UploadStagingError {
+    /// The fixed census/refusal name this staging failure is counted under.
+    pub(crate) fn refusal(&self) -> &'static str {
+        match self {
+            Self::NoShareDirectory => "the upload ring has no share directory",
+            Self::Directory(_) => "the upload ring's share directory could not be scanned",
+            Self::Create(_) => "the upload ring's share file could not be created",
+            Self::Write(_) => "the upload ring's share file could not be written",
+            Self::Empty => "an empty upload footprint is not an upload",
+            Self::Registration(_) => "the upload ring allocation was refused by the host",
+        }
+    }
+}
+
+/// Creates a share-backed allocation holding exactly `bytes` and registers it
+/// with the live host session, returning the in-allocation range it names.
+///
+/// The guest's committed staging memory has no host-visible share backing, so
+/// the direct range registration cannot name it. This is the fallback transport
+/// for exactly that class: the bytes are written once into a fresh share file
+/// (the same mechanism the launcher's own allocations use), the file is
+/// registered through the existing kind 2 path, and the wire copy then names
+/// that allocation. The allocation id is the next free share id, so the id
+/// ordering the host enforces is preserved and the share provider's own
+/// `create_new` file naming skips it rather than colliding with it.
+///
+/// Each call creates a distinct allocation: a ring cannot be rewritten until
+/// the GPU completion of the submission that reads it, and the guest has no
+/// per-allocation release frame, so reuse would risk a torn upload. The cost is
+/// one small share file per fallback upload, the class the boot measured at
+/// most a few per world load.
+#[cfg(windows)]
+pub fn stage_share_backed_upload(bytes: &[u8]) -> Result<GuestRange, UploadStagingError> {
+    if bytes.is_empty() {
+        return Err(UploadStagingError::Empty);
+    }
+    let shares = crate::native_metal::pso::shares_up_to(u64::MAX)
+        .map_err(UploadStagingError::Directory)?;
+    let mut next = shares
+        .iter()
+        .map(|(id, _)| *id)
+        .max()
+        .unwrap_or(0)
+        .checked_add(1)
+        .ok_or_else(|| UploadStagingError::Create("the share id space is exhausted".to_string()))?;
+    // The share provider increments its own counter and skips an existing
+    // name, so claiming the next free id here cannot steal a later section.
+    for _ in 0..64 {
+        let path = crate::native_metal::pso::allocation_path(next)
+            .ok_or(UploadStagingError::NoShareDirectory)?;
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(mut file) => {
+                use std::io::Write;
+                let written = file
+                    .write_all(bytes)
+                    .and_then(|()| file.flush())
+                    .and_then(|()| file.set_len(bytes.len() as u64));
+                if let Err(error) = written {
+                    drop(file);
+                    let _ = std::fs::remove_file(&path);
+                    return Err(UploadStagingError::Write(format!(
+                        "{}: {error}",
+                        path.display()
+                    )));
+                }
+                drop(file);
+                crate::native_metal::queue::register_allocation_entry(next)
+                    .map_err(UploadStagingError::Registration)?;
+                return Ok(GuestRange {
+                    allocation_id: next,
+                    generation: 1,
+                    byte_offset: 0,
+                    size: bytes.len() as u64,
+                });
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                next = next.checked_add(1).ok_or_else(|| {
+                    UploadStagingError::Create("the share id space is exhausted".to_string())
+                })?;
+            }
+            Err(error) => {
+                return Err(UploadStagingError::Create(format!(
+                    "{}: {error}",
+                    path.display()
+                )));
+            }
+        }
+    }
+    Err(UploadStagingError::Create(
+        "no free share file name after 64 attempts".to_string(),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -679,5 +1064,129 @@ mod tests {
         let no_resolver =
             GuestTextureUploadError::Registration(Registration::NoResolver);
         assert_eq!(no_resolver.refusal(), Reason::NoResolver);
+    }
+
+    fn r16_footprint() -> crate::resource::PlacedFootprint {
+        crate::resource::PlacedFootprint {
+            offset: 0x100,
+            format: 57, // DXGI_FORMAT_R16_UINT, two bytes per texel.
+            width: 4,
+            height: 2,
+            depth: 1,
+            row_pitch: 16,
+        }
+    }
+
+    #[test]
+    fn a_boxed_source_reads_from_the_box_and_keeps_the_destination_offset() {
+        // A 2x1 box at (1,1) copied to destination (3,0): the source origin is
+        // the box's own left/top, never the destination offset.
+        let plan = plan_texture_region_box(
+            [8, 4, 1],
+            [8, 4, 1],
+            [3, 0, 0],
+            Some([1, 1, 0, 3, 2, 1]),
+        )
+        .expect("a box inside both subresources");
+        assert_eq!(plan.source_origin, [1, 1, 0]);
+        assert_eq!(plan.destination_origin, [3, 0, 0]);
+        assert_eq!(plan.size, [2, 1, 1]);
+    }
+
+    #[test]
+    fn a_null_box_is_the_whole_source_and_must_fit_the_destination() {
+        let plan = plan_texture_region_box([8, 4, 1], [8, 4, 1], [0, 0, 0], None)
+            .expect("the whole source fits an equal destination");
+        assert_eq!(plan.source_origin, [0, 0, 0]);
+        assert_eq!(plan.size, [8, 4, 1]);
+
+        assert_eq!(
+            plan_texture_region_box([8, 4, 1], [8, 4, 1], [1, 0, 0], None)
+                .expect_err("a whole-source copy at X=1 does not fit"),
+            "CopyTextureRegion: destination box outside its subresource"
+        );
+    }
+
+    #[test]
+    fn a_box_that_leaves_the_source_is_refused_by_its_own_right_edge() {
+        // The pre-Cycle-74 check compared `dest.x + size` with the source
+        // extent. The box's right edge is what decides it.
+        assert_eq!(
+            plan_texture_region_box([8, 4, 1], [8, 4, 1], [0, 0, 0], Some([0, 0, 0, 9, 4, 1]))
+                .expect_err("right beyond the source"),
+            "CopyTextureRegion: source box outside its subresource"
+        );
+        assert!(
+            plan_texture_region_box([8, 4, 1], [8, 4, 1], [4, 0, 0], Some([0, 0, 0, 4, 4, 1]))
+                .is_ok(),
+            "a valid box copied to a nonzero destination is not a source overflow"
+        );
+    }
+
+    #[test]
+    fn a_readback_names_its_exact_bytes() {
+        let plan = plan_texture_readback([4, 2, 1], 57, 57, 4, 2, 16, 0, 24, [0, 0, 0], None)
+            .expect("a 4x2 R16 readback");
+        assert_eq!(plan.bytes_per_row, 16);
+        assert_eq!(plan.destination_offset, 0);
+        // One 16-byte row plus the last row's 8 bytes: 24, not 32.
+        assert_eq!(plan.needed, 24);
+        assert_eq!(plan.source_origin, [0, 0, 0]);
+        assert_eq!(plan.extent, [4, 2, 1]);
+    }
+
+    #[test]
+    fn a_readback_into_a_short_destination_is_refused() {
+        assert_eq!(
+            // A 24-byte footprint at offset 8 needs 32 bytes; 31 is short.
+            plan_texture_readback([4, 2, 1], 57, 57, 4, 2, 16, 8, 31, [0, 0, 0], None)
+                .expect_err("a short destination cannot hold the readback"),
+            "CopyTextureRegion: the readback footprint is outside its buffer"
+        );
+        assert!(
+            plan_texture_readback([4, 2, 1], 57, 57, 4, 2, 16, 8, 32, [0, 0, 0], None).is_ok(),
+            "exactly enough bytes is a legal readback"
+        );
+    }
+
+    #[test]
+    fn a_readback_rejects_a_misaligned_pitch_and_a_foreign_format() {
+        assert_eq!(
+            plan_texture_readback([4, 2, 1], 57, 57, 4, 2, 17, 0, 64, [0, 0, 0], None)
+                .expect_err("an R16 pitch must be a multiple of two"),
+            "CopyTextureRegion: the readback row pitch is misaligned for its format"
+        );
+        let mut foreign = r16_footprint();
+        foreign.format = 23; // B8G8R8A8_UNORM, four bytes per texel.
+        assert_eq!(
+            plan_texture_readback(
+                [4, 2, 1],
+                57,
+                foreign.format,
+                foreign.width,
+                foreign.height,
+                foreign.row_pitch,
+                foreign.offset,
+                64,
+                [0, 0, 0],
+                None,
+            )
+            .expect_err("a different format is not the same readback"),
+            "CopyTextureRegion: a readback footprint format differs from its source"
+        );
+    }
+
+    #[test]
+    fn the_upload_fallback_copies_exactly_needed_bytes_and_nothing_more() {
+        let footprint = r16_footprint();
+        let needed = upload_ring_len(&footprint).expect("the footprint's exact bytes");
+        // `bytes()` is one pitched row plus the last row: 16 + 8 = 24.
+        assert_eq!(needed, 24);
+        let source: Vec<u8> = (0..64).map(|byte| byte as u8 | 0x80).collect();
+        let mut ring = [0u8; 24];
+        stage_upload_ring(&mut ring, &source).expect("a source longer than the ring");
+        assert_eq!(ring.as_slice(), &source[..needed]);
+        // The ring never gained a byte outside `needed`.
+        assert!(stage_upload_ring(&mut ring, &source[..needed - 1]).is_err());
     }
 }

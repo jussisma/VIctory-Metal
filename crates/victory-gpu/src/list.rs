@@ -4909,22 +4909,69 @@ extern "system" fn copy_texture_region(
                 let upload_address = (address as u64)
                     .checked_add(footprint.offset)
                     .ok_or(copy_refused("CopyTextureRegion: the upload address overflows"))?;
-                let source = crate::native_metal::queue::register_guest_buffer(
-                    upload_address,
-                    needed.max(1),
-                )
-                .map_err(|error| {
-                    note_upload_footprint_refused(&footprint, upload_address, needed);
-                    registration_refusal(
-                        "CopyTextureRegion: the upload buffer is not registered with the host",
-                        error,
-                    )
-                })?;
+                // A committed staging buffer whose pages have no host-visible
+                // share backing cannot be named by a kind 2 registration. The
+                // guest can still read its own bytes: copy exactly the
+                // footprint into a fresh share-backed ring and name that. The
+                // wire copy then reads the same pitch and box, so the bytes
+                // land unchanged. A ring that cannot be made stays a named
+                // refusal with the footprint's operands.
+                let (source, source_base, source_footprint_offset) =
+                    match crate::native_metal::queue::register_guest_buffer(
+                        upload_address,
+                        needed.max(1),
+                    ) {
+                        Ok(range) => (range, address as u64, footprint.offset),
+                        Err(error) => {
+                            note_upload_footprint_refused(&footprint, upload_address, needed);
+                            tracing::debug!(
+                                %error,
+                                "VICTORY_BACKEND=metal: the upload staging range has no share backing; staging it"
+                            );
+                            let ring_len =
+                                crate::native_metal::copy::upload_ring_len(&footprint).map_err(
+                                    |why| {
+                                        ProducerError::unsupported_opcode(
+                                            why,
+                                            victory_metal::wire_v3::OP_COPY_BUFFER_TO_TEXTURE,
+                                        )
+                                    },
+                                )?;
+                            // SAFETY: the earlier bound proves
+                            // `footprint.offset + needed` lies inside the
+                            // source buffer, so `upload_address` covers
+                            // `ring_len` readable guest bytes.
+                            let bytes = unsafe {
+                                std::slice::from_raw_parts(
+                                    upload_address as *const u8,
+                                    ring_len,
+                                )
+                            };
+                            match crate::native_metal::copy::stage_share_backed_upload(bytes) {
+                                Ok(range) => {
+                                    tracing::debug!(
+                                        bytes = ring_len,
+                                        allocation = range.allocation_id,
+                                        "VICTORY_BACKEND=metal: an upload was staged into a share-backed ring"
+                                    );
+                                    (range, 0u64, 0u64)
+                                }
+                                Err(staging) => {
+                                    return producer.refuse(
+                                        staging.refusal(),
+                                        Some(
+                                            victory_metal::wire_v3::OP_COPY_BUFFER_TO_TEXTURE,
+                                        ),
+                                    );
+                                }
+                            }
+                        }
+                    };
                 // SAFETY: the title passes a source box or null.
                 let copy = crate::native_metal::copy::plan_buffer_footprint_upload(
                     &source,
-                    address as u64,
-                    footprint.offset,
+                    source_base,
+                    source_footprint_offset,
                     footprint.format,
                     footprint.width,
                     footprint.height,
@@ -4958,10 +5005,86 @@ extern "system" fn copy_texture_region(
                 }
                 return result;
             }
-            // A texture -> buffer readback has no Wire v3 command. The title's
-            // readback footprint is named with its exact geometry so a boot
-            // attributes the lost data (format, box, pitch, destination range)
-            // without a second run; nothing is turned into a fake "done" copy.
+            // A texture -> buffer readback names one pitched copy: the source
+            // texture subresource box and a guest buffer footprint. The
+            // destination must resolve to a share allocation so the guest can
+            // read the bytes after the fence; a destination with no
+            // host-visible backing is refused by name with its operands and
+            // never written to.
+            if dst.kind == 1 && src.kind == 0 {
+                let (address, size) = crate::resource::buffer_bytes(dst.resource).ok_or(
+                    copy_refused("CopyTextureRegion: a readback destination is not a buffer"),
+                )?;
+                let from = metal_subresource(src.resource, src.footprint.offset as u32)?;
+                let from_extent = crate::resource::texture_subresource(
+                    src.resource,
+                    src.footprint.offset as u32,
+                )
+                .map(|(_, _, _, extent)| extent)
+                .ok_or(copy_refused("CopyTextureRegion: source subresource"))?;
+                let format = crate::resource::title_format(src.resource).unwrap_or(0);
+                let footprint = dst.footprint;
+                // SAFETY: the title passes a source box or null.
+                let plan = crate::native_metal::copy::plan_texture_readback(
+                    from_extent,
+                    format,
+                    footprint.format,
+                    footprint.width,
+                    footprint.height,
+                    footprint.row_pitch,
+                    footprint.offset,
+                    size,
+                    [x, y, z],
+                    unsafe { source_box.as_ref() }.copied(),
+                )
+                .map_err(|why| {
+                    ProducerError::unsupported_opcode(
+                        why,
+                        victory_metal::wire_v3::OP_COPY_TEXTURE_TO_BUFFER,
+                    )
+                })?;
+                let upload_address = (address as u64)
+                    .checked_add(footprint.offset)
+                    .ok_or(copy_refused("CopyTextureRegion: the readback address overflows"))?;
+                let destination = crate::native_metal::queue::register_guest_buffer(
+                    upload_address,
+                    plan.needed.max(1),
+                )
+                .map_err(|error| {
+                    note_readback_footprint_refused(&dst, &src, [x, y, z], unsafe {
+                        source_box.as_ref()
+                    });
+                    registration_refusal(
+                        "CopyTextureRegion: the readback destination is not registered with the host",
+                        error,
+                    )
+                })?;
+                let offset = crate::native_metal::queue::window_offset(
+                    &destination,
+                    upload_address,
+                )
+                .ok_or(copy_refused("CopyTextureRegion: the readback offset overflows"))?
+                .checked_add(plan.destination_offset)
+                .ok_or(copy_refused("CopyTextureRegion: the readback offset overflows"))?;
+                let destination =
+                    crate::native_metal::producer::ResourceId::from_range(&destination)?;
+                if let Some((base, _)) = crate::resource::texture_memory(dst.resource) {
+                    crate::resource::note_copy_destination(base as u64);
+                }
+                let result = producer.copy_texture_to_buffer(
+                    from,
+                    destination,
+                    offset,
+                    plan.bytes_per_row,
+                    0,
+                    plan.extent,
+                    plan.source_origin,
+                );
+                if result.is_ok() {
+                    copied = texel_box_bytes(plan.extent, format);
+                }
+                return result;
+            }
             if dst.kind != 0 || src.kind != 0 {
                 note_readback_footprint_refused(&dst, &src, [x, y, z], unsafe {
                     source_box.as_ref()
@@ -4984,47 +5107,26 @@ extern "system" fn copy_texture_region(
             )
             .map(|(_, _, _, extent)| extent)
             .ok_or(copy_refused("CopyTextureRegion: source subresource"))?;
-            // A null box is the whole source subresource; a title box is
-            // [left, top, front, right, bottom, back].
-            let (origin, size) = match unsafe { source_box.as_ref() } {
-                Some(&[left, top, front, right, bottom, back]) => (
-                    [x, y, z],
-                    [
-                        right.saturating_sub(left).max(1),
-                        bottom.saturating_sub(top).max(1),
-                        back.saturating_sub(front).max(1),
-                    ],
-                ),
-                None => {
-                    let size = [
-                        from_extent[0].saturating_sub(x).max(1),
-                        from_extent[1].saturating_sub(y).max(1),
-                        from_extent[2].saturating_sub(z).max(1),
-                    ];
-                    ([x, y, z], size)
-                }
-            };
-            if x.checked_add(size[0]).is_none_or(|end| end > to_extent[0])
-                || y.checked_add(size[1]).is_none_or(|end| end > to_extent[1])
-                || z.checked_add(size[2]).is_none_or(|end| end > to_extent[2])
-            {
-                return Err(copy_refused(
-                    "CopyTextureRegion: destination box outside its subresource",
-                ));
-            }
-            // The box is read from the source too: a title box (or a null box
-            // on a mip whose extent the guest read wrong) that leaves the
-            // source subresource is not a copy D3D12 can run. Refuse it here,
-            // by name, before it reaches the wire; Boot #101 sent one such box
-            // and the host answered `copy region exceeds the source height`.
-            if x.checked_add(size[0]).is_none_or(|end| end > from_extent[0])
-                || y.checked_add(size[1]).is_none_or(|end| end > from_extent[1])
-                || z.checked_add(size[2]).is_none_or(|end| end > from_extent[2])
-            {
-                return Err(copy_refused(
-                    "CopyTextureRegion: source box outside its subresource",
-                ));
-            }
+            // A null box is the whole source subresource and a present box is
+            // [left, top, front, right, bottom, back] inside it, so the source
+            // origin is the box's own left/top/front and the destination origin
+            // is (x, y, z). The pre-Cycle-74 shape read `x + (right-left)`
+            // against the *source* extent, which refused every valid box whose
+            // destination X/Y was nonzero; the box's right/bottom/back is what
+            // decides whether it leaves the source.
+            // SAFETY: the title passes a source box or null.
+            let region = crate::native_metal::copy::plan_texture_region_box(
+                from_extent,
+                to_extent,
+                [x, y, z],
+                unsafe { source_box.as_ref() }.copied(),
+            )
+            .map_err(|why| {
+                ProducerError::unsupported_opcode(
+                    why,
+                    victory_metal::wire_v3::OP_COPY_TEXTURE_REGION,
+                )
+            })?;
             if let Some((base, _)) = crate::resource::texture_memory(dst.resource) {
                 crate::resource::note_copy_destination(base as u64);
             }
@@ -5032,9 +5134,15 @@ extern "system" fn copy_texture_region(
                 flush_dirty_texture_uploads(producer, &[handle], slot);
             }
             let format = crate::resource::title_format(dst.resource).unwrap_or(0);
-            let result = producer.copy_texture_region(from, to, origin, [x, y, z], size);
+            let result = producer.copy_texture_region(
+                from,
+                to,
+                region.source_origin,
+                region.destination_origin,
+                region.size,
+            );
             if result.is_ok() {
-                copied = texel_box_bytes(size, format);
+                copied = texel_box_bytes(region.size, format);
             }
             result
         }) {

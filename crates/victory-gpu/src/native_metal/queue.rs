@@ -217,6 +217,7 @@ fn command_class(command: &CommandV3) -> Option<&'static str> {
         | CommandV3::CopyTexture(_)
         | CommandV3::CopyTextureRegion(_)
         | CommandV3::CopyBufferToTexture(_)
+        | CommandV3::CopyTextureToBuffer(_)
         | CommandV3::ResolveSubresource(_) => Some(sites::COPY),
         CommandV3::Present(_) => Some(sites::PRESENT),
         _ => None,

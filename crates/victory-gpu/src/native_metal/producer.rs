@@ -137,7 +137,7 @@ pub use victory_metal::wire::BarrierEntry;
 use victory_metal::wire_v3::{
     BeginRenderPass, BlendFactorValue, ColorAttachment, CommandV3, CopyBuffer,
     CopyBufferToTexture, CopyTexture,
-    CopyTextureRegion as WireCopyTextureRegion, DepthStencilAttachment, DescriptorKind,
+    CopyTextureRegion as WireCopyTextureRegion, CopyTextureToBuffer, DepthStencilAttachment, DescriptorKind,
     DescriptorTableEntryV3, DescriptorTableV3,
     DescriptorHeapsV3,
     DrawIndexedInstanced, DrawInstanced, ExecuteIndirectDispatch, ExecuteIndirectDispatchMesh,
@@ -148,8 +148,7 @@ use victory_metal::wire_v3::{
     MAX_BARRIERS_V3, MAX_COLOR_ATTACHMENTS, MAX_COMMANDS_V3, MAX_INDIRECT_COMMANDS_V3,
     MAX_ROOT_CONSTANT_BYTES_V3, MAX_VERTEX_BUFFERS, OP_BEGIN_RENDER_PASS, OP_COPY_BUFFER,
     OP_COPY_BUFFER_TO_TEXTURE,
-    OP_COPY_TEXTURE, OP_COPY_TEXTURE_REGION, OP_DESCRIPTOR_TABLE, OP_DISPATCH_3D, OP_DISPATCH_MESH,
-    OP_DRAW_INDEXED_INSTANCED, OP_EXECUTE_INDIRECT_DISPATCH, OP_EXECUTE_INDIRECT_DISPATCH_MESH,
+    OP_COPY_TEXTURE, OP_COPY_TEXTURE_REGION, OP_COPY_TEXTURE_TO_BUFFER, OP_DESCRIPTOR_TABLE, OP_DISPATCH_3D, OP_DISPATCH_MESH,    OP_DRAW_INDEXED_INSTANCED, OP_EXECUTE_INDIRECT_DISPATCH, OP_EXECUTE_INDIRECT_DISPATCH_MESH,
     OP_EXECUTE_INDIRECT_DRAW,
     OP_EXECUTE_INDIRECT_DRAW_INDEXED, OP_PRESENT, OP_RESOURCE_BARRIER,
     OP_ROOT_CONSTANTS, OP_SET_BLEND_FACTOR, OP_SET_INDEX_BUFFER, OP_SET_PRIMITIVE_TOPOLOGY,
@@ -5326,8 +5325,62 @@ impl MetalProducer {
         }))
     }
 
-    /// `CopyTextureRegion` of an explicit texel box between two textures.
+    /// `CopyTextureRegion` from a texture subresource into a guest buffer
+    /// footprint.
     ///
+    /// The wire carries one pitched copy: `offset` is the first destination
+    /// row's byte offset, `bytes_per_row` its pitch and `extent`/`origin` one
+    /// source box. One depth slice per command, matching the host encoder.
+    #[allow(clippy::too_many_arguments)]
+    pub fn copy_texture_to_buffer(
+        &mut self,
+        source: TextureSubresource,
+        destination: ResourceId,
+        offset: u64,
+        bytes_per_row: u32,
+        bytes_per_image: u32,
+        extent: [u32; 3],
+        origin: [u32; 3],
+    ) -> Result<(), ProducerError> {
+        let source_id = ResourceId::new(source.allocation_id, source.generation)?;
+        ResourceId::new(destination.allocation_id, destination.generation)?;
+        if extent.iter().any(|&extent| extent == 0) {
+            return Err(ProducerError::unsupported_opcode(
+                "CopyTextureRegion: empty readback box",
+                OP_COPY_TEXTURE_TO_BUFFER,
+            ));
+        }
+        if extent[2] != 1 {
+            return Err(ProducerError::unsupported_opcode(
+                "CopyTextureRegion: a readback of more than one depth slice",
+                OP_COPY_TEXTURE_TO_BUFFER,
+            ));
+        }
+        if bytes_per_row == 0 {
+            return Err(ProducerError::unsupported_opcode(
+                "CopyTextureRegion: a readback with no row pitch",
+                OP_COPY_TEXTURE_TO_BUFFER,
+            ));
+        }
+        self.flush_pending_clears()?;
+        self.close_pass_split()?;
+        Self::register_copy_textures(&[("source", source_id)])?;
+        self.emit(CommandV3::CopyTextureToBuffer(CopyTextureToBuffer {
+            source_allocation_id: source.allocation_id,
+            source_generation: source.generation,
+            destination_allocation_id: destination.allocation_id,
+            destination_generation: destination.generation,
+            offset,
+            bytes_per_row,
+            bytes_per_image,
+            extent,
+            mip_level: source.mip_level,
+            slice: source.slice,
+            origin,
+        }))
+    }
+
+    /// `CopyTextureRegion` of an explicit texel box between two textures.    ///
     /// A buffer footprint is never a texture-to-texture box: uploads lower to
     /// [`copy_buffer_to_texture`](Self::copy_buffer_to_texture), and readbacks
     /// are refused by the caller.
