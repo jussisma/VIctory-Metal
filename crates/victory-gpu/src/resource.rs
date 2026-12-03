@@ -3977,6 +3977,10 @@ impl Drop for Resource {
                 self.data() as u64,
             );
         }
+        // C81: a released range's tails are no longer readable. The same
+        // footprint the title-address placement registered is removed.
+        let len = footprint(&self.desc).map_or(0, |info| info.size);
+        crate::descriptor::tail_watch::unregister(self.data() as u64, len);
     }
 }
 
@@ -4283,6 +4287,10 @@ fn create_at_address_impl(
                 len: info.size,
                 origin: CreatedRangeOrigin::AtAddress,
             });
+            // C81: a title-placed resource's 64 KiB tails (the record's block).
+            // Secondary: only host overlaps (or a fault inside the tail) name
+            // it, so ordinary texture writes do not spend the report budget.
+            crate::descriptor::tail_watch::register_resource(address, info.size);
         }
         #[cfg(any(windows, test, target_os = "macos"))]
         crate::native_metal::queue::install_created_range_resolver();

@@ -1230,6 +1230,13 @@ fn apply_native_writes(completed: u64) {
             for write in writes {
                 if write.address != 0 {
                     write.what.write(write.address as *mut u8, write.bytes);
+                    // C81: a bottom-of-pipe store into a watched block tail is
+                    // named by the sequence that proved the list retired.
+                    crate::descriptor::tail_watch::note_write(
+                        "write_buffer_immediate",
+                        write.address,
+                        write.bytes as u64,
+                    );
                 }
             }
         }
@@ -1458,6 +1465,10 @@ pub fn poll_native_fence() {
             // host with. A live session without a page proves nothing, and a
             // session with no host never ran the list, so neither applies it.
             apply_native_writes(completed);
+            // C81: re-read every watched 64 KiB tail now that the submissions
+            // this value proves retired; a change with no host site is the
+            // title's own write.
+            crate::descriptor::tail_watch::poll(completed);
             drain_retained(completed)
         }
         // A live session with no page proved nothing: keep the backing held.
