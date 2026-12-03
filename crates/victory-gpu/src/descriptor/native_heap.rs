@@ -38,6 +38,23 @@ pub(crate) fn reset_after_send_failure() {
     RESET.fetch_add(1, Ordering::Relaxed);
 }
 
+/// Whole-heap captures, bytes scanned, scan microseconds and in-place scans
+/// (Cycle 76 attribution of the execute cost under Rosetta).
+static CAPTURES: AtomicU64 = AtomicU64::new(0);
+static CAPTURE_BYTES: AtomicU64 = AtomicU64::new(0);
+static CAPTURE_SCAN_US: AtomicU64 = AtomicU64::new(0);
+static IN_PLACE_CAPTURES: AtomicU64 = AtomicU64::new(0);
+
+/// `(captures, bytes scanned, scan microseconds, in-place range scans)`.
+pub(crate) fn capture_counts() -> (u64, u64, u64, u64) {
+    (
+        CAPTURES.load(Ordering::Relaxed),
+        CAPTURE_BYTES.load(Ordering::Relaxed),
+        CAPTURE_SCAN_US.load(Ordering::Relaxed),
+        IN_PLACE_CAPTURES.load(Ordering::Relaxed),
+    )
+}
+
 pub(crate) fn updates(submissions: &[SubmissionV3]) -> Vec<CommandV3> {
     let mut seen = HashSet::new();
     let mut updates = Vec::new();
@@ -152,6 +169,47 @@ fn capture(reference: DescriptorHeapRefV3) -> Option<Changes> {
         let begin = (from - start) / stride * stride;
         let end = (to - start).div_ceil(stride) * stride;
         let old = &mut bytes[begin..end];
+        CAPTURE_BYTES.fetch_add(old.len() as u64, Ordering::Relaxed);
+        // Cycle 76: a committed span is compared in place. Under Rosetta there
+        // is no write watch, so every execute that binds the heap scans its
+        // whole span; copying it through `ReadProcessMemory` first doubled
+        // the memory traffic and added a kernel round trip per capture. A span
+        // that is not wholly committed keeps the guarded copy.
+        #[cfg(windows)]
+        let in_place = crate::texture::committed((start + begin) as *const u8, old.len());
+        #[cfg(not(windows))]
+        let in_place = false;
+        if in_place {
+            IN_PLACE_CAPTURES.fetch_add(1, Ordering::Relaxed);
+            // SAFETY: `committed` proved every page of the span readable; the
+            // title may write it concurrently, exactly as during the copy this
+            // replaces, and a torn slot is caught by the next capture.
+            let now_all = unsafe {
+                std::slice::from_raw_parts((start + begin) as *const u8, old.len())
+            };
+            const PAGE_BYTES: usize = 4096;
+            for (page, (now, before)) in now_all
+                .chunks(PAGE_BYTES)
+                .zip(old.chunks_mut(PAGE_BYTES))
+                .enumerate()
+            {
+                if now == before {
+                    continue;
+                }
+                let first = (begin + page * PAGE_BYTES) / stride;
+                for (index, (now, before)) in now
+                    .chunks_exact(stride)
+                    .zip(before.chunks_exact_mut(stride))
+                    .enumerate()
+                {
+                    if now != before {
+                        before.copy_from_slice(now);
+                        changed.insert((first + index) as u32, slot_words(now));
+                    }
+                }
+            }
+            continue;
+        }
         scratch.resize(old.len(), 0);
         crate::host::copy_mapped(
             scratch.as_mut_ptr(),
@@ -192,6 +250,8 @@ fn capture(reference: DescriptorHeapRefV3) -> Option<Changes> {
         }
     }
 
+    CAPTURES.fetch_add(1, Ordering::Relaxed);
+    CAPTURE_SCAN_US.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
     // Releasing the heap registry before resolving descriptors avoids nesting
     // it with resource creation, registration, and the queue's session lock.
     drop(snapshot);

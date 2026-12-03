@@ -7149,6 +7149,30 @@ fn wait_for_completion(cb: objc::Id, what: &'static str) -> Result<(), RegistryE
 }
 
 #[cfg(test)]
+mod format_variant_tests {
+    use super::format_variant_admissible;
+
+    /// Cycle 76: the admission rule for a colour-format variant.
+    #[test]
+    fn a_variant_is_admitted_only_within_an_output_class() {
+        // The live pair: RGBA8 -> ABGR4 in slot 1, both float-class.
+        assert!(format_variant_admissible(&[55, 70, 13], &[55, 42, 13]));
+        // Float to unsigned integer changes the output class.
+        assert!(!format_variant_admissible(&[55, 70, 13], &[55, 13, 13]));
+        // Unsigned to signed changes the output class.
+        assert!(!format_variant_admissible(&[13], &[14]));
+        // Block-compressed (BC7, 152) and depth (252) are never colour targets.
+        assert!(!format_variant_admissible(&[70], &[152]));
+        assert!(!format_variant_admissible(&[70], &[252]));
+        // Identical formats need no variant; a count change is not a variant.
+        assert!(!format_variant_admissible(&[70, 13], &[70, 13]));
+        assert!(!format_variant_admissible(&[70, 13], &[70]));
+        // Unsigned to unsigned (R8Uint -> RGBA8Uint) keeps the class.
+        assert!(format_variant_admissible(&[13], &[73]));
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::macos::vertex_layout::{

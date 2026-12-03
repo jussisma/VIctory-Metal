@@ -1151,6 +1151,7 @@ pub fn ensure_completion_watcher() {
             .name("victory-fence-watch".into())
             .spawn(|| loop {
                 no_present_sentinel();
+                execute_profile();
                 let waiting =
                     WATCHER_ACTIVE.load(Ordering::Relaxed) && !pending_signals().is_empty();
                 if waiting {
@@ -1219,6 +1220,45 @@ fn no_present_sentinel() {
         busy_polls,
         watcher_retired = retired,
         "no-present sentinel"
+    );
+}
+
+/// Executed lists and the guest time of their three phases (Cycle 76).
+static EXEC_LISTS: AtomicU64 = AtomicU64::new(0);
+static EXEC_TAKE_US: AtomicU64 = AtomicU64::new(0);
+static EXEC_HEAP_US: AtomicU64 = AtomicU64::new(0);
+static EXEC_SUBMIT_US: AtomicU64 = AtomicU64::new(0);
+
+/// One bounded line every ten seconds with the cumulative execute profile:
+/// where `ExecuteCommandLists` spends its time on the guest (draining the list,
+/// the whole-heap change scan, the submission round trip) and what the heap
+/// scans read.
+#[cfg(any(windows, test, target_os = "macos"))]
+fn execute_profile() {
+    use std::sync::atomic::AtomicU64 as A;
+    static ORIGIN: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    static NEXT_MS: A = A::new(10_000);
+    let now_ms = u64::try_from(ORIGIN.get_or_init(Instant::now).elapsed().as_millis())
+        .unwrap_or(u64::MAX);
+    if now_ms < NEXT_MS.load(Ordering::Relaxed) {
+        return;
+    }
+    NEXT_MS.store(now_ms + 10_000, Ordering::Relaxed);
+    #[cfg(windows)]
+    let (captures, bytes, scan_us, in_place) = crate::descriptor::native_heap::capture_counts();
+    #[cfg(not(windows))]
+    let (captures, bytes, scan_us, in_place) = (0u64, 0u64, 0u64, 0u64);
+    tracing::warn!(
+        frame = crate::queue::presented(),
+        lists = EXEC_LISTS.load(Ordering::Relaxed),
+        take_ms = EXEC_TAKE_US.load(Ordering::Relaxed) / 1000,
+        heap_ms = EXEC_HEAP_US.load(Ordering::Relaxed) / 1000,
+        submit_ms = EXEC_SUBMIT_US.load(Ordering::Relaxed) / 1000,
+        heap_captures = captures,
+        heap_scan_mib = bytes >> 20,
+        heap_scan_ms = scan_us / 1000,
+        heap_in_place = in_place,
+        "execute profile"
     );
 }
 
@@ -3883,10 +3923,12 @@ pub fn execute_native(count: u32, lists: *const crate::object::This) {
             .map(|recorded| (recorded.submission, recorded.root_arguments))
             .unzip();
         use crate::descriptor::native_heap;
+        let heap_started = Instant::now();
         let _heap_order = native_heap::SUBMIT
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let updates = native_heap::updates(&submissions);
+        EXEC_HEAP_US.fetch_add(micros(heap_started.elapsed()), Ordering::Relaxed);
         let heap_changes = !updates.is_empty();
         if heap_changes {
             // Reserve room in an ordinary list when the dirty batch is small.
@@ -3915,7 +3957,12 @@ pub fn execute_native(count: u32, lists: *const crate::object::This) {
         }
         let plans: Vec<&[crate::native_metal::bindings::RootArgument]> =
             plans.iter().map(Vec::as_slice).collect();
-        match submit_list_batch_with_root_arguments(&submissions, &plans, record_us) {
+        EXEC_TAKE_US.fetch_add(record_us, Ordering::Relaxed);
+        EXEC_LISTS.fetch_add(1, Ordering::Relaxed);
+        let submit_started = Instant::now();
+        let submitted = submit_list_batch_with_root_arguments(&submissions, &plans, record_us);
+        EXEC_SUBMIT_US.fetch_add(micros(submit_started.elapsed()), Ordering::Relaxed);
+        match submitted {
             Ok(None) => {}
             Ok(Some(NativeDispatch::Native {
                 status,
