@@ -5514,21 +5514,36 @@ impl FormatVariants {
         if !format_variant_admissible(declared, pass) {
             return None;
         }
-        let mut built = self
+        // C78: the cache mutex is never held across `compile`. A submission
+        // that reaches this cache while another thread is building the same
+        // pipeline's variant would otherwise wait for the Metal compiler here,
+        // and the prepare path calls this with the device state lock held.
+        // The double check below makes a lost race cheap: at most one
+        // speculative duplicate compile, and the winner's object is kept.
+        if let Some(found) = self
             .built
             .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        if let Some(found) = built.get(pass) {
+            .unwrap_or_else(|poison| poison.into_inner())
+            .get(pass)
+        {
             return found.as_ref().map(ObjcObject::as_raw);
-        }
-        if built.len() >= MAX_FORMAT_VARIANTS {
-            return None;
         }
         let made = self.compile(device, pass);
         if made.is_some() {
             FORMAT_VARIANTS_BUILT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         } else {
             FORMAT_VARIANTS_FAILED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        let mut built = self
+            .built
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if let Some(found) = built.get(pass) {
+            // Another thread finished first; keep its object and drop ours.
+            return found.as_ref().map(ObjcObject::as_raw);
+        }
+        if built.len() >= MAX_FORMAT_VARIANTS {
+            return None;
         }
         let raw = made.as_ref().map(ObjcObject::as_raw);
         built.insert(pass.to_vec(), made);

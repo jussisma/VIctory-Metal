@@ -1444,6 +1444,100 @@ pub fn state_lock_wait_stats() -> StateLockWait {
     }
 }
 
+/// Attribution for a GPU completion wait that stops making progress (C78).
+///
+/// The wait itself stays unbounded: a committed `MTLCommandBuffer` cannot be
+/// abandoned safely. What a wedged world load needs is a name for the fence it
+/// is waiting on, in the host log, at the time it happens. A single watchdog
+/// thread reports a wait that has not returned for [`GPU_STALL_REPORT_MS`],
+/// at most [`GPU_STALL_LINES`] times per boot, and exits after half a minute
+/// of no active wait so an idle host carries no polling thread.
+const GPU_STALL_REPORT_MS: u64 = 4_000;
+const GPU_STALL_LINES: u64 = 8;
+const GPU_STALL_IDLE_TICKS: u32 = 30;
+
+struct GpuWaitState {
+    active: Option<(u64, Instant)>,
+    lines: u64,
+    idle_ticks: u32,
+    running: bool,
+}
+
+static GPU_WAIT: std::sync::Mutex<GpuWaitState> = std::sync::Mutex::new(GpuWaitState {
+    active: None,
+    lines: 0,
+    idle_ticks: 0,
+    running: false,
+});
+
+/// Marks one backpressure wait on `fence` for the watchdog; dropping it clears
+/// the mark when the wait returned.
+struct GpuWaitStall {
+    fence: u64,
+}
+
+impl GpuWaitStall {
+    fn new(fence: u64) -> Self {
+        let mut state = GPU_WAIT.lock().unwrap_or_else(|error| error.into_inner());
+        state.active = Some((fence, Instant::now()));
+        state.idle_ticks = 0;
+        if !state.running {
+            state.running = true;
+            // A failed spawn is harmless: the wait still runs, only unnamed.
+            let _ = std::thread::Builder::new()
+                .name("victory-gpu-wait".into())
+                .spawn(gpu_wait_watchdog);
+        }
+        drop(state);
+        Self { fence }
+    }
+}
+
+impl Drop for GpuWaitStall {
+    fn drop(&mut self) {
+        let mut state = GPU_WAIT.lock().unwrap_or_else(|error| error.into_inner());
+        if state.active.is_some_and(|(fence, _)| fence == self.fence) {
+            state.active = None;
+        }
+    }
+}
+
+fn gpu_wait_watchdog() {
+    loop {
+        std::thread::sleep(Duration::from_millis(1_000));
+        let report = {
+            let mut state = GPU_WAIT.lock().unwrap_or_else(|error| error.into_inner());
+            let report = match state.active {
+                Some((fence, started)) => {
+                    let waited = started.elapsed();
+                    state.idle_ticks = 0;
+                    (waited.as_millis() >= u128::from(GPU_STALL_REPORT_MS)
+                        && state.lines < GPU_STALL_LINES)
+                        .then(|| {
+                            state.lines += 1;
+                            (fence, waited, state.lines)
+                        })
+                }
+                None => {
+                    state.idle_ticks += 1;
+                    if state.idle_ticks >= GPU_STALL_IDLE_TICKS {
+                        state.running = false;
+                        return;
+                    }
+                    None
+                }
+            };
+            report
+        };
+        if let Some((fence, waited, line)) = report {
+            eprintln!(
+                "victory-metal-host: submit_gpu_wait_stalled fence={fence} waited_ms={} line={line}",
+                waited.as_millis()
+            );
+        }
+    }
+}
+
 pub struct DirectMetalTransport {
     device: ObjcObject,
     queue: ObjcObject,
@@ -2408,6 +2502,11 @@ impl DirectMetalTransport {
                     "in-flight command buffer is null".to_string(),
                 ));
             };
+            // C78: name a GPU completion that stops making progress. This does
+            // not bound the wait (a command buffer cannot be abandoned safely);
+            // it makes a wedged world load attributable from the host log
+            // instead of only as a missing present.
+            let _stall = GpuWaitStall::new(fence);
             self.wait_on_buffer(fence, &retained);
         }
     }
