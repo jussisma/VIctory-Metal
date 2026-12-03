@@ -42,7 +42,7 @@
 //! ```
 
 use std::collections::VecDeque;
-use std::sync::{LazyLock, Mutex, OnceLock};
+use std::sync::{Condvar, LazyLock, Mutex, Once, OnceLock};
 
 /// The ledger's record cap (the oldest record is dropped past it).
 pub const MAX_RECORDS: usize = 4096;
@@ -531,21 +531,180 @@ fn ledger() -> std::sync::MutexGuard<'static, Ledger> {
     LEDGER.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Records one guest-address event when the trace is on, and nothing when
-/// it is off.
+/// How many records may wait for the writer thread. Bounded so a title that
+/// maps every frame cannot grow memory while the writer is slow. Past the cap
+/// the oldest waiting record is dropped and counted; the ledger's own ring and
+/// totals stay exact.
+pub const MAX_PENDING: usize = 8192;
+
+/// The probe address, its state and the deciding event, as last emitted.
+type ProbeMark = (usize, VaState, Option<u64>);
+
+/// One record waiting for the writer, with the probe state at the moment it
+/// was recorded (the answer the old synchronous emitter would have used).
+#[derive(Clone, Copy)]
+struct Pending {
+    record: Record,
+    probe: Option<ProbeMark>,
+}
+
+/// The bounded queue between [`record`] (any thread, possibly under a state
+/// lock) and the single writer thread.
+struct PendingQueue {
+    items: VecDeque<Pending>,
+    capacity: usize,
+    drops: u64,
+}
+
+impl PendingQueue {
+    fn with_capacity(capacity: usize) -> Self {
+        PendingQueue {
+            items: VecDeque::with_capacity(capacity),
+            capacity,
+            drops: 0,
+        }
+    }
+
+    /// Enqueues one record, dropping the oldest at the cap (and counting it).
+    fn push(&mut self, pending: Pending) {
+        if self.capacity == 0 {
+            self.drops = self.drops.saturating_add(1);
+            return;
+        }
+        if self.items.len() == self.capacity {
+            self.items.pop_front();
+            self.drops = self.drops.saturating_add(1);
+        }
+        self.items.push_back(pending);
+    }
+}
+
+static PENDING: LazyLock<(Mutex<PendingQueue>, Condvar)> = LazyLock::new(|| {
+    (
+        Mutex::new(PendingQueue::with_capacity(MAX_PENDING)),
+        Condvar::new(),
+    )
+});
+
+/// Serializes a drain-and-emit window, so the writer thread and a fault-path
+/// [`flush`] cannot interleave each other's batches out of record order.
+static EMIT: Mutex<()> = Mutex::new(());
+
+/// Starts the single writer thread once, when the first record is made.
+static WRITER: Once = Once::new();
+
+fn emit_lock() -> std::sync::MutexGuard<'static, ()> {
+    EMIT.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn pending_queue() -> std::sync::MutexGuard<'static, PendingQueue> {
+    PENDING.0.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn ensure_writer() {
+    WRITER.call_once(|| {
+        // A failed spawn is harmless: records stay bounded in `PENDING` and a
+        // fault-path `flush` still emits them.
+        let _ = std::thread::Builder::new()
+            .name("victory-guest-va".into())
+            .spawn(writer_loop);
+    });
+}
+
+/// The single emitter. It is the only place a normal record reaches
+/// `tracing`, and it holds no state lock: callers may record under the xmem
+/// physical-page lock without waiting on the log writer.
+fn writer_loop() {
+    loop {
+        {
+            let (lock, wake) = &*PENDING;
+            let mut queue = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while queue.items.is_empty() {
+                queue = wake.wait(queue).unwrap_or_else(|e| e.into_inner());
+            }
+        }
+        let _emit = emit_lock();
+        emit_batch(drain_pending());
+    }
+}
+
+/// Removes every waiting record, oldest first.
+fn drain_pending() -> Vec<Pending> {
+    pending_queue().items.drain(..).collect()
+}
+
+/// Emits a batch in order. Called with [`EMIT`] held.
+fn emit_batch(batch: Vec<Pending>) {
+    for pending in batch {
+        tracing::info!(target: "victory_guest_va", "{}", pending.record.line());
+        emit_probe(pending.probe);
+    }
+}
+
+/// Records one guest-address event when the trace is on, and nothing when it
+/// is off.
+///
+/// # Lock order (C78)
+///
+/// `record` is called from under the xmem physical-page lock by the mapper:
+/// `xmem.rs` `map()` (`Op::Map`/`Op::Unmap`) and `unmap()` (`Op::Unmap`) hold
+/// the `PHYSICAL` mutex when they call here. `alias.rs` `alias_region` calls
+/// under its own `LOCK`. The remaining call sites (`xmem.rs` reserve/commit
+/// and `xmem.free`, `share.rs` `xmem.share*`, `resource.rs`, `descriptor.rs`,
+/// `shadow.rs`) hold no state lock at the call.
+///
+/// This function takes only `LEDGER` (briefly), releases it, then takes
+/// `PENDING` (briefly). It never nests them and never calls `tracing`, so no
+/// state lock can wait on the log writer. Order:
+///
+/// ```text
+/// caller's lock (PHYSICAL/alias LOCK) -> LEDGER -> release -> PENDING
+/// ```
+///
+/// The writer and [`flush`] take `EMIT`, then `PENDING` (drain, release),
+/// then `LEDGER` (probe formatting), and call `tracing` while holding only
+/// `EMIT`. No thread takes `PENDING` while holding `LEDGER`, or `LEDGER` while
+/// holding `PENDING`, so there is no cycle.
 pub fn record(op: Op, base: usize, len: usize, protect: u32, owner: &'static str) {
-    if !enabled() {
+    record_when(enabled(), op, base, len, protect, owner);
+}
+
+/// [`record`] with an explicit arm switch (tests, and the disarmed fast path
+/// without reading the environment).
+fn record_when(armed: bool, op: Op, base: usize, len: usize, protect: u32, owner: &'static str) {
+    if !armed {
         return;
     }
-    let (line, probe) = {
+    let pending = {
         let mut ledger = ledger();
         let Some(record) = ledger.record_if(true, op, base, len, protect, owner) else {
             return;
         };
-        (record.line(), probe_answer(&ledger))
+        // The probe answer the synchronous emitter would have computed: taken
+        // now, under the same ledger lock, so a later drain cannot lose a
+        // state change.
+        Pending {
+            record,
+            probe: probe_mark(&ledger),
+        }
     };
-    tracing::info!(target: "victory_guest_va", "{}", line);
-    emit_probe(probe);
+    ensure_writer();
+    {
+        let (lock, wake) = &*PENDING;
+        let mut queue = lock.lock().unwrap_or_else(|e| e.into_inner());
+        queue.push(pending);
+        wake.notify_one();
+    }
+}
+
+/// Emits every waiting record now, oldest first, without spawning the writer.
+///
+/// Safe on the fatal path: it takes no state lock, and it blocks only on the
+/// log writer there (the process is already dying). Normal records never call
+/// it.
+pub fn flush() {
+    let _emit = emit_lock();
+    emit_batch(drain_pending());
 }
 
 /// The record's summary line, for a boot's end.
@@ -590,27 +749,25 @@ pub fn probe_lines() -> Option<Vec<String>> {
     Some(lines)
 }
 
-/// Where the probe address stands right now, for the emitter.
-fn probe_answer(ledger: &Ledger) -> Option<(usize, VaAnswer)> {
+/// The probe address and the state change it shows, for the emitter.
+fn probe_mark(ledger: &Ledger) -> Option<ProbeMark> {
     let at = probe_target()?;
-    Some((at, ledger.query(at)))
+    let answer = ledger.query(at);
+    Some((at, answer.state, answer.event))
 }
 
 static LAST_PROBE: LazyLock<Mutex<Option<ProbeMark>>> = LazyLock::new(|| Mutex::new(None));
 
-/// The probe address, its state and the deciding event, as last emitted.
-type ProbeMark = (usize, VaState, Option<u64>);
-
 /// Emits the probe answer when the address's state changed since the last
 /// line, so a release is reported at the release rather than at the next
 /// crash.
-fn emit_probe(answer: Option<(usize, VaAnswer)>) {
-    let Some((at, answer)) = answer else {
+fn emit_probe(mark: Option<ProbeMark>) {
+    let Some((at, state, event)) = mark else {
         return;
     };
     {
         let mut last = LAST_PROBE.lock().unwrap_or_else(|e| e.into_inner());
-        let now = (at, answer.state, answer.event);
+        let now = (at, state, event);
         if *last == Some(now) {
             return;
         }
@@ -620,6 +777,26 @@ fn emit_probe(answer: Option<(usize, VaAnswer)>) {
         for line in lines {
             tracing::info!(target: "victory_guest_va", "{}", line);
         }
+    }
+}
+
+/// Win32 `EXCEPTION_ACCESS_VIOLATION`, for choosing the fault address without
+/// a Windows exception record.
+pub const ACCESS_VIOLATION: u32 = 0xC000_0005;
+
+/// The address a fault is about: the read/write target of an access
+/// violation's second parameter, else the faulting instruction. Pure so the
+/// choice is testable where there is no Windows exception record.
+pub fn fault_address(
+    code: u32,
+    number_parameters: u32,
+    parameters: &[usize],
+    instruction: usize,
+) -> usize {
+    if code == ACCESS_VIOLATION && number_parameters >= 2 {
+        parameters.get(1).copied().unwrap_or(instruction)
+    } else {
+        instruction
     }
 }
 
@@ -634,8 +811,11 @@ pub fn fault_dump(info: *const std::ffi::c_void) {
     if !enabled() || info.is_null() {
         return;
     }
-    use windows_sys::Win32::Foundation::EXCEPTION_ACCESS_VIOLATION;
     use windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS;
+    // Emit every record still queued before the dump, so the history the
+    // dump is read against is complete. This is the fatal path: waiting on
+    // the writer is acceptable here and happens while holding no state lock.
+    flush();
     // SAFETY: the filter is handed the system's exception pointers for the
     // exception being dispatched.
     let (code, address, at) = unsafe {
@@ -645,11 +825,12 @@ pub fn fault_dump(info: *const std::ffi::c_void) {
         };
         let code = record.ExceptionCode;
         let address = record.ExceptionAddress as usize;
-        let at = if code == EXCEPTION_ACCESS_VIOLATION && record.NumberParameters >= 2 {
-            record.ExceptionInformation[1]
-        } else {
-            address
-        };
+        let at = fault_address(
+            code as u32,
+            record.NumberParameters,
+            &record.ExceptionInformation,
+            address,
+        );
         (code, address, at)
     };
     let lines = {
@@ -890,5 +1071,63 @@ mod tests {
         record(Op::Map, 0x50_0000, 0x1000, 4, "test");
         assert_eq!(super::ledger().len(), 0);
         assert!(summary_line().contains("retained=0"));
+    }
+
+    fn pending(index: u64) -> Pending {
+        Pending {
+            record: Record {
+                index,
+                op: Op::Map,
+                base: index as usize * 0x1000,
+                len: 0x1000,
+                protect: 4,
+                owner: "test",
+            },
+            probe: None,
+        }
+    }
+
+    #[test]
+    fn the_pending_queue_is_bounded_and_drops_the_oldest_at_the_cap() {
+        let mut queue = PendingQueue::with_capacity(4);
+        for index in 0..10u64 {
+            queue.push(pending(index));
+        }
+        assert_eq!(queue.items.len(), 4);
+        assert_eq!(queue.drops, 6);
+        assert_eq!(queue.items.front().unwrap().record.index, 6);
+        assert_eq!(queue.items.back().unwrap().record.index, 9);
+    }
+
+    #[test]
+    fn a_zero_capacity_pending_queue_drops_everything() {
+        let mut queue = PendingQueue::with_capacity(0);
+        queue.push(pending(0));
+        assert!(queue.items.is_empty());
+        assert_eq!(queue.drops, 1);
+    }
+
+    #[test]
+    fn the_fault_address_prefers_the_access_violation_target() {
+        let instruction = 0x4e9b54a;
+        let target = 0xfd9fff0;
+        assert_eq!(
+            fault_address(ACCESS_VIOLATION, 2, &[0, target], instruction),
+            target
+        );
+        assert_eq!(
+            fault_address(ACCESS_VIOLATION, 3, &[1, target, 0], instruction),
+            target
+        );
+        // Not enough parameters: the instruction is the only address known.
+        assert_eq!(
+            fault_address(ACCESS_VIOLATION, 1, &[0], instruction),
+            instruction
+        );
+        // Any other exception: the instruction.
+        assert_eq!(
+            fault_address(0x8000_0003, 2, &[0, target], instruction),
+            instruction
+        );
     }
 }

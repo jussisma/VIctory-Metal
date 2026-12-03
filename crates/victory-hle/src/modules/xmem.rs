@@ -34,6 +34,7 @@ use crate::{HleModule, hle_export};
 
 #[cfg(test)]
 mod e2e;
+mod plan;
 mod share;
 
 /// Installs the native backend's guest-range resolver when this session runs
@@ -708,6 +709,20 @@ struct Slice {
     index: usize,
 }
 
+// The mapper's portable planner groups runs by section identity: one section
+// object, not its contents. `Arc<Section>` is not `Eq` by itself, so this
+// key makes the identity the planner compares explicit.
+#[derive(Clone)]
+struct SectionKey(Arc<Section>);
+
+impl PartialEq for SectionKey {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for SectionKey {}
+
 #[derive(Default)]
 struct Physical {
     next_page: usize,
@@ -1046,6 +1061,12 @@ pub(crate) fn page_window(pages: &[usize], offset: usize, len: usize) -> Option<
 
 /// Maps `n` pages at `address`, in place of what is mapped there; null
 /// `pages` unmaps. Returns `address`, or null if a page or the host fails.
+///
+/// C78: every page and every run of the whole span is validated before the
+/// first mutation ([`plan::map_steps`]). A bad page therefore leaves the
+/// destination exactly as it was (its previous view, or its placeholder),
+/// and a host failure restores a placeholder instead of leaving the address
+/// free for another mapping to take.
 pub extern "system" fn XMemMapPhysicalPages(
     address: *mut c_void,
     n: usize,
@@ -1053,50 +1074,87 @@ pub extern "system" fn XMemMapPhysicalPages(
 ) -> *mut c_void {
     let base = address as usize;
     let mut physical = physical();
-    if !pages.is_null() {
-        // SAFETY: the title passes `n` page numbers.
-        let pages = unsafe { std::slice::from_raw_parts(pages, n) };
-        if pages.iter().zip((base..).step_by(PAGE)).all(|(page, at)| {
-            physical
-                .pages
-                .get(page)
-                .is_some_and(|slice| shows(&physical, at, slice))
-        }) {
-            return address;
-        }
-    }
-    unmap(&mut physical, base, n * PAGE);
     if pages.is_null() {
+        // SAFETY: null `pages` means the title asks for an unmap.
+        unmap(&mut physical, base, n * PAGE);
         return address;
     }
     // SAFETY: the title passes `n` page numbers.
     let pages = unsafe { std::slice::from_raw_parts(pages, n) };
-    let mut i = 0;
-    while i < n {
-        let Some(first) = physical.pages.get(&pages[i]).cloned() else {
-            tracing::warn!(page = pages[i], "XMemMapPhysicalPages: unknown page");
-            return std::ptr::null_mut();
-        };
-        // One view per run of consecutive slices of one section.
-        let run = 1 + pages[i + 1..]
-            .iter()
-            .zip(1..)
-            .take_while(|&(page, k)| {
-                physical.pages.get(page).is_some_and(|s| {
-                    Arc::ptr_eq(&s.section, &first.section) && s.index == first.index + k
-                })
-            })
-            .count();
-        if !map(&mut physical, base + i * PAGE, run * PAGE, first) {
+    // Already shows this slice everywhere: no unmap and no map (each costs
+    // the process's one virtual-memory lock under Wine, #50).
+    if pages.iter().zip((base..).step_by(PAGE)).all(|(page, at)| {
+        physical
+            .pages
+            .get(page)
+            .is_some_and(|slice| shows(&physical, at, slice))
+    }) {
+        return address;
+    }
+    // Validate the whole span before touching it. `physical` is only borrowed
+    // immutably by the closure; the owned steps outlive the borrow.
+    let steps = match plan::map_steps(base, PAGE, pages, |page| {
+        physical
+            .pages
+            .get(&page)
+            .map(|slice| (SectionKey(slice.section.clone()), slice.index))
+    }) {
+        Ok(steps) => steps,
+        Err(why) => {
+            // C78: no unmap has run, so the destination is unchanged.
+            tracing::warn!(
+                base = format_args!("{base:#x}"),
+                n,
+                ?why,
+                "XMemMapPhysicalPages: plan refused; destination left unchanged"
+            );
             return std::ptr::null_mut();
         }
-        i += run;
+    };
+    if apply_map_steps(&mut physical, steps) {
+        address
+    } else {
+        std::ptr::null_mut()
     }
-    address
+}
+
+/// Applies a validated plan in order: the whole-span unmap, then one map per
+/// run. A failed map restores a placeholder for its run, and the runs after
+/// it stay placeholders from the leading unmap, so no part of the span is
+/// left as free address space. False on the first host failure.
+fn apply_map_steps(physical: &mut Physical, steps: Vec<plan::Step<SectionKey>>) -> bool {
+    for step in steps {
+        match step {
+            plan::Step::Unmap { base, len } => unmap(physical, base, len),
+            plan::Step::Map {
+                base,
+                len,
+                section,
+                index,
+            } => {
+                if !map(
+                    physical,
+                    base,
+                    len,
+                    Slice {
+                        section: section.0,
+                        index,
+                    },
+                ) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
 }
 
 /// One page at each address; null `pages`, or a page number 0, unmaps
 /// (Grand Theft Auto VI passes 0 for addresses to clear).
+///
+/// C78: the mapping entries are all validated before any address is changed,
+/// so an unknown page anywhere leaves every destination as it was. An unmap
+/// entry (null pages, or page 0) is always allowed.
 pub extern "system" fn XMemMapPhysicalPagesScatter(
     addresses: *const *mut c_void,
     n: usize,
@@ -1105,6 +1163,41 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
     if addresses.is_null() {
         return 0;
     }
+    // Phase one: validate every mapping entry of the whole request. Nothing is
+    // unmapped until this passes, so a bad page is a total no-op.
+    {
+        let physical = physical();
+        for i in 0..n {
+            // SAFETY: the title passes `n` addresses and, unless null, `n`
+            // pages.
+            let (address, page) = unsafe {
+                (
+                    *addresses.add(i),
+                    if pages.is_null() {
+                        None
+                    } else {
+                        Some(*pages.add(i))
+                    },
+                )
+            };
+            if address.is_null() {
+                return 0;
+            }
+            if let Some(page) = page.filter(|&page| page != 0)
+                && !physical.pages.contains_key(&page)
+            {
+                tracing::warn!(
+                    page,
+                    address = format_args!("{:#x}", address as usize),
+                    "XMemMapPhysicalPagesScatter: unknown page; no address changed"
+                );
+                return 0;
+            }
+        }
+    }
+    // Phase two: apply. Each call re-validates its single page, which cannot
+    // have become unknown while this thread holds no lock between calls
+    // (pages are only removed by `XMemFreePhysicalPages`).
     for i in 0..n {
         // SAFETY: the title passes `n` addresses and, unless null, `n` pages.
         let (address, page) = unsafe {
@@ -1129,6 +1222,9 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
 /// copies (`victory_gpu`, queue `CopyPageMappingsBatchX`): Grand Theft Auto
 /// VI maps pages into a pool view, then has the GPU map them into its tiled
 /// heap. Page by page; false if a source page is not mapped physical memory.
+///
+/// C78: every source page is looked up before `to` is unmapped, so an
+/// unmapped source leaves the destination as it was instead of half-cleared.
 pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
     let (to, from, len) = (to as usize, from as usize, len as usize);
     let mut physical = physical();
@@ -1139,15 +1235,29 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
     {
         return true;
     }
-    unmap(&mut physical, to, len);
+    if from == 0 {
+        unmap(&mut physical, to, len);
+        return true;
+    }
+    // Validate the whole source before mutating the destination.
+    let mut sources = Vec::with_capacity(len.div_ceil(PAGE));
     for k in (0..len).step_by(PAGE) {
-        if from == 0 {
-            break;
-        }
-        let Some(slice) = slice_at(&physical, from + k) else {
+        let Some(at) = from.checked_add(k) else {
             return false;
         };
-        if !map(&mut physical, to + k, PAGE, slice) {
+        let Some(slice) = slice_at(&physical, at) else {
+            tracing::warn!(
+                from = format_args!("{from:#x}"),
+                k,
+                "map_alias: source page is not mapped physical memory; destination unchanged"
+            );
+            return false;
+        };
+        sources.push(slice);
+    }
+    unmap(&mut physical, to, len);
+    for (i, slice) in sources.into_iter().enumerate() {
+        if !map(&mut physical, to + i * PAGE, PAGE, slice) {
             return false;
         }
     }
@@ -1175,6 +1285,14 @@ fn slice_at(physical: &Physical, at: usize) -> Option<Slice> {
 fn shows(physical: &Physical, at: usize, slice: &Slice) -> bool {
     slice_at(physical, at).is_some_and(|s| s.key(0) == slice.key(0))
 }
+
+/// Placeholders restored after a failed map (C78): a title range that could
+/// not be mapped must not become free address space another mapping could
+/// take and fill with foreign bytes.
+static PLACEHOLDER_RESTORES: AtomicUsize = AtomicUsize::new(0);
+/// Restorations that themselves failed; the title's range stayed free. Logged
+/// as an error and counted separately from the successful restorations.
+static PLACEHOLDER_RESTORE_FAILURES: AtomicUsize = AtomicUsize::new(0);
 
 /// Maps `slice` and the slices after it over `[base, base + len)`, which
 /// must lie in one placeholder.
@@ -1209,8 +1327,14 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
             error = %std::io::Error::last_os_error(),
             "mapping physical pages failed (not a placeholder?)"
         );
+        // C78: the release above may have removed the placeholder, leaving
+        // free address space. Put a placeholder of the same size back at the
+        // same address so a title that ignores the null return cannot read
+        // another mapping's bytes there. (`restore_placeholder` sees an
+        // intact placeholder as already restored.)
+        restore_placeholder(base, len);
         // C70: the placeholder was released above and the view was never
-        // mapped, so the title's range is gone. The ledger names it.
+        // mapped. The ledger names it.
         victory_gpu::guest_va::record(
             victory_gpu::guest_va::Op::Unmap,
             base,
@@ -1268,6 +1392,74 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
         "xmem.pages",
     );
     true
+}
+
+/// Puts a placeholder of `len` bytes back at `base` after a failed map
+/// released it (C78). If `[base, base + len)` is still a reservation the
+/// failed map changed nothing, so no allocation is attempted.
+///
+/// Counted and named: `xmem_pages_placeholder_restored` on success,
+/// `xmem_pages_placeholder_restore_failed` (with the address left free) on
+/// failure.
+fn restore_placeholder(base: usize, len: usize) -> bool {
+    if len == 0 {
+        return true;
+    }
+    // Is the range still a placeholder? Placeholders are `MEM_RESERVE`, and
+    // this mapper is the only creator of them at a title address.
+    // SAFETY: plain address-space query into a zeroed structure of the right
+    // size; it never reads the bytes at `base`.
+    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    let written = unsafe {
+        VirtualQueryEx(
+            GetCurrentProcess(),
+            base as *const c_void,
+            &mut info,
+            size_of_val(&info),
+        )
+    };
+    if written == size_of_val(&info)
+        && info.State == MEM_RESERVE
+        && info.BaseAddress as usize == base
+    {
+        return true;
+    }
+    // SAFETY: `[base, base + len)` was just released by the failed map; an
+    // explicit-base placeholder of the same size is the range class the
+    // title had, and nothing else can be using the address.
+    let at = unsafe {
+        VirtualAlloc2(
+            GetCurrentProcess(),
+            base as *const c_void,
+            len,
+            MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+            PAGE_NOACCESS,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if at as usize == base {
+        let count = PLACEHOLDER_RESTORES.fetch_add(1, Ordering::Relaxed) + 1;
+        tracing::warn!(
+            counter = "xmem_pages_placeholder_restored",
+            count,
+            address = format_args!("{base:#x}"),
+            len,
+            "mapping failed; placeholder restored at the title's address"
+        );
+        true
+    } else {
+        let count = PLACEHOLDER_RESTORE_FAILURES.fetch_add(1, Ordering::Relaxed) + 1;
+        tracing::error!(
+            counter = "xmem_pages_placeholder_restore_failed",
+            count,
+            address = format_args!("{base:#x}"),
+            len,
+            error = %std::io::Error::last_os_error(),
+            "mapping failed and the address could not be restored; it is free"
+        );
+        false
+    }
 }
 
 /// Commits the section pages a view shows (once per page, whichever view).
@@ -2111,6 +2303,80 @@ mod tests {
         assert_eq!(XMemMapPhysicalPages(second, 1, std::ptr::null()), second);
         assert_eq!(query(second).host.State, MEM_RESERVE);
         assert_eq!(query(a).host.State, MEM_COMMIT);
+        assert_eq!(XMemMapPhysicalPages(a, 1, std::ptr::null()), a);
+        assert_eq!(XMemFreePhysicalPages(2, pages.as_ptr()), 1);
+    }
+
+    /// C78: an unknown page in the middle of a span is refused before the
+    /// destination is unmapped, so a title that ignores the null return still
+    /// finds its previous view there. (The portable half of this contract is
+    /// tested on the host by `tests/c78_xmem_mapping.rs`.)
+    #[test]
+    fn an_unknown_page_mid_span_leaves_the_destination_mapped() {
+        let _serial = serial();
+        let pages = allocate(2);
+        let a = XMemVirtualAlloc(
+            std::ptr::null_mut(),
+            2 * PAGE,
+            MEM_RESERVE | PAGES_64K,
+            0,
+            PAGE_READWRITE,
+        );
+        assert!(!a.is_null());
+        assert_eq!(XMemMapPhysicalPages(a, 2, pages.as_ptr()), a);
+        // SAFETY: both pages are mapped read-write.
+        unsafe { a.cast::<u8>().write(0x5a) };
+        let epoch = physical().views_epoch;
+        // A known page then an unknown one: the second page has no allocation.
+        let bad = [pages[0], 0x10];
+        assert!(
+            XMemMapPhysicalPages(a, 2, bad.as_ptr()).is_null(),
+            "the unknown page refuses the whole span"
+        );
+        // Nothing was unmapped: the previous view, its bytes and the view
+        // table are exactly as they were.
+        assert_eq!(query(a).host.State, MEM_COMMIT);
+        assert_eq!(
+            query(a.wrapping_byte_add(PAGE)).host.State,
+            MEM_COMMIT,
+            "the tail page is still the previous view, not a placeholder"
+        );
+        // SAFETY: still mapped.
+        assert_eq!(unsafe { a.cast::<u8>().read() }, 0x5a);
+        assert_eq!(physical().views_epoch, epoch, "no view changed");
+        assert_eq!(XMemMapPhysicalPages(a, 2, std::ptr::null()), a);
+        assert_eq!(XMemFreePhysicalPages(2, pages.as_ptr()), 1);
+    }
+
+    /// C78: a scatter request with an unknown page changes no address at all,
+    /// not even the entries before the bad one.
+    #[test]
+    fn a_scatter_with_an_unknown_page_changes_no_address() {
+        let _serial = serial();
+        let pages = allocate(2);
+        let a = XMemVirtualAlloc(
+            std::ptr::null_mut(),
+            2 * PAGE,
+            MEM_RESERVE | PAGES_64K,
+            0,
+            PAGE_READWRITE,
+        );
+        assert!(!a.is_null());
+        assert_eq!(XMemMapPhysicalPages(a, 1, pages[..1].as_ptr()), a);
+        // SAFETY: the first page is mapped read-write.
+        unsafe { a.cast::<u8>().write(0x33) };
+        let second = a.wrapping_byte_add(PAGE);
+        let addresses = [second, second];
+        let bad = [pages[0], 0x10];
+        assert_eq!(
+            XMemMapPhysicalPagesScatter(addresses.as_ptr(), 2, bad.as_ptr()),
+            0,
+            "the unknown page refuses the request"
+        );
+        // The first (valid) entry was not applied either.
+        assert_eq!(query(second).host.State, MEM_RESERVE);
+        // SAFETY: still mapped.
+        assert_eq!(unsafe { a.cast::<u8>().read() }, 0x33);
         assert_eq!(XMemMapPhysicalPages(a, 1, std::ptr::null()), a);
         assert_eq!(XMemFreePhysicalPages(2, pages.as_ptr()), 1);
     }
