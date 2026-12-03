@@ -3464,12 +3464,16 @@ struct StagingTexture {
 
 /// The GPU side of the probe; created only when the environment opts in.
 struct FrameProbe {
+    /// With a frame probe active, creating `request` in this directory
+    /// asks the next eligible present to publish `capture.ppm`.
+    capture_dir: Option<std::path::PathBuf>,
+    in_flight_capture: bool,
     every: u64,
     extra_full_frames: Vec<u64>,
     device: ObjcObject,
     staging: Option<StagingTexture>,
     full_staging: Option<ObjcObject>,
-    full_analysis: Option<std::thread::JoinHandle<FullSurfaceSample>>,
+    full_analysis: Option<std::thread::JoinHandle<Option<FullSurfaceSample>>>,
     /// Retained probe command buffer; at most one exists.
     in_flight: Option<ObjcObject>,
     in_flight_frame: u64,
@@ -3505,11 +3509,16 @@ impl FrameProbe {
         if let Ok(value) = std::env::var("VICTORY_METAL_FRAME_PROBE_FULL_FRAMES") {
             probe.extra_full_frames = extra_full_surface_frames(&value);
         }
+        probe.capture_dir = std::env::var_os("VICTORY_METAL_FRAME_CAPTURE_DIR")
+            .filter(|path| !path.is_empty())
+            .map(Into::into);
         Some(probe)
     }
 
     fn new(device: ObjcObject, every: u64) -> Self {
         Self {
+            capture_dir: None,
+            in_flight_capture: false,
             every,
             extra_full_frames: Vec::new(),
             device,
@@ -3564,16 +3573,24 @@ impl FrameProbe {
             && let Some(task) = self.full_analysis.take()
         {
             match task.join() {
-                Ok(sample) => {
+                Ok(Some(sample)) => {
                     eprintln!("frame_probe_full={}", sample.json());
                     self.report.full_surface.push(sample);
                     publish_frame_probe_report(&self.report);
                 }
+                Ok(None) => {}
                 Err(_) => eprintln!("frame_probe_full_failure=analysis"),
             }
         }
         let full_due = self.full_due(frame_index);
-        let due = full_due || probe_due(frame_index, self.every);
+        let capture_request = self
+            .capture_dir
+            .as_ref()
+            .filter(|_| frame_index.is_multiple_of(4))
+            .filter(|_| self.in_flight.is_none() && self.full_analysis.is_none())
+            .map(|dir| dir.join("request"))
+            .filter(|request| request.is_file());
+        let due = full_due || capture_request.is_some() || probe_due(frame_index, self.every);
         if self.in_flight.is_some() {
             if self.in_flight_started.elapsed() > FRAME_PROBE_MAX_IN_FLIGHT {
                 self.fail("probe_in_flight_timeout");
@@ -3590,8 +3607,19 @@ impl FrameProbe {
         if !due {
             return false;
         }
-        match self.encode(queue, sampled, frame_index, fallback_clear) {
+        match self.encode(
+            queue,
+            sampled,
+            frame_index,
+            fallback_clear,
+            capture_request.is_some(),
+        ) {
             Ok(()) => {
+                if self.in_flight_capture
+                    && let Some(request) = capture_request
+                {
+                    let _ = std::fs::remove_file(request);
+                }
                 self.wait_for(FRAME_PROBE_WAIT);
                 true
             }
@@ -3608,6 +3636,7 @@ impl FrameProbe {
         target: objc::Id,
         frame_index: u64,
         fallback_clear: bool,
+        capture: bool,
     ) -> Result<(), String> {
         // SAFETY: `target` is the live drawable texture; the accessors only
         // read immutable properties.
@@ -3632,7 +3661,7 @@ impl FrameProbe {
         let layout = ProbeLayout::new(width, height).ok_or("probe_zero_extent".to_string())?;
         self.ensure_staging(format, layout)?;
         let staging = self.staging.as_ref().ok_or("probe_staging_missing")?;
-        if self.full_due(frame_index) {
+        if self.full_due(frame_index) || capture {
             match create_probe_staging_texture(self.device.as_raw(), format, width, height) {
                 Ok(texture) => self.full_staging = Some(texture),
                 Err(reason) => eprintln!("frame_probe_full_failure={reason} frame={frame_index}"),
@@ -3701,6 +3730,7 @@ impl FrameProbe {
         let retained = ObjcObject::from_retained(retained)
             .ok_or_else(|| "probe_command_buffer_retain_failed".to_string())?;
         self.in_flight = Some(retained);
+        self.in_flight_capture = capture && self.full_staging.is_some();
         self.in_flight_frame = frame_index;
         self.in_flight_started = Instant::now();
         self.in_flight_fallback_clear = fallback_clear;
@@ -3885,9 +3915,27 @@ impl FrameProbe {
                     region,
                 );
             }
+            let analyze = self.full_due(frame);
+            let capture_dir = self
+                .capture_dir
+                .as_ref()
+                .filter(|_| self.in_flight_capture)
+                .cloned();
             if self.full_analysis.is_none() {
                 match std::thread::Builder::new().spawn(move || {
-                    analyze_full_surface(&pixels, order, width, height, frame, fallback_clear)
+                    if let Some(dir) = capture_dir {
+                        match write_frame_capture(&dir, &pixels, order, width, height) {
+                            Ok(()) => {
+                                eprintln!("frame_capture frame={frame} width={width} height={height}")
+                            }
+                            Err(error) => {
+                                eprintln!("frame_capture_failure frame={frame} error={error}")
+                            }
+                        }
+                    }
+                    analyze.then(|| {
+                        analyze_full_surface(&pixels, order, width, height, frame, fallback_clear)
+                    })
                 }) {
                     Ok(task) => self.full_analysis = Some(task),
                     Err(_) => eprintln!("frame_probe_full_failure=spawn frame={frame}"),
@@ -3911,6 +3959,26 @@ impl FrameProbe {
         publish_frame_probe_report(&self.report);
         eprintln!("{}", self.report.log_line());
     }
+}
+
+/// Atomically publishes one tightly packed RGB capture for the local consumer.
+fn write_frame_capture(
+    dir: &std::path::Path,
+    pixels: &[[u8; 4]],
+    order: PixelOrder,
+    width: u32,
+    height: u32,
+) -> std::io::Result<()> {
+    use std::io::Write;
+    let pending = dir.join("capture.ppm.tmp");
+    let mut buffer = Vec::with_capacity(pixels.len() * 3);
+    for &pixel in pixels {
+        buffer.extend_from_slice(&canonical_rgba(pixel, order)[..3]);
+    }
+    let mut file = std::fs::File::create(&pending)?;
+    write!(file, "P6\n{width} {height}\n255\n")?;
+    file.write_all(&buffer)?;
+    std::fs::rename(pending, dir.join("capture.ppm"))
 }
 
 /// Creates the one shared BGRA8/RGBA8 staging texture the probe reads back.
