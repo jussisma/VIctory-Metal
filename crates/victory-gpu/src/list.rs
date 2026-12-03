@@ -4443,7 +4443,9 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     crate::pipeline::bound(pipeline);
     // `Reset(allocator, pInitialState)` binds the initial PSO on the fresh
     // generation exactly as `CreateCommandList` does. A null initial PSO binds
-    // nothing and leaves the just-cleared state empty.
+    // nothing here: the generation keeps the compute binding carried by
+    // `reset_native` (D3D12 leaves command-list state undefined after Reset)
+    // and carries no graphics or mesh state.
     bind_initial_pipeline(this, pipeline);
     #[cfg(not(windows))]
     let _ = this;
@@ -6202,8 +6204,8 @@ fn native_pipeline_for_bind(
 /// every generation with no pipeline, so an `ExecuteIndirect(dispatch)` on a
 /// list whose only bind was that initial PSO is refused with "no compute
 /// pipeline was bound on this list generation". Only the actual argument is
-/// used — a null initial PSO binds nothing (and, on `Reset`, leaves the cleared
-/// state clear).
+/// used — a null initial PSO binds nothing here (and, on `Reset`, leaves the
+/// compute binding carried by `reset_native` in place).
 ///
 /// A non-Windows build has no producer to bind into, so this is a no-op there.
 fn bind_initial_pipeline(this: This, pipeline: This) {
@@ -6227,9 +6229,11 @@ fn bind_initial_pipeline(this: This, pipeline: This) {
 
 /// Clears the attached native producer for a new list generation.
 ///
-/// `Reset` starts the generation empty; the previous recording's pipeline and
-/// bindings never leak into it. The subsequent initial-PSO bind, if any, is
-/// applied after this.
+/// `Reset` starts the generation empty except for the compute binding the list
+/// carried over (see `MetalList::reset`); the previous recording's graphics,
+/// mesh, bindings and commands never leak into it. The subsequent initial-PSO
+/// bind, if any, is applied after this and replaces the carried compute
+/// binding when it names a compute PSO.
 #[cfg(any(windows, test))]
 fn reset_native(this: This) {
     // SAFETY: the title passes one of our lists.
@@ -8379,8 +8383,11 @@ mod tests {
     /// list generation").
     ///
     /// `Reset` to a different initial PSO binds the new one and encodes no bind
-    /// to the old one; `Reset` with a null initial PSO clears the stage and the
-    /// next indirect dispatch is refused for the same named reason.
+    /// to the old one. `Reset` with a null initial PSO binds nothing but keeps
+    /// the compute binding the list carried over: D3D12 leaves command-list
+    /// state undefined after `Reset`, so the dispatch on the new generation
+    /// runs with the last compute PSO the list bound (here B), counted as a
+    /// carried dispatch rather than refused. A fresh list inherits no carry.
     #[cfg(not(windows))]
     #[test]
     fn an_initial_compute_pso_binds_before_an_indirect_dispatch() {
@@ -8511,11 +8518,42 @@ mod tests {
             );
         }
 
-        // Reset with a null initial PSO clears the stage: no bind, no dispatch.
+        // Reset with a null initial PSO: nothing is bound by the reset, but the
+        // compute binding carries over (D3D12 leaves post-Reset state
+        // undefined). The new generation dispatches with B, counted as carried.
+        let carried_before = crate::native_metal::telemetry::compute_dispatch_carried_count();
         assert_eq!(reset(list, allocator, null), S_OK);
         {
             // SAFETY: the title passes one of our lists.
             let record = unsafe { &*list.cast::<List>() };
+            let mut metal = record.metal.lock().unwrap_or_else(|e| e.into_inner());
+            let metal = metal.as_mut().expect("a native producer is attached");
+            let commands = dispatch_and_flush(metal);
+            assert!(
+                commands.iter().any(|command| matches!(
+                    command,
+                    CommandV3::ExecuteIndirectDispatch(dispatch)
+                        if dispatch.pipeline_id == PIPELINE_B
+                )),
+                "the null reset carries the last compute PSO: {commands:?}"
+            );
+            assert_eq!(
+                crate::native_metal::telemetry::compute_dispatch_carried_count(),
+                carried_before + 1,
+                "the dispatch on the carried binding is counted"
+            );
+        }
+
+        // A fresh list does not inherit another list's carry: it starts with no
+        // compute binding, so the same indirect dispatch is the named refusal.
+        let mut fresh = null;
+        assert_eq!(
+            create_list(null, 0, 0, allocator, null, &LIST_IIDS[1], &mut fresh),
+            S_OK
+        );
+        {
+            // SAFETY: `create_list` returned one of our lists.
+            let record = unsafe { &*fresh.cast::<List>() };
             let mut metal = record.metal.lock().unwrap_or_else(|e| e.into_inner());
             let metal = metal.as_mut().expect("a native producer is attached");
             metal
@@ -8525,14 +8563,15 @@ mod tests {
             let error = metal
                 .producer_mut()
                 .execute_indirect_dispatch(indirect())
-                .expect_err("a null initial PSO clears the compute stage");
+                .expect_err("a fresh list carries no compute binding");
             assert!(
                 error
                     .to_string()
                     .contains("no compute pipeline was bound on this list generation"),
-                "the refusal names the cleared generation: {error}"
+                "the fresh list names its own empty generation: {error}"
             );
         }
+        assert_eq!(release(fresh), 0);
 
         test_pipelines::forget(a);
         test_pipelines::forget(b);
