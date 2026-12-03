@@ -50,6 +50,9 @@ pub mod external;
 pub mod fence;
 pub mod frame;
 mod hold;
+/// Guest backing held until the host's completion page proves the submission
+/// that recorded it retired (ADR-017: the reply follows commit, not completion).
+pub use hold::RetainedPins;
 #[cfg(windows)]
 mod host;
 #[cfg(windows)]

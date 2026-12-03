@@ -1656,10 +1656,11 @@ pub(crate) fn metal_failures(this: This) -> u64 {
 ///
 /// A descriptor table served by the Cycle 47 cache contributes a lease word
 /// instead of resolver pins: the cache holds one pin set per table and every
-/// list that binds it names a lease. Splitting the vector here releases those
-/// leases after the completion, so an evicted table's pins retire exactly when
-/// the last list that names them is done; only real resolver tokens are
-/// returned for the queue to retire.
+/// list that binds it names a lease. The words are returned unsplit, because
+/// both the lease release and the resolver retirement have to wait for the
+/// completion that ran the list (ADR-017: the reply follows commit, not
+/// completion). `native_metal::queue` splits and retires them once the shared
+/// page proves the submission retired.
 #[cfg(windows)]
 pub(crate) fn take_retained(this: This) -> Vec<u64> {
     if this.is_null() {
@@ -1667,33 +1668,34 @@ pub(crate) fn take_retained(this: This) -> Vec<u64> {
     }
     // SAFETY: the title passes one of our lists.
     let list = unsafe { &*this.cast::<List>() };
-    let taken =
-        std::mem::take(&mut *list.metal_retained.lock().unwrap_or_else(|e| e.into_inner()));
-    crate::native_metal::table_cache::split_retained(taken)
+    std::mem::take(&mut *list.metal_retained.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
 /// Retires the guest pins a finished native recording still holds.
 ///
-/// [`take_retained`] splits the list's retained words into cached-table
-/// leases and real resolver pins. Releasing the leases is what lets the
-/// descriptor-table cache evict an entry once the last list naming it is done;
-/// without it every admitted entry stays leased for the session, the cache
-/// fills, and each later bind re-resolves the same table through the seam.
-/// The real pins are retired through the installed resolver, exactly where the
-/// queue used to be documented to retire them.
+/// [`take_retained`] returns the list's retained words: cached-table leases
+/// and real resolver pins. Both must stay alive until the GPU finished the
+/// recorded work. On the native path the version-3 reply is written after
+/// `commit`, not completion (ADR-017), so `Reset` (which D3D12 titles perform
+/// as soon as the list is submitted) cannot retire them. The words are held in
+/// `native_metal::queue` behind the newest submitted sequence and released by
+/// the fence poll that observes the shared page pass it.
 ///
-/// Only call this once the recorded work has run: `Reset` (D3D12 requires the
-/// GPU to be done with a list before it is reset) and the list's last release.
-/// The host's version-3 reply is synchronous, so `ExecuteCommandLists` has
-/// returned before either point is reached.
+/// The D3D12 reference host is synchronous (`ExecuteCommandLists` has run the
+/// work before it returns), so it still retires at the same point.
 #[cfg(windows)]
 fn retire_list_pins(this: This) {
     let retained = take_retained(this);
     if retained.is_empty() {
         return;
     }
+    if crate::backend::GpuBackend::from_env() == crate::backend::GpuBackend::Metal {
+        crate::native_metal::queue::hold_retained_after_last(&retained);
+        return;
+    }
     if let Some(resolver) = crate::native_metal::bindings::resolver() {
-        crate::native_metal::bindings::retire_all(&*resolver, &retained);
+        let tokens = crate::native_metal::table_cache::split_retained(retained);
+        crate::native_metal::bindings::retire_all(&*resolver, &tokens);
     }
 }
 
