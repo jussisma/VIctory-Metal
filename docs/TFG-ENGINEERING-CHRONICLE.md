@@ -17,7 +17,7 @@ Every engineering cycle follows an evidence-driven loop:
 
 ---
 
-## 2. Quantitative Progression Summary (Cycles 60–80)
+## 2. Quantitative Progression Summary (Cycles 60–81)
 
 | Milestone | Tag / Commit | Key Architectural Milestone | Cold Translation / Watchdog | Refused Submissions | Compute Dispatches Refused | Draws Refused | Presented Output Progression |
 |---|---|---|---|---:|---:|---:|---|
@@ -44,6 +44,7 @@ Every engineering cycle follows an evidence-driven loop:
 
 | Cycle 79 | `52e8eb35`, `d33ba216`, `c9a77e37`, `4c2b4183`, `51b6ba3b`, `0881c07d`, `addbab19`, `25b6121e`, `d091710a` | Concurrent graphics and mesh first binds, fence-keyed encode trails, full-size view-tracking buffers, direct mesh token resolution, presented-texture capture | `c79-armed4` reached the world command stream and stalled at fence 10437. `c79-armed6` presented 15,736 frames through its 540 s window. `c79-armed7` aborted at Metal startup. | 0 in `c79-armed6` | Five stalled pipeline identities matched to cached DXIL and Metal AIR | — | 12 distinct compiles entered the M4 Max gate together. `c79-armed6` recorded 0 GPU errors and 0 sample failures during first-run UI. Final world acceptance awaits recovery of IOSurface and a repeat boot. |
 | Cycle 80 | `9e8e1276`, `2928d809`, `a90a49fc` | Per-page guest-VA ownership index with an armable physical/section/share fault dump; format-aware rect-list fourth corner and a 2 KiB live glyph capture | `c80-world1` binary-identical to `902e6101`, consent crossed at f1800, 2,175 presents, `0` GPU faults, `0` failed samples, `0` refused submissions, `gpu_time slow=0`; the guest still faults at `+0x4e9b54a` | `0` | 13,998 / 13,998 encoded, 0 refused | `0` indexed | The GPU hang is gone. The crash is intermittent and now shows three corruption signatures (null object, garbage object, garbage `next`); the rect-list defect is fixed and proven, the live 14 bands are localised to the indexed text pipeline's projection reach. Lit-world gate open. |
+| Cycle 81 | `797c7f4e`, `6d5c4463`, `741a66f8`, `7b39a629`, `beba2ddf`, `0d93b9d9`, `20a24270` | Root-view `vVIE` record resolution; deferred signals, monotonic completion and ordered waits/page mappings; staged bottom-of-pipe writes and session fence rebase; bounded placed-heap tail watch; per-stage descriptor-table ownership | `c81-final` binary-identical, consent f1200, 1,902 presents, `0` GPU faults, `0` failed samples, `0` refusals, `gpu_time slow=0`; `+0x4e9b54a` persists and the tail watch names the title as the 64 KiB block reuser | `0` | 201,487 encoded, 0 refused, ~21,400 placeholders | `0` | 65/65 validation steps; legal-page thin text streaks unchanged (13); world gate open at 4 scene passes |
 
 ---
 
@@ -998,3 +999,152 @@ both `--all-targets` checks and `git diff --check`. Every Metal target ran with
 Evidence is under `.swarm/logs/c80-{regdump,writes,probe,attach,final,world1,world2}/`,
 `.swarm/logs/c80-validation-*`, `.swarm/logs/c80-glyph4-captures/` and
 `.swarm/reports/c80-kill-4e9b54a-and-world.md`.
+
+### Cycle 81 — The `vVIE` projection record, the per-stage table, and a title-side block reuse
+
+Cycle 81 attacked the two defects Cycle 80 localised: the 13 thin text streaks
+on the legal page and the `+0x4e9b54a` access violation at the tail of a 64 KiB
+block in a placed heap. It removed several real defects and, for the crash,
+produced a decisive negative: the block is reused **by the title itself**, not
+by a host write or an early completion.
+
+#### Architecture decisions and integration commits
+
+- **ADR-C81-1 — The streak census separates thin text streaks from a solid
+  highlight.** The raw `bands` count always included the legitimate
+  selected-row highlight (an 8–13 row full-width run), so raw `14 → 0` was
+  unattainable. `c73-streak-census.py` now also prints `streak_rows` /
+  `streak_bands` (bands at most 3 rows tall) and the report states both.
+  Baseline `c80-world1/shot-0060.png`: `22 rows / 14 bands / 14 streak_rows /
+  13 streak_bands`.
+- **ADR-C81-2 — A root CBV/SRV/UAV handle may be a descriptor slot
+  (`797c7f4e`).** `bind_graphics_root_view` passed the root view's guest address
+  straight to `root_buffer_view_page`, so a call carrying a tracked
+  descriptor-handle address bound the `vVIE` record's own storage; the
+  projection read was `[tag, index, generation]`. `descriptor::constant_view`
+  resolves a live record through the registry to the block it names, and
+  `list::resolve_root_view_address` applies it to graphics and compute root
+  views. Raw descriptors and ordinary buffer addresses are byte-identical.
+  `c81_vvie_projection_gpu`: fixed `stretched_rows=0 bands=0`, control `102`.
+- **ADR-C81-3 — Signals over unsent frames are deferred, completion is
+  monotonic, and waits/page mappings are ordered (`6d5c4463`).** A queue
+  `Signal` recorded while frames were still outbound completed at connect time
+  or on the first no-host poll; publication could be lowered by an out-of-order
+  poll; `queue::Wait` was a no-op on the native path and
+  `CopyPageMappingsBatchX` rewrote guest pages ahead of in-flight submissions.
+  All four are closed (named 10 s timeout where a wait is unavoidable).
+  `c81_fence_writers` fails 3/9 with the fixes forced back and passes 9/9.
+- **ADR-C81-4 — Native bottom-of-pipe writes are staged until completion and
+  the host fence is rebased on attach (`741a66f8`).** `defer_write` executed
+  `Write32/64BitValue` at record time because `host_list` is `None` for Metal;
+  a reset or re-recorded list still wrote guest memory. Writes are now staged
+  with the recording, armed after the host accepts the frame, and applied in
+  order once the contiguous completion value covers them. `reserve_fence` was
+  never rebased by `attach_shared_fence_page`, so a reconnect could publish an
+  internal fence above the new session's sequences; the attach path now drains
+  and rebases the session state.
+- **ADR-C81-5 — The fixed root-view path is not the live band path.** The live
+  census is unchanged by `797c7f4e`. The banded paragraph is the indexed
+  870-vertex text family (viewport 3840 × 2160, bounds ≈ 0.997 × 0.0425),
+  reading root slot 1, entries 0 / 3 / 4, with the 4×4 at entry 3 `+0x160`.
+  Its captured constant entry has `+0x160 = 45495676 000001ff 00000001` (a
+  `vVIE` record), and the root-1 base table stored for the slot is the fragment
+  stage's `Srv` texture table.
+- **ADR-C81-6 — The `+0x4e9b54a` block is reused by the title itself
+  (`7b39a629`).** A bounded tail watch registers every 64 KiB placed-heap block,
+  remembers its last `0x18` bytes, and checks descriptor record/attachment,
+  `WriteBufferImmediate`, staged bottom-of-pipe writes, DirectStorage physical
+  writes/windows and XMem remap at the fence poll and at the fault. On the third
+  armed boot it caught the overwrite three seconds before the crash
+  (`site=title`, before `…18ed784701000000…`, after
+  `ffff007e00000000 ffff007e ffff007e ffff007e 0f000000`, seq 21273, frame
+  3333); no host site overlapped. The fault then read
+  `0x7e00ffff7e01000b` with `rcx=0x7e00ffff7e00ffff`. One armed boot
+  (`c81-tail2`) survived the guest fault (`BOOT_RC=0`, 3,417 frames) and hit
+  the pre-existing post-consent GPU address-fault class (`errors=3614`).
+- **ADR-C81-7 — Descriptor-table storage is per-stage (`0d93b9d9`).** Binds are
+  stored as `StageTableBind { mask, generation, table }` and a stage selects the
+  newest bind whose mask contains it; `staged_tables` emits one base slice per
+  stage mask and `translated_table_requests` carries the reading stage mask.
+  The two-stage test prints `vertex_kind=Cbv entry3=0x160+0x40
+  fragment_kind=Srv slices=2` and fails under the old single-key behaviour. The
+  live streaks survive it: the audit now shows graphics text resolutions reading
+  a real 4×4, with the residual on root-1 entry-3 requests carrying
+  `stage_mask=0x10` (compute), and the wire heap cell is per `(root, index)`.
+
+- **ADR-C81-8 — The per-stage bind stays on its fast path (`20a24270`).** The
+  per-stage work added a stage-mask lookup and a linear memo scan to every
+  descriptor bind, and on the non-Windows branch `record_table` returned `0`,
+  which overwrote the memo's real mask so every repeat missed. The stage mask
+  is cached per layout, the memo is a `(slot, mask)` map, and the non-Windows
+  bind keeps the computed mask. Cycle 66's descriptor class went from `0.90x`
+  the reference back to `3.6–4.3x` (`~36–40 ns`).
+
+#### Live measurements
+
+| boot | source | window | presents | consent | GPU errors | failed samples | refusals | outcome |
+|---|---|---|---:|---|---:|---:|---:|---|
+| `c81-final` | `200c4687` | 540 s | 1,902 | f1200 | 0 | 0 | 0 | `+0x4e9b54a` after consent |
+| `c81-diag1` | `200c4687` | 300 s | 3,685 | f3600 | 0 | 0 | 0 | `+0x4e9b54a`, ledger armed |
+| `c81-tail2` | `6e26eced` | 300 s | 3,417 | f3240 | **3,614** | 0 | 0 | survived `+0x4e9b54a`, post-consent GPU address fault |
+| `c81-tail3` | `6e26eced` | 300 s | 3,333 | f3180 | 0 | 0 | 0 | `+0x4e9b54a`, tail watch fired |
+| `C81-PERSTAGE-1` | `fa0aabb2` | 300 s | — | f3600 | 0 | 0 | 0 | `+0x4e9b54a`; bands 13 |
+
+`c81-final` is binary-identical (`sha256.before == .after`) and recorded
+`gpu_time buffers=8916 total_ms=6730 max_ms=55 slow=0`,
+`gpu_fault_summary errors=0`, `pass_sample_failures=0`,
+`host_refused_submissions=0`, transport/graphics p50/p95/p99 =
+2.49/5.56/16.78 ms at ~70 fps on the last snapshot. The framegraph peak is
+`scene_passes=4 scene_draws=46 scene_nonzero_pixels=12288
+scene_max_rgba=249,249,249,255` at frame 1200; frame 600 reports
+`scene_nonzero_pixels=16384 scene_max_rgba=152,73,156,255`. The strict world
+gate (20+ scene passes and a lit world frame) is **not met**.
+
+The legal-page census is unchanged: `c81-final/shot-0060.png` reports
+`stretched_rows=18 bands=14 streak_rows=14 streak_bands=13`, the same 13 thin
+streaks as `c80-world1`.
+
+#### Hardware observations
+
+The serialized matrix on `20a24270` passed **65 of 65 steps**: both optimized
+builds, 954 `victory-metal` library tests (11 ignored), 460 shader tests, 742
+`victory-gpu` library tests (1 ignored), 89 `victory-hle` library tests, every
+checked-in Metal `*_gpu` target for Cycles 66–81 (including the eight new Cycle
+81 targets), the mesh fault attribution and xmem ownership targets, 16
+`victory-gpu` targets, both `--all-targets` checks plus the `victory-gpu`
+Windows all-targets check, and `git diff --check`. Every Metal target ran with
+`MTL_DEBUG_LAYER=1`, one at a time, inside the GPU lock. The per-stage bind
+change initially tripped the Cycle 66 descriptor cost harness (`0.90x`); the
+memo and mask fast path at `20a24270` restores it to `3.6–4.3x`.
+
+#### Negative results
+
+* The root-view `vVIE` fix, the named-entry block alias and per-stage table
+  ownership are each correct and proven on hardware, and none of them changes
+  the live 13 thin streaks. The residual is a compute-stage/compute-root table
+  entry (or another projection source), not the graphics stage collision.
+* The five ordering fixes do not remove `+0x4e9b54a`; the tail watch proves the
+  overwrite is a title write, so more host-side ordering work is not indicated.
+* The wave-1 resolver compiled on aarch64 but not for the guest target
+  (`crate::descriptor_view_slot` instead of the same-module function, hidden by
+  `#[cfg(windows)]`); fixed at `b42872ee`, and the Windows `victory-gpu`
+  all-targets check was added to the matrix.
+* The first probe boot on the fixed binary still captures the Cycle 80 shape;
+  the named-entry table label (`table-ff01-entry-0`) is a wire
+  `DescriptorTableV3`, not the root-view arm.
+
+#### Open gates
+
+0. **Strict world gate not met:** `errors=0`, `sample_failures=0`,
+   `refusals=0`, `gpu_time slow=0`, but `scene_passes=4` peak and no lit world
+   frame.
+1. **Live text bands not removed.** The remaining lead is the root-1 entry-3
+   request with `stage_mask=0x10` (compute) naming the registry page, and the
+   per-`(root, index)` wire heap cell cannot carry two tables at one index.
+2. **`+0x4e9b54a` is title-side block reuse.** The next step is the title
+   thread's allocator/completion path, not another host writer.
+3. The post-consent GPU address fault/hang (`errors=3,614` in `c81-tail2`) is
+   unchanged and follows once the guest fault is survived.
+4. `compute_dispatch_placeholder` remains ~21,000 per boot, with 686 unresolved
+   compute root views and the residual no-compute-pipeline refusals from
+   Cycle 77.
