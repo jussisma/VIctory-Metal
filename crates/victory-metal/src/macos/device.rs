@@ -317,6 +317,11 @@ pub(crate) struct DeviceState {
     /// v3 list identities already executed or executing.
     executed_lists: HashSet<(u64, u32)>,
     executed_list_order: VecDeque<(u64, u32)>,
+    /// C78: v3 list identities a submission has claimed and is still preparing
+    /// or committing. The submission no longer holds the state lock across its
+    /// commit, so a retried duplicate is answered from this claim instead of
+    /// re-executing the same list concurrently.
+    executing_lists: HashSet<(u64, u32)>,
     /// `MTLDepthStencilState` objects built from wire depth/stencil commands.
     depth_states: DepthStencilCache,
     /// ADR-053: opt-in draw trace, armed on the first traced encode.
@@ -348,6 +353,34 @@ impl DeviceState {
 
     fn list_was_executed(&self, list_id: u64, list_generation: u32) -> bool {
         self.executed_lists.contains(&(list_id, list_generation))
+    }
+
+    /// Claims a v3 list for execution.
+    ///
+    /// Returns `false` when the list already executed or another submission is
+    /// still holding the claim; both are answered as `AlreadyExecuted`, which
+    /// is the reply the serialized path used to return once the first
+    /// submission finished (C78).
+    fn claim_list(&mut self, list_id: u64, list_generation: u32) -> bool {
+        let identity = (list_id, list_generation);
+        if self.list_was_executed(list_id, list_generation)
+            || self.executing_lists.contains(&identity)
+        {
+            return false;
+        }
+        self.executing_lists.insert(identity);
+        true
+    }
+
+    /// Marks a claimed list executed and releases its claim.
+    fn finish_list(&mut self, list_id: u64, list_generation: u32) {
+        self.executing_lists.remove(&(list_id, list_generation));
+        self.mark_list_executed(list_id, list_generation);
+    }
+
+    /// Releases a claimed list without marking it executed (a refusal).
+    fn release_list_claim(&mut self, list_id: u64, list_generation: u32) {
+        self.executing_lists.remove(&(list_id, list_generation));
     }
 }
 
@@ -857,7 +890,7 @@ unsafe extern "C" fn completion_block_invoke(
     command_buffer: objc::Id,
 ) {
     // SAFETY: the caller is libdispatch invoking a block literal built by
-    // `DirectMetalTransport::commit_async`; `state` outlives every committed
+    // `DirectMetalTransport::commit_reserved`; `state` outlives every committed
     // buffer because `Drop` waits for the pipeline to drain.
     let (state, fence) = unsafe { (&*(*block).state, (*block).fence) };
     // SAFETY: `command_buffer` is a live `MTLCommandBuffer` at completion time.
@@ -1366,6 +1399,51 @@ fn resolve_frames_in_flight() -> usize {
 }
 
 /// Native Apple Metal backend implementing [`MetalTransport`].
+/// Process-wide observation of how long callers wait for the device state lock.
+///
+/// Disabled unless `VICTORY_METAL_STATE_LOCK_PROBE` is set before the first
+/// acquisition, so production pays nothing. C78's GPU tests arm it and assert
+/// that a submission or registration waits on the lock for well under a
+/// millisecond while another submission is parked on GPU backpressure.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StateLockWait {
+    /// Total microseconds spent waiting for the lock.
+    pub total_us: u64,
+    /// Longest single wait, in microseconds.
+    pub max_us: u64,
+    /// Number of acquisitions observed.
+    pub count: u64,
+}
+
+static STATE_LOCK_PROBE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+static STATE_LOCK_WAIT_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static STATE_LOCK_WAIT_MAX_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static STATE_LOCK_WAIT_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn state_lock_probe_armed() -> bool {
+    *STATE_LOCK_PROBE.get_or_init(|| std::env::var_os("VICTORY_METAL_STATE_LOCK_PROBE").is_some())
+}
+
+fn record_state_lock_wait(elapsed: Duration) {
+    use std::sync::atomic::Ordering;
+    let us = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
+    STATE_LOCK_WAIT_US.fetch_add(us, Ordering::Relaxed);
+    STATE_LOCK_WAIT_MAX_US.fetch_max(us, Ordering::Relaxed);
+    STATE_LOCK_WAIT_COUNT.fetch_add(1, Ordering::Relaxed);
+}
+
+/// The device-state lock wait measured since process start.
+///
+/// Zero counts unless `VICTORY_METAL_STATE_LOCK_PROBE` was set. C78 test seam.
+pub fn state_lock_wait_stats() -> StateLockWait {
+    use std::sync::atomic::Ordering;
+    StateLockWait {
+        total_us: STATE_LOCK_WAIT_US.load(Ordering::Relaxed),
+        max_us: STATE_LOCK_WAIT_MAX_US.load(Ordering::Relaxed),
+        count: STATE_LOCK_WAIT_COUNT.load(Ordering::Relaxed),
+    }
+}
+
 pub struct DirectMetalTransport {
     device: ObjcObject,
     queue: ObjcObject,
@@ -1498,6 +1576,13 @@ pub struct DirectMetalTransport {
     /// ADR-210: the compute pre-pass pipeline and synthesized rect-list index
     /// buffer every indirect rect-list draw shares, built once per device.
     rect_list_indirect: Mutex<RectListIndirectCache>,
+    /// C78: serializes the fence reservation and the commit registration of one
+    /// submission. The v3 submission no longer holds the device state lock
+    /// across `commit`, so this narrow mutex keeps commit order (and therefore
+    /// the completion watermark) equal to fence reservation order. It is never
+    /// held across a GPU wait by a submission that is merely parked in
+    /// `await_slot`: that wait happens before this lock is taken.
+    commit_order: Mutex<()>,
 }
 
 impl DirectMetalTransport {
@@ -1561,6 +1646,7 @@ impl DirectMetalTransport {
                 residency_textures: HashMap::new(),
                 executed_lists: HashSet::new(),
                 executed_list_order: VecDeque::new(),
+                executing_lists: HashSet::new(),
                 depth_states: DepthStencilCache::new(),
                 trace: None,
                 title: crate::macos::title_memory::TitleMemory::new(),
@@ -1594,6 +1680,7 @@ impl DirectMetalTransport {
             pass_target_scratch_allocations: std::sync::atomic::AtomicU64::new(0),
             pass_target_scratch_reuses: std::sync::atomic::AtomicU64::new(0),
             rect_list_indirect: Mutex::new(RectListIndirectCache::default()),
+            commit_order: Mutex::new(()),
         })
     }
 
@@ -1923,9 +2010,28 @@ impl DirectMetalTransport {
     /// reference must therefore drain the pipeline first
     /// ([`DirectMetalTransport::wait_for_gpu`]).
     pub(crate) fn lock_state(&self) -> Result<std::sync::MutexGuard<'_, DeviceState>, MetalError> {
-        self.state
+        let started = state_lock_probe_armed().then(Instant::now);
+        let guard = self
+            .state
             .lock()
-            .map_err(|_| MetalError::InternalError("Metal state mutex poisoned".to_string()))
+            .map_err(|_| MetalError::InternalError("Metal state mutex poisoned".to_string()))?;
+        if let Some(started) = started {
+            record_state_lock_wait(started.elapsed());
+        }
+        Ok(guard)
+    }
+
+    /// Serializes fence reservation and commit registration (C78).
+    ///
+    /// Taken only after `await_slot` has admitted the submission, so a parked
+    /// submission does not hold it. The guard must be held until the released
+    /// fence is registered in the completion watermark, which keeps commit
+    /// order equal to fence order now that `commit` runs outside the device
+    /// state lock.
+    fn lock_commit_order(&self) -> Result<std::sync::MutexGuard<'_, ()>, MetalError> {
+        self.commit_order
+            .lock()
+            .map_err(|_| MetalError::InternalError("commit order mutex poisoned".to_string()))
     }
 
     fn lock_async(&self) -> Result<std::sync::MutexGuard<'_, AsyncSubmitState>, MetalError> {
@@ -2308,6 +2414,12 @@ impl DirectMetalTransport {
 
     /// Commits an encoded submission and registers its completion handler.
     ///
+    /// C78: the caller has already admitted an in-flight slot
+    /// ([`Self::await_slot`]) and holds the commit-order mutex, so this function
+    /// reserves the fence, pins the staging objects and registers the command
+    /// buffer without the device state lock. `await_slot`'s bounded GPU wait and
+    /// `retire_pin`'s backpressure wait therefore no longer run under that lock.
+    ///
     /// The handler is attached before `commit`, so Metal cannot finish the
     /// buffer before the publication path exists. The reply status is decided by
     /// pre-GPU validation only; GPU status is reported through the shared page
@@ -2318,7 +2430,7 @@ impl DirectMetalTransport {
     /// uncommitted buffer first would expose it to a concurrent `wait_on_buffer`.
     /// The fence is reserved first, so the pin is behind a value no published
     /// completion can cover yet.
-    fn commit_async(
+    fn commit_reserved(
         &self,
         encoded: EncodedSubmission,
         sequence: u32,
@@ -4281,6 +4393,13 @@ impl DirectMetalTransport {
         let _pool = AutoreleasePool::new();
         // Hold the state lock through synchronous completion so registered
         // buffers and pipelines cannot be released while the GPU uses them.
+        //
+        // C78 exception (named, deliberate): this is the legacy synchronous
+        // version-1 batch. It returns the GPU result itself and binds borrowed
+        // `state` objects into the command buffer, so the guard must outlive
+        // `waitUntilCompleted`. It is not the v3 submission/present/registration
+        // path; the native host submits v3, where `commit_reserved` runs with no
+        // `DeviceState` guard alive.
         let state = self
             .state
             .lock()
@@ -4461,6 +4580,8 @@ impl DirectMetalTransport {
         }
 
         // SAFETY: `cb` is a valid command buffer with every encoder closed.
+        // C78 exception: the legacy synchronous v1 batch waits here with the
+        // state guard held (see `submit_batch`); the v3 commit path does not.
         unsafe {
             objc::msg_send_void_0(cb, objc::sel(c"commit"));
             objc::msg_send_void_0(cb, objc::sel(c"waitUntilCompleted"));
@@ -4707,6 +4828,8 @@ impl DirectMetalTransport {
             );
             objc::msg_send_void_0(enc, objc::sel(c"endEncoding"));
             objc::msg_send_void_0(cb, objc::sel(c"commit"));
+            // C78 exception: this synchronous UAV helper (not the v3 submit
+            // path) holds the state guard while it waits for its own result.
             objc::msg_send_void_0(cb, objc::sel(c"waitUntilCompleted"));
         }
 
@@ -21430,6 +21553,356 @@ fn registry_error(error: RegistryError) -> MetalError {
     }
 }
 
+/// One graphics/mesh pipeline selection a submission will make, with the pass
+/// attachment facts that decide which lazily compiled variant it needs.
+///
+/// C78: the submission collects these under a short state-lock hold, compiles
+/// the missing variants with the lock released, then reacquires it. Every
+/// `OnceLock`/`FormatVariants` cache the prepare path consults is therefore
+/// already warm, so no `newRenderPipelineState...` call runs under
+/// `DirectMetalTransport::state`.
+struct PipelineVariantPlan {
+    stage: PipelineStage,
+    depth_only: Option<Arc<crate::macos::registry::DepthOnlyPipeline>>,
+    colour_pass: Option<Arc<crate::macos::registry::ColourPassPipeline>>,
+    formats: Option<Arc<crate::macos::registry::FormatVariants>>,
+    declared_colors: Vec<u32>,
+    declared_depth: u32,
+    declared_depth_only: bool,
+    samples: u32,
+    pass_colors: Vec<u32>,
+    pass_depth: u32,
+    pass_samples: u32,
+}
+
+/// The attachment facts of one render pass, as the variant predicates see them.
+struct PassAttachmentFacts {
+    /// The pass's colour attachment formats (`MTLPixelFormat` numbers).
+    colors: Vec<u32>,
+    /// The pass's depth attachment format, or `0`.
+    depth: u32,
+    /// The pass's raster sample count.
+    samples: u32,
+}
+
+/// Resolves a texture handle without emitting attachment telemetry.
+///
+/// The pre-pass runs before the real prepare; a failure here must stay silent
+/// so the prepare's named refusal is the only one counted.
+fn quiet_resolve_texture(
+    state: &DeviceState,
+    allocations: &HashMap<(u64, u32), VmBufferId>,
+    allocation_id: u64,
+    generation: u32,
+) -> Option<(objc::Id, crate::macos::render::TextureInfo)> {
+    if allocation_id == 0 || generation == 0 {
+        return None;
+    }
+    let registered = allocations.get(&(allocation_id, generation))?;
+    let raw = match state.textures.get(&registered.0) {
+        Some(texture) => texture.as_raw(),
+        None => resolve_registered_texture(state, registered.0)?,
+    };
+    texture_info(raw).ok().map(|info| (raw, info))
+}
+
+/// The colour/depth formats and sample count of one render pass, or `None` when
+/// the pre-pass cannot resolve them (the real prepare then names the refusal).
+fn pass_attachment_facts(
+    state: &DeviceState,
+    allocations: &HashMap<(u64, u32), VmBufferId>,
+    commands: &[CommandV3],
+    carried: &[usize],
+    body: &Range<usize>,
+    pass: &BeginRenderPass,
+) -> Option<PassAttachmentFacts> {
+    // The pass descriptor's twin decision reads the first selected pipeline's
+    // declared formats; mirror `prepare_render_segment` exactly.
+    let desired = first_pipeline_color_formats(state, commands, carried, body);
+    let mut colors = Vec::with_capacity(pass.colors.len());
+    let mut samples = 0u32;
+    for (index, color) in pass.colors.iter().enumerate() {
+        let (raw, info) =
+            quiet_resolve_texture(state, allocations, color.allocation_id, color.generation)?;
+        if !info.format.is_color() {
+            return None;
+        }
+        let mut format = color_attachment_view_format(info.format, color.view_format).ok()?;
+        if color.view_format == 0
+            && let Some(desired) = desired.as_ref().and_then(|formats| formats.get(index))
+            && let Some(twin) = srgb_twin(*desired, info.format)
+        {
+            format = twin;
+        }
+        let found = texture_sample_count(raw);
+        if samples != 0 && found != samples {
+            return None;
+        }
+        samples = found;
+        colors.push(format.mtl_pixel_format() as u32);
+    }
+    let mut depth = 0u32;
+    if let Some(depth_attachment) = &pass.depth_stencil {
+        let (raw, info) = quiet_resolve_texture(
+            state,
+            allocations,
+            depth_attachment.allocation_id,
+            depth_attachment.generation,
+        )?;
+        if !info.format.is_depth() {
+            return None;
+        }
+        let found = texture_sample_count(raw);
+        if samples != 0 && found != samples {
+            return None;
+        }
+        samples = found;
+        depth = info.format.mtl_pixel_format() as u32;
+    }
+    if colors.is_empty() && depth == 0 {
+        return None;
+    }
+    Some(PassAttachmentFacts {
+        colors,
+        depth,
+        samples,
+    })
+}
+
+/// Looks up a content-hashed pipeline entry without recording a miss site.
+fn content_pipeline_entry<'a>(
+    state: &'a DeviceState,
+    id: u64,
+    stage: PipelineStage,
+) -> Option<&'a crate::macos::registry::PipelineEntry> {
+    let pipeline = state.content_pipelines.get(&id)?;
+    let registry = state.pipeline_registry.as_ref()?;
+    let entry = registry.get(*pipeline)?;
+    (entry.stage() == stage).then_some(entry)
+}
+
+/// Collects every colour-format/depth-only/colour-pass variant a submission
+/// will need, so the compiles can run with the state lock released.
+fn collect_pipeline_variant_plans(
+    state: &DeviceState,
+    allocations: &HashMap<(u64, u32), VmBufferId>,
+    commands: &[CommandV3],
+    plan: &[crate::macos::render::Segment],
+) -> Vec<PipelineVariantPlan> {
+    use crate::macos::render::SegmentKind;
+    let passes: Vec<&BeginRenderPass> = commands
+        .iter()
+        .filter_map(|command| match command {
+            CommandV3::BeginRenderPass(pass) => Some(pass),
+            _ => None,
+        })
+        .collect();
+    let mut plans = Vec::new();
+    for segment in plan {
+        let SegmentKind::Render {
+            pass_index,
+            carried,
+            body,
+        } = &segment.kind
+        else {
+            continue;
+        };
+        let Some(pass) = passes.get(*pass_index) else {
+            continue;
+        };
+        let Some(facts) = pass_attachment_facts(state, allocations, commands, carried, body, pass)
+        else {
+            continue;
+        };
+        for index in carried.iter().copied().chain(body.clone()) {
+            let (id, stage) = match &commands[index] {
+                CommandV3::SetGraphicsPipeline(pipeline) => {
+                    (pipeline.pipeline_id, PipelineStage::Graphics)
+                }
+                CommandV3::SetPipeline(pipeline) => (pipeline.pipeline_id, PipelineStage::Graphics),
+                CommandV3::SetMeshPipeline(pipeline) => (pipeline.pipeline_id, PipelineStage::Mesh),
+                _ => continue,
+            };
+            // A legacy host pipeline carries its own compiled object.
+            let legacy = match stage {
+                PipelineStage::Graphics => state.render_pipelines.contains_key(&id),
+                PipelineStage::Mesh => state.mesh_pipelines.contains_key(&id),
+                PipelineStage::Compute => true,
+            };
+            if legacy {
+                continue;
+            }
+            let Some(entry) = content_pipeline_entry(state, id, stage) else {
+                continue;
+            };
+            let declared = entry.state();
+            plans.push(PipelineVariantPlan {
+                stage,
+                depth_only: entry.depth_only_variant(),
+                colour_pass: entry.colour_pass_variant(),
+                formats: entry.format_variants(),
+                declared_colors: declared
+                    .color_formats
+                    .iter()
+                    .map(|format| format.mtl_pixel_format() as u32)
+                    .collect(),
+                declared_depth: declared
+                    .depth_format
+                    .map_or(0, |format| format.mtl_pixel_format() as u32),
+                declared_depth_only: declared.fragment_entry.as_deref().is_none_or(str::is_empty),
+                samples: entry.raster_sample_count(),
+                pass_colors: facts.colors.clone(),
+                pass_depth: facts.depth,
+                pass_samples: facts.samples,
+            });
+        }
+    }
+    plans
+}
+
+/// Builds the variants a [`PipelineVariantPlan`] names, mirroring the exact
+/// predicates of `build_render_ops` so the caches are hit later.
+fn build_pipeline_variant_plans(device: objc::Id, plans: &[PipelineVariantPlan]) {
+    for plan in plans {
+        match plan.stage {
+            PipelineStage::Graphics => {
+                let depth_only = if plan.pass_colors.is_empty()
+                    && plan.pass_depth != 0
+                    && plan.declared_depth == plan.pass_depth
+                    && plan.samples == plan.pass_samples
+                {
+                    plan.depth_only
+                        .as_ref()
+                        .and_then(|variant| variant.raw(device))
+                } else {
+                    None
+                };
+                let colour_pass = if depth_only.is_none()
+                    && plan.declared_depth_only
+                    && !plan.pass_colors.is_empty()
+                    && plan.declared_depth == plan.pass_depth
+                    && plan.samples == plan.pass_samples
+                {
+                    plan.colour_pass
+                        .as_ref()
+                        .and_then(|variant| variant.raw(device))
+                } else {
+                    None
+                };
+                if depth_only.is_none() && colour_pass.is_none() {
+                    let declared = if !plan.declared_depth_only || colour_pass.is_some() {
+                        plan.declared_colors.clone()
+                    } else {
+                        Vec::new()
+                    };
+                    if plan.declared_depth == plan.pass_depth
+                        && plan.samples == plan.pass_samples
+                        && let Some(formats) = plan.formats.as_ref()
+                    {
+                        let _ = formats.get(device, &declared, &plan.pass_colors);
+                    }
+                }
+            }
+            PipelineStage::Mesh => {
+                let depth_only = if plan.pass_colors.is_empty() && plan.pass_depth != 0 {
+                    plan.depth_only
+                        .as_ref()
+                        .and_then(|variant| variant.raw(device))
+                } else {
+                    None
+                };
+                if depth_only.is_none()
+                    && plan.declared_depth == plan.pass_depth
+                    && plan.samples == plan.pass_samples
+                    && let Some(formats) = plan.formats.as_ref()
+                {
+                    let _ = formats.get(device, &plan.declared_colors, &plan.pass_colors);
+                }
+            }
+            PipelineStage::Compute => {}
+        }
+    }
+}
+
+/// C78: holds a v3 list identity claimed by one in-flight submission.
+///
+/// The claim is removed when the submission refuses or its commit fails, and is
+/// converted into the executed-list entry after the commit. `Drop` clears it as
+/// a last resort, after any inner `DeviceState` guard has already been released
+/// (the guard lives in the prepare helper, inside this value's lifetime).
+struct ListClaimGuard<'a> {
+    transport: &'a DirectMetalTransport,
+    key: Option<(u64, u32)>,
+    armed: bool,
+}
+
+impl<'a> ListClaimGuard<'a> {
+    fn new(transport: &'a DirectMetalTransport, key: Option<(u64, u32)>) -> Self {
+        Self {
+            transport,
+            key,
+            armed: false,
+        }
+    }
+
+    /// Claims the list. `false` means it already executed or is executing,
+    /// which the caller answers exactly as `AlreadyExecuted`.
+    fn claim(&mut self, state: &mut DeviceState) -> bool {
+        let Some((list_id, generation)) = self.key else {
+            return true;
+        };
+        if !state.claim_list(list_id, generation) {
+            return false;
+        }
+        self.armed = true;
+        true
+    }
+
+    /// Records the list as executed and releases the claim.
+    fn finish(&mut self, state: &mut DeviceState) {
+        if let Some((list_id, generation)) = self.key {
+            state.finish_list(list_id, generation);
+        }
+        self.armed = false;
+    }
+}
+
+impl Drop for ListClaimGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let Some((list_id, generation)) = self.key else {
+            return;
+        };
+        if let Ok(mut state) = self.transport.state.lock() {
+            state.release_list_claim(list_id, generation);
+        }
+    }
+}
+
+/// Outcome of the state-locked preparation phase of one v3 submission (C78).
+struct PreparedV3 {
+    encoded: EncodedSubmission,
+    visibility: Option<PendingVisibility>,
+    rect_list_rewrites: Vec<PendingRectListRewrite>,
+    trace_sample: Option<crate::macos::trace::TraceTarget>,
+    scene_targets: Vec<crate::macos::trace::TraceTarget>,
+    texture_samples: Vec<crate::macos::trace::PendingTextureSample>,
+    has_present: bool,
+    stats: EncoderStats,
+    site: (&'static str, usize),
+    trace_wait: bool,
+}
+
+enum V3Outcome {
+    /// The submission was answered without encoding: a refusal, an
+    /// `AlreadyExecuted` claim, or a submission that encoded nothing.
+    Reply(Reply, EncoderStats),
+    /// The command buffer is encoded and ready to commit outside the lock.
+    Ready(PreparedV3),
+}
+
 /// Validates every handle and bound and builds the executable segment plan.
 fn apply_descriptor_heap_updates(
     state: &mut DeviceState,
@@ -22419,78 +22892,30 @@ impl DirectMetalTransport {
         self.submit_v3_with_stats_and_plan(submission, allocations, None)
     }
 
-    /// [`Self::submit_v3_with_stats`] with the guest's root-argument plan.
+    /// The state-locked preparation phase of one v3 submission (C78).
     ///
-    /// Every `SetRootConstants`/`SetRootBufferView`/`SetDescriptorTable` is
-    /// resolved through the plan entry for its title slot, so a title
-    /// root-parameter index binds the parameter the *translated* root signature
-    /// declares at that register rather than the flattened parameter at the same
-    /// index. A submission without a plan (or without an entry for a slot) keeps
-    /// the legacy wire-slot lookup.
-    pub fn submit_v3_with_stats_and_plan(
+    /// Everything here runs under the device state lock and performs no GPU
+    /// wait: `prepare_v3`, `sync_residency` and the command-buffer encode. The
+    /// commit, its backpressure wait and every GPU readback run in the caller
+    /// after this returns, with no state guard alive.
+    fn prepare_v3_locked(
         &self,
         submission: &SubmissionV3,
         allocations: &HashMap<(u64, u32), VmBufferId>,
         root_plan: Option<&RootParameterPlan>,
-    ) -> Result<(Reply, EncoderStats), MetalError> {
-        if submission.sequence == 0 {
-            return Err(MetalError::InvalidArg(
-                "submission sequence must be nonzero",
-            ));
-        }
-        if submission.commands.len() > crate::wire_v3::MAX_COMMANDS_V3 {
-            return Err(MetalError::InvalidArg(
-                "submission exceeds the v3 command limit",
-            ));
-        }
-        if let Some(list) = submission.list
-            && (list.list_id == 0 || list.list_generation == 0)
-        {
-            return Err(MetalError::InvalidArg(
-                "list identity fields must be nonzero",
-            ));
-        }
+        plan: &[crate::macos::render::Segment],
+        claim: &mut ListClaimGuard<'_>,
+    ) -> Result<V3Outcome, MetalError> {
         let reply = |status| Reply {
             sequence: submission.sequence,
             status,
         };
-        let plan = match plan_encoder_segments(&submission.commands) {
-            Ok(plan) => plan,
-            Err(error) => {
-                self.note_refusal();
-                return Err(error);
-            }
-        };
-        let _pool = AutoreleasePool::new();
-        // Cycle 73B: name the state-lock holder, not only the waiter. The
-        // guard is declared after this scope so it releases before the hold is
-        // recorded.
         let _hold =
             crate::pipeline_timing::LockHold::new(crate::pipeline_timing::Bucket::SubmitHold);
         let mut state = self.lock_state()?;
-        apply_descriptor_heap_updates(&mut state, &submission.commands)?;
         state.whole_heaps.begin();
         // Frame boundary: release staging work the GPU already finished with.
         let _ = self.drain_retired();
-        let list_key = submission
-            .list
-            .map(|list| (list.list_id, list.list_generation));
-        if let Some((list_id, generation)) = list_key
-            && state.list_was_executed(list_id, generation)
-        {
-            self.note_refusal();
-            return Ok((reply(ReplyStatus::AlreadyExecuted), EncoderStats::default()));
-        }
-        for command in &submission.commands {
-            if let CommandV3::Present(present) = command
-                && !state.surfaces.contains_key(&present.surface_id)
-            {
-                note_unknown_site("surface");
-                self.note_refusal();
-                return Ok((reply(ReplyStatus::UnknownHandle), EncoderStats::default()));
-            }
-        }
-
         if let Some(point) = trace::audit_point() {
             for command in &submission.commands {
                 if let CommandV3::Present(present) = command
@@ -22548,14 +22973,17 @@ impl DirectMetalTransport {
             self,
             allocations,
             &submission.commands,
-            &plan,
+            plan,
             root_plan,
             u64::from(submission.sequence),
         ) {
             Ok(prepared) => prepared,
             Err(PrepareAbort::UnknownHandle) => {
                 self.note_refusal();
-                return Ok((reply(ReplyStatus::UnknownHandle), EncoderStats::default()));
+                return Ok(V3Outcome::Reply(
+                    reply(ReplyStatus::UnknownHandle),
+                    EncoderStats::default(),
+                ));
             }
             Err(PrepareAbort::Error(error)) => {
                 self.note_refusal();
@@ -22565,9 +22993,7 @@ impl DirectMetalTransport {
 
         let mut stats = EncoderStats::default();
         if prepared.is_empty() {
-            if let Some((list_id, generation)) = list_key {
-                state.mark_list_executed(list_id, generation);
-            }
+            claim.finish(&mut state);
             // Nothing was encoded, so nothing can still be reading: complete the
             // sequence through the same watermark path a completion handler
             // uses, never across an in-flight command buffer.
@@ -22581,7 +23007,7 @@ impl DirectMetalTransport {
             {
                 self.note_refusal();
             }
-            return Ok((reply(ReplyStatus::Ok), stats));
+            return Ok(V3Outcome::Reply(reply(ReplyStatus::Ok), stats));
         }
 
         // ADR-053: the first pass of a traced submission is sampled after its
@@ -22663,40 +23089,198 @@ impl DirectMetalTransport {
             .unwrap_or(("command buffer", 0));
         let trace_wait =
             trace_sample.is_some() || !texture_samples.is_empty() || !scene_targets.is_empty();
-        let fence = self.commit_async(
+        Ok(V3Outcome::Ready(PreparedV3 {
             encoded,
-            submission.sequence,
-            site,
-            trace_wait,
             visibility,
             rect_list_rewrites,
-        )?;
-        state.whole_heaps.commit(fence);
-        if let Some(target) = trace_sample {
+            trace_sample,
+            scene_targets,
+            texture_samples,
+            has_present,
+            stats,
+            site,
+            trace_wait,
+        }))
+    }
+
+    /// [`Self::submit_v3_with_stats`] with the guest's root-argument plan.
+    ///
+    /// Every `SetRootConstants`/`SetRootBufferView`/`SetDescriptorTable` is
+    /// resolved through the plan entry for its title slot, so a title
+    /// root-parameter index binds the parameter the *translated* root signature
+    /// declares at that register rather than the flattened parameter at the same
+    /// index. A submission without a plan (or without an entry for a slot) keeps
+    /// the legacy wire-slot lookup.
+    pub fn submit_v3_with_stats_and_plan(
+        &self,
+        submission: &SubmissionV3,
+        allocations: &HashMap<(u64, u32), VmBufferId>,
+        root_plan: Option<&RootParameterPlan>,
+    ) -> Result<(Reply, EncoderStats), MetalError> {
+        if submission.sequence == 0 {
+            return Err(MetalError::InvalidArg(
+                "submission sequence must be nonzero",
+            ));
+        }
+        if submission.commands.len() > crate::wire_v3::MAX_COMMANDS_V3 {
+            return Err(MetalError::InvalidArg(
+                "submission exceeds the v3 command limit",
+            ));
+        }
+        if let Some(list) = submission.list
+            && (list.list_id == 0 || list.list_generation == 0)
+        {
+            return Err(MetalError::InvalidArg(
+                "list identity fields must be nonzero",
+            ));
+        }
+        let reply = |status| Reply {
+            sequence: submission.sequence,
+            status,
+        };
+        let plan = match plan_encoder_segments(&submission.commands) {
+            Ok(plan) => plan,
+            Err(error) => {
+                self.note_refusal();
+                return Err(error);
+            }
+        };
+        let _pool = AutoreleasePool::new();
+        let list_key = submission
+            .list
+            .map(|list| (list.list_id, list.list_generation));
+
+        // Phase 1 (brief state lock): apply this submission's whole-heap
+        // updates, claim its list identity, validate its surfaces and map every
+        // pipeline selection to the lazy variants it may need. Claiming first
+        // keeps a retried duplicate answered as already executed even while the
+        // first submission is compiling off-lock.
+        let mut claim = ListClaimGuard::new(self, list_key);
+        let variant_plans = {
+            let _hold =
+                crate::pipeline_timing::LockHold::new(crate::pipeline_timing::Bucket::SubmitHold);
+            let mut state = self.lock_state()?;
+            apply_descriptor_heap_updates(&mut state, &submission.commands)?;
+            if !claim.claim(&mut state) {
+                self.note_refusal();
+                return Ok((reply(ReplyStatus::AlreadyExecuted), EncoderStats::default()));
+            }
+            for command in &submission.commands {
+                if let CommandV3::Present(present) = command
+                    && !state.surfaces.contains_key(&present.surface_id)
+                {
+                    note_unknown_site("surface");
+                    self.note_refusal();
+                    return Ok((reply(ReplyStatus::UnknownHandle), EncoderStats::default()));
+                }
+            }
+            if plan.is_empty() {
+                Vec::new()
+            } else {
+                collect_pipeline_variant_plans(&state, allocations, &submission.commands, &plan)
+            }
+        };
+        // Phase 2 (no lock): build any missing colour-format, depth-only or
+        // colour-pass PSO outside `DirectMetalTransport::state`. The prepare
+        // below then hits the caches instead of compiling under the lock.
+        build_pipeline_variant_plans(self.device_raw(), &variant_plans);
+        drop(variant_plans);
+
+        // Phase 3 (no lock): admit an in-flight slot and then the commit order.
+        // `await_slot` is deliberately outside the commit-order mutex: a
+        // submission parked on GPU backpressure must not serialize another
+        // submission's commit (including a descriptor-only one). An empty-plan
+        // submission commits no GPU work, so it takes only the order mutex.
+        let _order = if plan.is_empty() {
+            self.lock_commit_order()?
+        } else {
+            {
+                let _wait = crate::pipeline_timing::Scope::new(
+                    crate::pipeline_timing::Bucket::Backpressure,
+                );
+                self.await_slot()?;
+            }
+            let order = self.lock_commit_order()?;
+            {
+                // Revalidate under the commit order: a submission already ahead
+                // of us may have committed while this thread waited for the
+                // order mutex.
+                let _wait = crate::pipeline_timing::Scope::new(
+                    crate::pipeline_timing::Bucket::Backpressure,
+                );
+                self.await_slot()?;
+            }
+            order
+        };
+
+        let prepared =
+            match self.prepare_v3_locked(submission, allocations, root_plan, &plan, &mut claim)? {
+                V3Outcome::Reply(reply, stats) => return Ok((reply, stats)),
+                V3Outcome::Ready(prepared) => prepared,
+            };
+
+        // Phase 4 (no lock): commit. `commit_reserved` performs the retire-queue
+        // pin and, for a traced submission, its own bounded
+        // `waitUntilCompleted`; neither may run while a `DeviceState` guard is
+        // alive.
+        let fence = {
+            let _wait =
+                crate::pipeline_timing::Scope::new(crate::pipeline_timing::Bucket::CommitWait);
+            self.commit_reserved(
+                prepared.encoded,
+                submission.sequence,
+                prepared.site,
+                prepared.trace_wait,
+                prepared.visibility,
+                prepared.rect_list_rewrites,
+            )?
+        };
+
+        // Phase 5 (brief state lock): bind the heap replicas to the committed
+        // fence. The commit-order guard has been held since before the prepare,
+        // so no other submission can have called `whole_heaps.begin()` and
+        // cleared the replica bookkeeping.
+        {
+            let _hold =
+                crate::pipeline_timing::LockHold::new(crate::pipeline_timing::Bucket::SubmitHold);
+            let mut state = self.lock_state()?;
+            state.whole_heaps.commit(fence);
+        }
+
+        // Phase 6 (no lock): the GPU readbacks of a traced/scene-probed
+        // submission. The command buffer already completed when `trace_wait`
+        // was set, so this is a CPU copy, never a lock-held GPU wait.
+        if let Some(target) = prepared.trace_sample {
             self.trace_sample_target(&target);
         }
-        if !scene_targets.is_empty() {
-            self.scene_sample_targets(&scene_targets);
+        if !prepared.scene_targets.is_empty() {
+            self.scene_sample_targets(&prepared.scene_targets);
         }
-        if !texture_samples.is_empty() {
+        if !prepared.texture_samples.is_empty() {
             crate::macos::trace::note_texture_submission();
-            self.trace_sample_textures(&texture_samples);
+            self.trace_sample_textures(&prepared.texture_samples);
         }
-        if let Some((list_id, generation)) = list_key {
-            state.mark_list_executed(list_id, generation);
+
+        // Phase 7 (brief state lock): record the list as executed and drain the
+        // present frame boundary.
+        {
+            let _hold =
+                crate::pipeline_timing::LockHold::new(crate::pipeline_timing::Bucket::SubmitHold);
+            let mut state = self.lock_state()?;
+            claim.finish(&mut state);
+            if prepared.has_present {
+                // Frame boundary: drain what the GPU has already finished with.
+                let _ = self.drain_retired();
+            }
         }
-        if has_present {
-            // Frame boundary: drain what the GPU has already finished with.
-            let _ = self.drain_retired();
-        }
-        Ok((reply(ReplyStatus::Ok), stats))
+        Ok((reply(ReplyStatus::Ok), prepared.stats))
     }
 
     /// Encodes prepared segments onto one command buffer and returns it ready to
     /// commit.
     ///
     /// Nothing is committed here: the caller attaches the completion handler and
-    /// commits through [`Self::commit_async`], so an encoding error leaves the
+    /// commits through [`Self::commit_reserved`], so an encoding error leaves the
     /// GPU untouched. Every owned staging object (a converted argument buffer)
     /// is returned with the command buffer so the caller can pin it in the retire
     /// queue until the fence completes.

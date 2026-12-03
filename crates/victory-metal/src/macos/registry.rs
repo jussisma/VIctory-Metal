@@ -64,7 +64,7 @@
 mod binary_archive;
 pub use binary_archive::{
     CompileGateReport, CompilePriority, CompileSession, compile_gate_report, compile_gate_stats,
-    compile_session, gate_timeout_ms,
+    compile_session, compile_test_hook_stats, gate_timeout_ms,
 };
 
 /// Enables the persistent PSO archive for the native host daemon.
@@ -4451,25 +4451,26 @@ impl PipelineEntry {
         self.raster_sample_count
     }
 
+    /// The lazily compiled depth-only variant handle, when this pipeline
+    /// declares one. Held as an `Arc` so a submission pre-pass can compile it
+    /// without borrowing the registry entry across a released state lock.
+    pub(crate) fn depth_only_variant(&self) -> Option<Arc<DepthOnlyPipeline>> {
+        self.depth_only.clone()
+    }
+
+    /// The lazily compiled colour-pass variant handle, when this pipeline
+    /// declares one. Same `Arc` contract as [`Self::depth_only_variant`].
+    pub(crate) fn colour_pass_variant(&self) -> Option<Arc<ColourPassPipeline>> {
+        self.colour_pass.clone()
+    }
+
+    /// The colour-format variant cache, when this pipeline may serve one.
+    pub(crate) fn format_variants(&self) -> Option<Arc<FormatVariants>> {
+        self.formats.clone()
+    }
+
     pub(crate) fn depth_only_raw(&self, device: objc::Id) -> Option<objc::Id> {
-        let variant = self.depth_only.as_ref()?;
-        variant.object.get_or_init(|| {
-            let _pool = AutoreleasePool::new();
-            // A lazy depth-only compile is a compiler unit like any other: the
-            // first draw that needs it admits it through the same gate.
-            let _compile = admit_compile("depth-only").ok()?;
-            let descriptor = variant.descriptor.lock()
-                .unwrap_or_else(|poison| poison.into_inner()).take()?;
-            let mut error = objc::empty_id();
-            let raw = admitted(
-                binary_archive::compile(
-                    device, descriptor.as_raw(), variant.kind, variant.key, &mut error,
-                ),
-                "depth-only",
-            )
-            .ok()?;
-            ObjcObject::from_retained(raw)
-        }).as_ref().map(ObjcObject::as_raw)
+        self.depth_only.as_ref()?.raw(device)
     }
 
     /// Raw state of the pixel-less pipeline's colour-pass variant.
@@ -4479,31 +4480,7 @@ impl PipelineEntry {
     /// cleared. It is what lets a D3D12 PSO with no pixel shader draw into a
     /// pass whose RTVs the guest bound, without writing any of them.
     pub(crate) fn colour_pass_raw(&self, device: objc::Id) -> Option<objc::Id> {
-        let variant = self.colour_pass.as_ref()?;
-        variant.object.get_or_init(|| {
-            let _pool = AutoreleasePool::new();
-            let _compile = admit_compile("depth-only colour pass").ok()?;
-            let descriptor = variant.descriptor.lock()
-                .unwrap_or_else(|poison| poison.into_inner()).take()?;
-            // The library must outlive the pipeline creation.
-            let (_library, fragment) = no_colour_fragment(device)?;
-            unsafe {
-                objc::msg_send_void_1(
-                    descriptor.as_raw(),
-                    objc::sel(c"setFragmentFunction:"),
-                    fragment.as_raw(),
-                );
-            }
-            let mut error = objc::empty_id();
-            let raw = admitted(
-                binary_archive::compile(
-                    device, descriptor.as_raw(), variant.kind, variant.key, &mut error,
-                ),
-                "depth-only colour pass",
-            )
-            .ok()?;
-            ObjcObject::from_retained(raw)
-        }).as_ref().map(ObjcObject::as_raw)
+        self.colour_pass.as_ref()?.raw(device)
     }
 
     /// Raw state of this colour pipeline compiled for `pass_formats`, the
@@ -5533,11 +5510,14 @@ impl FormatVariants {
         }))
     }
 
-    fn get(&self, device: objc::Id, declared: &[u32], pass: &[u32]) -> Option<objc::Id> {
+    pub(crate) fn get(&self, device: objc::Id, declared: &[u32], pass: &[u32]) -> Option<objc::Id> {
         if !format_variant_admissible(declared, pass) {
             return None;
         }
-        let mut built = self.built.lock().unwrap_or_else(|poison| poison.into_inner());
+        let mut built = self
+            .built
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
         if let Some(found) = built.get(pass) {
             return found.as_ref().map(ObjcObject::as_raw);
         }
@@ -5661,18 +5641,99 @@ pub(crate) fn format_variant_admissible(declared: &[u32], pass: &[u32]) -> bool 
 /// that declares no colour output, the pass's colour formats in the descriptor
 /// and every attachment's colour write mask cleared. The variant is compiled
 /// lazily, from the same descriptor the depth-only object was created from.
-struct ColourPassPipeline {
+pub(crate) struct ColourPassPipeline {
     object: OnceLock<Option<ObjcObject>>,
     descriptor: Mutex<Option<ObjcObject>>,
     kind: binary_archive::Kind,
     key: binary_archive::Key,
 }
 
-struct DepthOnlyPipeline {
+pub(crate) struct DepthOnlyPipeline {
     object: OnceLock<Option<ObjcObject>>,
     descriptor: Mutex<Option<ObjcObject>>,
     kind: binary_archive::Kind,
     key: binary_archive::Key,
+}
+
+impl DepthOnlyPipeline {
+    /// The lazily compiled depth-only object, compiled on first use.
+    ///
+    /// This is a pipeline creation and must never run while the device state
+    /// lock is held (C78); callers build it from a pre-pass that owns the
+    /// variant through an `Arc` instead. The `OnceLock` makes a later call a
+    /// pure cache hit.
+    pub(crate) fn raw(&self, device: objc::Id) -> Option<objc::Id> {
+        self.object
+            .get_or_init(|| {
+                let _pool = AutoreleasePool::new();
+                // A lazy depth-only compile is a compiler unit like any other: the
+                // first draw that needs it admits it through the same gate.
+                let _compile = admit_compile("depth-only").ok()?;
+                let descriptor = self
+                    .descriptor
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner())
+                    .take()?;
+                let mut error = objc::empty_id();
+                let raw = admitted(
+                    binary_archive::compile(
+                        device,
+                        descriptor.as_raw(),
+                        self.kind,
+                        self.key,
+                        &mut error,
+                    ),
+                    "depth-only",
+                )
+                .ok()?;
+                ObjcObject::from_retained(raw)
+            })
+            .as_ref()
+            .map(ObjcObject::as_raw)
+    }
+}
+
+impl ColourPassPipeline {
+    /// The lazily compiled colour-pass object, compiled on first use.
+    ///
+    /// Same contract as [`DepthOnlyPipeline::raw`]: never call this with the
+    /// device state lock held.
+    pub(crate) fn raw(&self, device: objc::Id) -> Option<objc::Id> {
+        self.object
+            .get_or_init(|| {
+                let _pool = AutoreleasePool::new();
+                let _compile = admit_compile("depth-only colour pass").ok()?;
+                let descriptor = self
+                    .descriptor
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner())
+                    .take()?;
+                // The library must outlive the pipeline creation.
+                let (_library, fragment) = no_colour_fragment(device)?;
+                unsafe {
+                    objc::msg_send_void_1(
+                        descriptor.as_raw(),
+                        objc::sel(c"setFragmentFunction:"),
+                        fragment.as_raw(),
+                    );
+                }
+                let mut error = objc::empty_id();
+                let raw = admitted(
+                    binary_archive::compile(
+                        device,
+                        descriptor.as_raw(),
+                        self.kind,
+                        self.key,
+                        &mut error,
+                    ),
+                    "depth-only colour pass",
+                )
+                .ok()?;
+                ObjcObject::from_retained(raw)
+            })
+            .as_ref()
+            .map(ObjcObject::as_raw)
+    }
 }
 
 /// MSL for the fragment function a pixel-less PSO uses in a colour pass.
