@@ -7370,11 +7370,252 @@ fn note_draw_state_row(
     );
 }
 
+/// Keeps the last wire table for each set while the glyph capture is armed.
+fn record_capture_table(
+    tables: &mut Vec<crate::wire_v3::DescriptorTableV3>,
+    table: &crate::wire_v3::DescriptorTableV3,
+) {
+    const MAX_CAPTURE_TABLES: usize = 8;
+    if let Some(existing) = tables.iter_mut().find(|known| known.set == table.set) {
+        *existing = table.clone();
+        return;
+    }
+    if tables.len() >= MAX_CAPTURE_TABLES {
+        tables.remove(0);
+    }
+    tables.push(table.clone());
+}
+
+/// Copies one bounded window of a bound buffer through the existing readable
+/// byte path. A buffer that is not shared storage or does not cover the range
+/// contributes nothing, so the capture never fabricates a value.
+fn capture_buffer_window(
+    buffer: objc::Id,
+    offset: usize,
+    len: usize,
+) -> Option<Vec<u8>> {
+    copy_readable_bytes(buffer, offset, len)
+}
+
+/// Writes the bounded byte capture for one armed indexed draw.
+///
+/// This is the capture half of the Cycle 78 probe: it reuses the decode the
+/// draw probe already made and the readable-window copier the fragment probe
+/// already uses, then hands owned bytes to
+/// [`crate::macos::draw_probe::write_glyph_capture`]. Nothing here publishes a
+/// byte value.
+#[allow(clippy::too_many_arguments)]
+fn capture_glyph_draw(
+    state: &DeviceState,
+    allocations: &HashMap<(u64, u32), VmBufferId>,
+    pipeline_id: u64,
+    draw_index: u32,
+    indexed: bool,
+    topology: &'static str,
+    vertex_count: u32,
+    instance_count: u32,
+    first_vertex: u32,
+    start_instance: u32,
+    base_vertex: i32,
+    index_type: Option<IndexType>,
+    index_buffer: Option<(objc::Id, usize)>,
+    index_byte_len: usize,
+    layout: Option<&crate::macos::vertex_layout::VertexLayout>,
+    vertex_buffers: &[ProbeVertexBuffer],
+    capture_tables: &[crate::wire_v3::DescriptorTableV3],
+    heaps: Option<crate::wire_v3::DescriptorHeapsV3>,
+    decode: &ProbeVertexDecode,
+    viewport: Option<[f64; 6]>,
+    scissor: Option<[u32; 4]>,
+) {
+    use crate::macos::draw_probe::{
+        self, AttributeExtents, GlyphCapture, GlyphCaptureAttribute, GlyphCaptureBuffer,
+        GlyphCaptureLayoutSlot, GlyphCaptureTable, GLYPH_BUFFER_BYTES, GLYPH_CONSTANT_BYTES,
+        GLYPH_INDEX_BYTES, GLYPH_TABLE_BYTES,
+    };
+    use crate::macos::vertex_layout::VertexStepFunction;
+
+    let mut tables = Vec::new();
+    if let Some(heaps) = heaps {
+        for (label, heap) in [
+            ("heap-cbv-srv-uav", heaps.cbv_srv_uav),
+            ("heap-sampler", heaps.sampler),
+        ] {
+            let Some(heap) = heap else { continue };
+            if !heap.active || heap.stride == 0 || heap.count == 0 {
+                continue;
+            }
+            let len = GLYPH_TABLE_BYTES.min(
+                usize::try_from(u64::from(heap.stride) * u64::from(heap.count))
+                    .unwrap_or(GLYPH_TABLE_BYTES),
+            );
+            let Some((buffer, offset, length)) = resolve_buffer_range(
+                state,
+                allocations,
+                heap.allocation_id,
+                heap.generation,
+                heap.offset,
+                u64::try_from(len).unwrap_or(0),
+                "glyph-heap",
+            ) else {
+                continue;
+            };
+            let len = len.min(usize::try_from(length).unwrap_or(0));
+            if let Some(bytes) = capture_buffer_window(buffer, offset, len) {
+                tables.push(GlyphCaptureTable {
+                    label: label.to_string(),
+                    base: heap.gpu_base,
+                    stride: heap.stride,
+                    count: heap.count,
+                    bytes,
+                });
+            }
+        }
+    }
+    for table in capture_tables.iter().take(8) {
+        for (entry_index, entry) in table.bindings.iter().enumerate().take(8) {
+            let crate::wire_v3::DescriptorTableEntryV3::Buffer(binding) = entry else {
+                continue;
+            };
+            let len = GLYPH_CONSTANT_BYTES.min(usize::try_from(binding.length).unwrap_or(0));
+            let Some((buffer, offset, length)) = resolve_buffer_range(
+                state,
+                allocations,
+                binding.allocation_id,
+                binding.generation,
+                binding.offset,
+                u64::try_from(len).unwrap_or(0),
+                "glyph-constant",
+            ) else {
+                continue;
+            };
+            let len = len.min(usize::try_from(length).unwrap_or(0));
+            if let Some(bytes) = capture_buffer_window(buffer, offset, len) {
+                tables.push(GlyphCaptureTable {
+                    label: format!("table-{:04x}-entry-{entry_index}", table.set),
+                    base: binding.offset,
+                    stride: 0,
+                    count: 1,
+                    bytes,
+                });
+            }
+        }
+    }
+
+    let mut buffers = Vec::new();
+    for bound in vertex_buffers {
+        let len = GLYPH_BUFFER_BYTES.min(usize::try_from(bound.length).unwrap_or(0));
+        if len == 0 {
+            continue;
+        }
+        if let Some(bytes) = capture_buffer_window(bound.buffer, bound.offset, len) {
+            buffers.push(GlyphCaptureBuffer {
+                label: format!("vb-slot{}", bound.slot),
+                slot: u32::try_from(bound.slot).unwrap_or(u32::MAX),
+                offset: u64::try_from(bound.offset).unwrap_or(0),
+                stride: bound.stride,
+                length: bound.length,
+                bytes,
+            });
+        }
+    }
+
+    let index = index_buffer.and_then(|(buffer, offset)| {
+        let len = GLYPH_INDEX_BYTES.min(index_byte_len);
+        let bytes = capture_buffer_window(buffer, offset, len)?;
+        Some(GlyphCaptureBuffer {
+            label: "index".to_string(),
+            slot: 0,
+            offset: u64::try_from(offset).unwrap_or(0),
+            stride: 0,
+            length: u64::try_from(index_byte_len).unwrap_or(0),
+            bytes,
+        })
+    });
+
+    let steps: Vec<GlyphCaptureLayoutSlot> = layout.map_or_else(Vec::new, |layout| {
+        layout
+            .slots()
+            .iter()
+            .map(|slot| GlyphCaptureLayoutSlot {
+                buffer_index: u32::from(slot.buffer_index),
+                stride: slot.stride,
+                step: match slot.step_function {
+                    VertexStepFunction::PerVertex => "per_vertex",
+                    VertexStepFunction::PerInstance => "per_instance",
+                },
+                attributes: layout
+                    .attributes()
+                    .iter()
+                    .filter(|attribute| attribute.buffer_index == slot.buffer_index)
+                    .map(|attribute| GlyphCaptureAttribute {
+                        index: u32::from(attribute.index),
+                        buffer_index: u32::from(attribute.buffer_index),
+                        offset: attribute.offset,
+                        format: attribute.format.mtl_format(),
+                        components: attribute.format.components(),
+                    })
+                    .collect(),
+            })
+            .collect()
+    });
+    let attributes: Vec<AttributeExtents> = decode
+        .attributes
+        .iter()
+        .take(draw_probe::MAX_ATTRIBUTE_EXTENTS)
+        .map(|extent| AttributeExtents {
+            attribute: u32::from(extent.attribute_index),
+            components: extent.components,
+            min: extent.min,
+            max: extent.max,
+            finite: extent.reason == VERTEX_DECODE_OK && extent.decoded > 0,
+            vertices: extent.decoded,
+        })
+        .collect();
+    let vertex_bounds = (decode.decoded > 0
+        && decode.reason == VERTEX_DECODE_OK
+        && decode.min.iter().chain(decode.max.iter()).all(|value| value.is_finite()))
+    .then(|| draw_probe::VertexBounds {
+        min: decode.min,
+        max: decode.max,
+        vertices: decode.decoded,
+    });
+
+    let capture = GlyphCapture {
+        pipeline_id,
+        draw_index,
+        indexed,
+        topology,
+        vertex_count,
+        instance_count,
+        first_vertex,
+        start_instance,
+        base_vertex,
+        index_type: index_type.map(|index_type| match index_type {
+            IndexType::Uint16 => "uint16",
+            IndexType::Uint32 => "uint32",
+        }),
+        index_offset: index_buffer
+            .map(|(_, offset)| u64::try_from(offset).unwrap_or(0))
+            .unwrap_or(0),
+        viewport,
+        scissor,
+        vertex_bounds,
+        attributes,
+        layout: steps,
+        tables,
+        buffers,
+        index,
+    };
+    let _ = draw_probe::write_glyph_capture(&capture);
+}
+
 /// Records the numeric evidence one traced indexed draw can produce without the
 /// GPU: its index range, the vertex extent decoded through the installed
 /// `MTLVertexDescriptor`, its bound root views and its blend/cull/winding/
 /// viewport state. Every field is bounded and numeric; no guest byte reaches
-/// the published object.
+/// the published object. The decode is also returned so the Cycle 78 capture
+/// can select a draw without a second probe.
 #[allow(clippy::too_many_arguments)]
 fn note_indexed_draw_probe(
     pipeline_id: u64,
@@ -7388,13 +7629,16 @@ fn note_indexed_draw_probe(
     rasterizer: crate::wire_v3::RasterizerState,
     blend: Option<&crate::wire_v3::BlendState>,
     viewport_depth: (f32, f32),
-) {
+) -> Option<(ProbeVertexDecode, bool)> {
     use crate::macos::draw_probe::{
         self, CullMode as ProbeCull, DrawState, VertexBounds, Winding as ProbeWinding,
     };
     use crate::wire_v3::{CullMode as WireCull, FrontFaceWinding};
-    if !trace::enabled() || pipeline_id == 0 {
-        return;
+    let trace_on = trace::enabled();
+    // The byte capture needs the same decode with the numeric trace off; when
+    // neither is armed there is nothing to do.
+    if pipeline_id == 0 || (!trace_on && !draw_probe::glyph_probe_armed()) {
+        return None;
     }
 
     // Index range and the first bounded set of vertex indices the draw reaches.
@@ -7415,7 +7659,7 @@ fn note_indexed_draw_probe(
                 reached.push(index);
             }
         }
-        if !reached.is_empty() {
+        if trace_on && !reached.is_empty() {
             draw_probe::note_index_range(pipeline_id, min, max);
         }
     }
@@ -7493,7 +7737,35 @@ fn note_indexed_draw_probe(
             report.attributes.push(extent);
         }
     }
-    if report.decoded > 0
+    // Whether the draw reaches past the byte length the guest declared for the
+    // stream its position attribute reads. Metal has no per-view bound, so this
+    // is the measured "reads into the next allocation" signal the capture's
+    // `auto` arm uses; it is never clamped here.
+    let overrun = position_slot.is_some_and(|(slot, dynamic)| {
+        let Some(bound) = vertex_buffers
+            .iter()
+            .find(|bound| bound.slot == usize::from(slot))
+        else {
+            return false;
+        };
+        let Some(&max_vertex) = absolute.iter().max() else {
+            return false;
+        };
+        let stride = if dynamic {
+            bound.stride
+        } else {
+            report.declared_stride
+        };
+        if stride == 0 {
+            return false;
+        }
+        u64::try_from(max_vertex)
+            .unwrap_or(u64::MAX)
+            .saturating_add(1)
+            .saturating_mul(u64::from(stride))
+            > bound.length
+    });
+    if trace_on && report.decoded > 0
         && report.reason == VERTEX_DECODE_OK
         && report.min.iter().chain(report.max.iter()).all(|value| value.is_finite())
     {
@@ -7506,7 +7778,7 @@ fn note_indexed_draw_probe(
             },
         );
     }
-    if report.stride_mismatch {
+    if trace_on && report.stride_mismatch {
         draw_probe::note_stride_mismatch(pipeline_id, report.declared_stride, report.wire_stride);
     }
     // The wire stride this draw really fetched with, and whether its position
@@ -7519,25 +7791,31 @@ fn note_indexed_draw_probe(
         .is_some()
         .then_some(report.wire_stride)
         .filter(|stride| *stride > 0);
-    draw_probe::note_effective_wire_stride(pipeline_id, effective_wire_stride, dynamic_position);
-    draw_probe::note_attribute_extents(
-        pipeline_id,
-        report
-            .attributes
-            .iter()
-            .take(draw_probe::MAX_ATTRIBUTE_EXTENTS)
-            .map(|extent| draw_probe::AttributeExtents {
-                attribute: u32::from(extent.attribute_index),
-                components: extent.components,
-                min: extent.min,
-                max: extent.max,
-                // Only a decode that read at least one vertex and found every
-                // component finite is published as finite.
-                finite: extent.reason == VERTEX_DECODE_OK && extent.decoded > 0,
-                vertices: extent.decoded,
-            })
-            .collect(),
-    );
+    if trace_on {
+        draw_probe::note_effective_wire_stride(
+            pipeline_id,
+            effective_wire_stride,
+            dynamic_position,
+        );
+        draw_probe::note_attribute_extents(
+            pipeline_id,
+            report
+                .attributes
+                .iter()
+                .take(draw_probe::MAX_ATTRIBUTE_EXTENTS)
+                .map(|extent| draw_probe::AttributeExtents {
+                    attribute: u32::from(extent.attribute_index),
+                    components: extent.components,
+                    min: extent.min,
+                    max: extent.max,
+                    // Only a decode that read at least one vertex and found every
+                    // component finite is published as finite.
+                    finite: extent.reason == VERTEX_DECODE_OK && extent.decoded > 0,
+                    vertices: extent.decoded,
+                })
+                .collect(),
+        );
+    }
     if let Some(point) = trace::audit_point() {
         let position_format = report.attributes.iter()
             .find(|extent| Some(extent.attribute_index) == report.position_index)
@@ -7662,36 +7940,39 @@ fn note_indexed_draw_probe(
             blend.and_then(|blend| blend.attachments.first()),
         );
     }
-    note_vertex_decode(report);
-    // Blend/write/cull/winding/viewport the draw was encoded under.
-    let attachment = blend.and_then(|blend| blend.attachments.first());
-    // The wire carries D3D12's mask order (`R=1,G=2,B=4,A=8`); the probe's
-    // contract publishes `MTLColorWriteMask` order (`R=8,G=4,B=2,A=1`).
-    let wire_mask = attachment.map_or(0x0F, |attachment| attachment.write_mask) & 0x0F;
-    let color_write_mask = u32::from(
-        ((wire_mask & 0b0001) << 3)
-            | ((wire_mask & 0b0010) << 1)
-            | ((wire_mask & 0b0100) >> 1)
-            | ((wire_mask & 0b1000) >> 3),
-    );
-    draw_probe::note_draw_state(
-        pipeline_id,
-        DrawState {
-            blend_enabled: attachment.is_some_and(|attachment| attachment.enable),
-            color_write_mask,
-            cull_mode: match rasterizer.cull {
-                WireCull::None => ProbeCull::None,
-                WireCull::Front => ProbeCull::Front,
-                WireCull::Back => ProbeCull::Back,
+    if trace_on {
+        note_vertex_decode(report.clone());
+        // Blend/write/cull/winding/viewport the draw was encoded under.
+        let attachment = blend.and_then(|blend| blend.attachments.first());
+        // The wire carries D3D12's mask order (`R=1,G=2,B=4,A=8`); the probe's
+        // contract publishes `MTLColorWriteMask` order (`R=8,G=4,B=2,A=1`).
+        let wire_mask = attachment.map_or(0x0F, |attachment| attachment.write_mask) & 0x0F;
+        let color_write_mask = u32::from(
+            ((wire_mask & 0b0001) << 3)
+                | ((wire_mask & 0b0010) << 1)
+                | ((wire_mask & 0b0100) >> 1)
+                | ((wire_mask & 0b1000) >> 3),
+        );
+        draw_probe::note_draw_state(
+            pipeline_id,
+            DrawState {
+                blend_enabled: attachment.is_some_and(|attachment| attachment.enable),
+                color_write_mask,
+                cull_mode: match rasterizer.cull {
+                    WireCull::None => ProbeCull::None,
+                    WireCull::Front => ProbeCull::Front,
+                    WireCull::Back => ProbeCull::Back,
+                },
+                winding: match rasterizer.front_face {
+                    FrontFaceWinding::Clockwise => ProbeWinding::Clockwise,
+                    FrontFaceWinding::CounterClockwise => ProbeWinding::CounterClockwise,
+                },
+                viewport_depth_min: viewport_depth.0,
+                viewport_depth_max: viewport_depth.1,
             },
-            winding: match rasterizer.front_face {
-                FrontFaceWinding::Clockwise => ProbeWinding::Clockwise,
-                FrontFaceWinding::CounterClockwise => ProbeWinding::CounterClockwise,
-            },
-            viewport_depth_min: viewport_depth.0,
-            viewport_depth_max: viewport_depth.1,
-        },
-    );
+        );
+    }
+    Some((report, overrun))
 }
 
 /// Records the numeric evidence of every root view one draw binds.
@@ -18696,6 +18977,11 @@ fn build_render_ops(
     // stream each draw binds, and that check cannot be optional.
     let mut active_layout: Option<crate::macos::vertex_layout::VertexLayout> = None;
     let mut probe_vertex_buffers: Vec<ProbeVertexBuffer> = Vec::new();
+    // Cycle 78: the graphics descriptor tables in force for the next draw, kept
+    // only while the glyph byte capture is armed. D3D12 root state persists
+    // until overwritten, so a table stays here across pipeline selection; the
+    // list is bounded and replaced per wire set.
+    let mut capture_tables: Vec<crate::wire_v3::DescriptorTableV3> = Vec::new();
     let mut probe_rasterizer = state::METAL_DEFAULT_RASTERIZER;
     let mut probe_blend: Option<crate::wire_v3::BlendState> = None;
     // Cycle 31B: the depth decision the draw-state row publishes. Captured from
@@ -18883,11 +19169,15 @@ fn build_render_ops(
                         .filter(|layout| layout.has_dynamic_slots())
                         .cloned();
                     // Opt-in draw probe: the installed `MTLVertexDescriptor`
-                    // and the pipeline-baked blend state this draw uses.
-                    if trace::enabled() {
+                    // and the pipeline-baked blend state this draw uses. The
+                    // glyph byte capture needs the same descriptor even when the
+                    // numeric draw trace is off, so it keeps `probe_layout`
+                    // populated without publishing a probe row.
+                    let draw_probe_on = trace::enabled();
+                    if draw_probe_on || crate::macos::draw_probe::glyph_probe_armed() {
                         probe_layout = entry.state().vertex_layout.clone();
                         probe_blend = entry.state().blend.clone();
-                        if let Some(layout) = probe_layout.as_ref() {
+                        if draw_probe_on && let Some(layout) = probe_layout.as_ref() {
                             note_vmvd_layout(pipeline.pipeline_id, layout);
                         }
                     }
@@ -19135,11 +19425,15 @@ fn build_render_ops(
                         .filter(|layout| layout.has_dynamic_slots())
                         .cloned();
                     // Opt-in draw probe: the installed `MTLVertexDescriptor`
-                    // and the pipeline-baked blend state this draw uses.
-                    if trace::enabled() {
+                    // and the pipeline-baked blend state this draw uses. The
+                    // glyph byte capture needs the same descriptor even when the
+                    // numeric draw trace is off, so it keeps `probe_layout`
+                    // populated without publishing a probe row.
+                    let draw_probe_on = trace::enabled();
+                    if draw_probe_on || crate::macos::draw_probe::glyph_probe_armed() {
                         probe_layout = entry.state().vertex_layout.clone();
                         probe_blend = entry.state().blend.clone();
-                        if let Some(layout) = probe_layout.as_ref() {
+                        if draw_probe_on && let Some(layout) = probe_layout.as_ref() {
                             note_vmvd_layout(pipeline.pipeline_id, layout);
                         }
                     }
@@ -19318,11 +19612,15 @@ fn build_render_ops(
                         .filter(|layout| layout.has_dynamic_slots())
                         .cloned();
                     // Opt-in draw probe: the installed `MTLVertexDescriptor`
-                    // and the pipeline-baked blend state this draw uses.
-                    if trace::enabled() {
+                    // and the pipeline-baked blend state this draw uses. The
+                    // glyph byte capture needs the same descriptor even when the
+                    // numeric draw trace is off, so it keeps `probe_layout`
+                    // populated without publishing a probe row.
+                    let draw_probe_on = trace::enabled();
+                    if draw_probe_on || crate::macos::draw_probe::glyph_probe_armed() {
                         probe_layout = entry.state().vertex_layout.clone();
                         probe_blend = entry.state().blend.clone();
-                        if let Some(layout) = probe_layout.as_ref() {
+                        if draw_probe_on && let Some(layout) = probe_layout.as_ref() {
                             note_vmvd_layout(pipeline.pipeline_id, layout);
                         }
                     }
@@ -19668,6 +19966,9 @@ fn build_render_ops(
                     );
                 }
                 if table.set >= crate::wire_v3::TRANSLATED_HEAP_SET {
+                    if crate::macos::draw_probe::glyph_probe_armed() {
+                        record_capture_table(&mut capture_tables, table);
+                    }
                     apply_or_defer_heap_slice(
                         state,
                         allocations,
@@ -19677,6 +19978,9 @@ fn build_render_ops(
                         &mut pending_heaps,
                     )?;
                     continue;
+                }
+                if crate::macos::draw_probe::glyph_probe_armed() {
+                    record_capture_table(&mut capture_tables, table);
                 }
                 pending_tables.retain(|known| known.set != table.set);
                 if let Some(active) = abi.as_ref() {
@@ -20153,7 +20457,7 @@ fn build_render_ops(
                     probe_viewport,
                     scissor_rect,
                 );
-                note_indexed_draw_probe(
+                let indexed_decode = note_indexed_draw_probe(
                     current_pipeline_id,
                     probe_layout.as_ref(),
                     &probe_vertex_buffers,
@@ -20166,6 +20470,47 @@ fn build_render_ops(
                     probe_blend.as_ref(),
                     probe_viewport_depth,
                 );
+                if crate::macos::draw_probe::glyph_probe_armed()
+                    && let Some((decode, overrun)) = indexed_decode.as_ref()
+                {
+                    let bounds = (decode.decoded > 0
+                        && decode.reason == VERTEX_DECODE_OK
+                        && decode.min.iter().chain(decode.max.iter()).all(|value| value.is_finite()))
+                    .then(|| crate::macos::draw_probe::VertexBounds {
+                        min: decode.min,
+                        max: decode.max,
+                        vertices: decode.decoded,
+                    });
+                    if let Some(capture_index) = crate::macos::draw_probe::select_glyph_capture(
+                        current_pipeline_id,
+                        bounds,
+                        *overrun,
+                    ) {
+                        capture_glyph_draw(
+                            state,
+                            allocations,
+                            current_pipeline_id,
+                            capture_index,
+                            true,
+                            probe_topology_word,
+                            u32::try_from(index_count).unwrap_or(u32::MAX),
+                            draw.instance_count,
+                            draw.start_index,
+                            draw.start_instance,
+                            draw.base_vertex,
+                            Some(index_type),
+                            Some((buffer, offset)),
+                            index_count.saturating_mul(index_type.stride()),
+                            probe_layout.as_ref(),
+                            &probe_vertex_buffers,
+                            &capture_tables,
+                            pending.descriptor_heaps,
+                            decode,
+                            probe_viewport,
+                            scissor_rect,
+                        );
+                    }
+                }
                 ops.push(PreparedRenderOp::DrawIndexed {
                     primitive: topology,
                     index_count,
@@ -20272,7 +20617,7 @@ fn build_render_ops(
                     probe_viewport,
                     scissor_rect,
                 );
-                note_indexed_draw_probe(
+                let indexed_decode = note_indexed_draw_probe(
                     current_pipeline_id,
                     probe_layout.as_ref(),
                     &probe_vertex_buffers,
@@ -20285,6 +20630,47 @@ fn build_render_ops(
                     probe_blend.as_ref(),
                     probe_viewport_depth,
                 );
+                if crate::macos::draw_probe::glyph_probe_armed()
+                    && let Some((decode, overrun)) = indexed_decode.as_ref()
+                {
+                    let bounds = (decode.decoded > 0
+                        && decode.reason == VERTEX_DECODE_OK
+                        && decode.min.iter().chain(decode.max.iter()).all(|value| value.is_finite()))
+                    .then(|| crate::macos::draw_probe::VertexBounds {
+                        min: decode.min,
+                        max: decode.max,
+                        vertices: decode.decoded,
+                    });
+                    if let Some(capture_index) = crate::macos::draw_probe::select_glyph_capture(
+                        current_pipeline_id,
+                        bounds,
+                        *overrun,
+                    ) {
+                        capture_glyph_draw(
+                            state,
+                            allocations,
+                            current_pipeline_id,
+                            capture_index,
+                            true,
+                            probe_topology_word,
+                            u32::try_from(index_count).unwrap_or(u32::MAX),
+                            draw.instance_count,
+                            draw.start_index,
+                            draw.start_instance,
+                            draw.base_vertex,
+                            Some(index_type),
+                            Some((buffer, offset)),
+                            index_count.saturating_mul(index_type.stride()),
+                            probe_layout.as_ref(),
+                            &probe_vertex_buffers,
+                            &capture_tables,
+                            pending.descriptor_heaps,
+                            decode,
+                            probe_viewport,
+                            scissor_rect,
+                        );
+                    }
+                }
                 ops.push(PreparedRenderOp::DrawIndexed {
                     primitive: topology,
                     index_count,
