@@ -1408,8 +1408,10 @@ pub fn rdna2_image_descriptor(words: &[u32; 8]) -> Option<RawImageDescriptor> {
 /// to the kind-8 registration fields the host keys a texture by.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RawTextureObject {
-    /// Guest memory base, the kind-8 handle.
+    /// Base address encoded by the guest descriptor.
     pub address: u64,
+    /// Kind-8 handle for this storage shape.
+    pub host_handle: u64,
     /// Kind-8 dimension code.
     pub dimension: u8,
     /// Kind-8 format code.
@@ -1499,10 +1501,20 @@ pub fn raw_texture_resolution(
     if registered(image.address) {
         return RawTextureResolution::Registered(image.address);
     }
-    let candidates = match objects(image.address) {
+    let mut candidates = match objects(image.address) {
         Ok(candidates) => candidates,
         Err(reason) => return RawTextureResolution::ObjectRefused(reason),
     };
+    if candidates.len() > 1 {
+        let has_matching_extent = candidates.iter().any(|object| {
+            (object.width, object.height) == (image.width, image.height)
+        });
+        if has_matching_extent {
+            candidates.retain(|object| {
+                (object.width, object.height) == (image.width, image.height)
+            });
+        }
+    }
     let Some(&first) = candidates.first() else {
         return RawTextureResolution::NoObject {
             address: image.address,

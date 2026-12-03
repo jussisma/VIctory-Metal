@@ -668,11 +668,11 @@ extern "system" fn present(
             let found = plane_resources(planes, plane_parameters);
             let shown = shown_plane(&found);
             if let Some(&resource) = found.get(shown).and_then(|plane| plane.first())
-                && let Some((memory, _)) = crate::resource::texture_memory(resource)
+                && let Some(handle) = crate::resource::native_texture_handle(resource)
                 && let Some((width, height)) = crate::resource::texture_extent(resource)
                 && let Err(error) = crate::native_metal::queue::install_wire_present(
-                    memory as u64,
-                    memory as u64,
+                    handle,
+                    handle,
                     width,
                     height,
                 )

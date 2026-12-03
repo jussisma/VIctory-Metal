@@ -3772,7 +3772,7 @@ fn bind_compute_descriptor_table_resolved(
 fn metal_resource(this: This) -> Option<crate::native_metal::producer::ResourceId> {
     use crate::native_metal::producer::ResourceId;
     let address = match crate::resource::texture_memory(this) {
-        Some((base, _)) => base as u64,
+        Some(_) => crate::resource::native_texture_handle(this)?,
         None => crate::resource::buffer_bytes(this)?.0 as u64,
     };
     ResourceId::from_guest_address(address).ok()
@@ -3820,8 +3820,7 @@ fn attachment_resource(
         }
     };
     let handle = registration.handle;
-    if let Some((base, desc)) = crate::resource::texture_memory(resource) {
-        debug_assert_eq!(base as u64, handle, "attachment handle is the memory base");
+    if let Some((_, desc)) = crate::resource::texture_memory(resource) {
         crate::resource::note_pass_attachment(handle, &desc);
         if usage == crate::resource::ATTACHMENT_USAGE_COLOR {
             // The last colour pass before a present is the frame the presenter
@@ -3874,14 +3873,16 @@ fn metal_subresource(
 ) -> Result<victory_metal::wire_v3::TextureSubresource, crate::native_metal::producer::ProducerError>
 {
     use crate::native_metal::producer::{ProducerError, ResourceId};
-    let (base, mip_level, slice, _extent) =
+    let (_, mip_level, slice, _extent) =
         crate::resource::texture_subresource(this, index).ok_or(
             ProducerError::unsupported_opcode(
                 "a texture subresource index names no subresource",
                 victory_metal::wire_v3::OP_COPY_TEXTURE_REGION,
             ),
         )?;
-    let resource = ResourceId::from_guest_address(base)?;
+    let handle = crate::resource::native_texture_handle(this)
+        .ok_or(ProducerError::unregistered("a copied texture has no host registration code"))?;
+    let resource = ResourceId::from_guest_address(handle)?;
     Ok(victory_metal::wire_v3::TextureSubresource {
         allocation_id: resource.allocation_id,
         generation: resource.generation,
@@ -4691,8 +4692,8 @@ fn copy_texture_resource(
     }
     let subresources = destination.subresources;
     let mut bytes = 0u64;
-    if let Some((base, _)) = crate::resource::texture_memory(dst) {
-        crate::resource::note_copy_destination(base as u64);
+    if let Some(handle) = crate::resource::native_texture_handle(dst) {
+        crate::resource::note_copy_destination(handle);
     }
     tracing::debug!(
         copy_kind = "copy_resource",
@@ -5062,8 +5063,8 @@ extern "system" fn copy_texture_region(
                     )
                 })?;
                 let source = crate::native_metal::producer::ResourceId::from_range(&source)?;
-                if let Some((base, _)) = crate::resource::texture_memory(dst.resource) {
-                    crate::resource::note_copy_destination(base as u64);
+                if let Some(handle) = crate::resource::native_texture_handle(dst.resource) {
+                    crate::resource::note_copy_destination(handle);
                 }
                 let result = producer.copy_buffer_to_texture(
                     source,
@@ -5142,8 +5143,8 @@ extern "system" fn copy_texture_region(
                 .ok_or(copy_refused("CopyTextureRegion: the readback offset overflows"))?;
                 let destination =
                     crate::native_metal::producer::ResourceId::from_range(&destination)?;
-                if let Some((base, _)) = crate::resource::texture_memory(dst.resource) {
-                    crate::resource::note_copy_destination(base as u64);
+                if let Some(handle) = crate::resource::native_texture_handle(dst.resource) {
+                    crate::resource::note_copy_destination(handle);
                 }
                 // The source texture may itself have CPU-written subresources
                 // pending; a bind would flush them, so a readback must too or
@@ -5215,8 +5216,8 @@ extern "system" fn copy_texture_region(
                     victory_metal::wire_v3::OP_COPY_TEXTURE_REGION,
                 )
             })?;
-            if let Some((base, _)) = crate::resource::texture_memory(dst.resource) {
-                crate::resource::note_copy_destination(base as u64);
+            if let Some(handle) = crate::resource::native_texture_handle(dst.resource) {
+                crate::resource::note_copy_destination(handle);
             }
             if let (Some(handle), Some(slot)) = (source_texture, upload_slot) {
                 flush_dirty_texture_uploads(producer, &[handle], slot);
@@ -5504,16 +5505,13 @@ extern "system" fn resolve(
             census::Method::Resolve,
             [u64::from(dst_sub), u64::from(src_sub), u64::from(format), 0],
         );
-        let source_handle = crate::resource::texture_memory(src)
-            .map(|(base, _)| base as u64)
+        let source_handle = crate::resource::native_texture_handle(src)
             .filter(|handle| crate::native_metal::queue::texture_registered(*handle));
         let upload_slot = (!this.is_null()).then(|| metal_uploads(this));
         match with_metal(this, |producer| {
             let to = metal_subresource(dst, dst_sub)?;
             let from = metal_subresource(src, src_sub)?;
-            if let Some((base, _)) = crate::resource::texture_memory(dst) {
-                crate::resource::note_copy_destination(base as u64);
-            }
+            crate::resource::note_copy_destination(to.allocation_id);
             if let (Some(handle), Some(slot)) = (source_handle, upload_slot) {
                 flush_dirty_texture_uploads(producer, &[handle], slot);
             }

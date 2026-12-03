@@ -35,6 +35,7 @@ fn image_words(address: u64, format: u32, width: u32, height: u32, mips: u32) ->
 fn object(address: u64) -> RawTextureObject {
     RawTextureObject {
         address,
+        host_handle: address,
         dimension: 1,
         format: 28,
         usage: 0,

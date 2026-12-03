@@ -3243,6 +3243,75 @@ pub(crate) struct TextureTableRegistration {
     pub array_layers: u16,
 }
 
+/// Texture objects with the same guest address can have different Metal
+/// storage. Keep the first handle for compatible users and give each
+/// incompatible storage shape a stable handle of its own.
+#[cfg(any(windows, test))]
+#[derive(Default)]
+struct NativeTextureIdentities {
+    by_address: std::collections::HashMap<u64, Vec<TextureTableRegistration>>,
+    aliases: std::collections::HashMap<u64, TextureTableRegistration>,
+    next_alias: u64,
+}
+
+#[cfg(any(windows, test))]
+impl NativeTextureIdentities {
+    fn assign(&mut self, mut registration: TextureTableRegistration) -> TextureTableRegistration {
+        let address = registration.handle;
+        let variants = self.by_address.entry(address).or_default();
+        if let Some(existing) = variants.iter().find(|existing| {
+            **existing == TextureTableRegistration {
+                handle: existing.handle,
+                usage: existing.usage,
+                ..registration
+            }
+        }) {
+            registration.handle = existing.handle;
+            return registration;
+        }
+        if !variants.is_empty() {
+            // Console GPU virtual addresses occupy 40 bits. Synthetic texture
+            // handles cannot overlap an address or a share allocation ID.
+            self.next_alias += 1;
+            registration.handle = (1 << 62) | self.next_alias;
+            self.aliases.insert(registration.handle, registration);
+        }
+        variants.push(registration);
+        registration
+    }
+
+    /// Forgets every assigned identity, so a test starts from the first shape
+    /// at each address the way a fresh session does.
+    #[cfg(test)]
+    fn reset(&mut self) {
+        self.by_address.clear();
+        self.aliases.clear();
+        self.next_alias = 0;
+    }
+}
+
+#[cfg(any(windows, test))]
+static NATIVE_TEXTURE_IDENTITIES: std::sync::LazyLock<std::sync::Mutex<NativeTextureIdentities>> =
+    std::sync::LazyLock::new(Default::default);
+
+#[cfg(any(windows, test))]
+pub(crate) fn texture_address_has_aliases(address: u64) -> bool {
+    NATIVE_TEXTURE_IDENTITIES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .by_address
+        .get(&address)
+        .is_some_and(|variants| variants.len() > 1)
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn native_texture_handle(this: This) -> Option<u64> {
+    let (base, desc) = texture_memory(this)?;
+    registration_from_desc(base as u64, &desc, 0)
+        .ok()
+        .map(|registration| registration.handle)
+}
+
 /// The kind 8 usage code of a colour render-target attachment.
 pub(crate) const ATTACHMENT_USAGE_COLOR: u8 = 1;
 
@@ -3332,6 +3401,16 @@ pub(crate) fn texture_attachment_registration(
 /// texture's usage.
 /// `None` means no live texture starts at `base` (a buffer, or stale memory),
 /// which the caller refuses by name; an `Err` is a shape kind 8 cannot express.
+#[cfg(any(windows, test))]
+fn alias_registration(handle: u64) -> Option<TextureTableRegistration> {
+    NATIVE_TEXTURE_IDENTITIES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .aliases
+        .get(&handle)
+        .copied()
+}
+
 #[cfg(windows)]
 pub(crate) fn texture_copy_registration(
     base: u64,
@@ -3339,13 +3418,25 @@ pub(crate) fn texture_copy_registration(
     if base == 0 {
         return Some(Err("a copy names no texture memory"));
     }
+    if let Some(registration) = alias_registration(base) {
+        return Some(Ok(registration));
+    }
     let map = TEXTURES_AT.lock().unwrap_or_else(|e| e.into_inner());
     // The map holds every live host texture's resource pointer, so a match is
     // a live object: its entry is removed when the resource drops.
-    let at = *map.get(&base)?.first()?;
-    let resource: This = at as This;
-    let (_, desc) = texture_memory(resource)?;
-    Some(registration_from_desc(base, &desc, 0))
+    let objects = map.get(&base)?;
+    let mut refused = None;
+    for &object in objects {
+        let (_, desc) = texture_memory(object as This)?;
+        match registration_from_desc(base, &desc, 0) {
+            Ok(registration) if registration.handle == base => return Some(Ok(registration)),
+            Ok(_) => {}
+            Err(reason) => {
+                refused.get_or_insert(reason);
+            }
+        }
+    }
+    refused.map(Err)
 }
 
 /// The live texture objects at guest `address`, as the kind-8 registrations a
@@ -3391,6 +3482,7 @@ pub(crate) fn texture_objects_at(
         match registration_from_desc(address, &desc, usage) {
             Ok(registration) => out.push(crate::native_metal::bindings::RawTextureObject {
                 address,
+                host_handle: registration.handle,
                 dimension: registration.dimension,
                 format: registration.format,
                 usage: registration.usage,
@@ -3425,7 +3517,7 @@ pub(crate) fn register_raw_texture(
     object: &crate::native_metal::bindings::RawTextureObject,
 ) -> Result<bool, &'static str> {
     let registration = TextureTableRegistration {
-        handle: object.address,
+        handle: object.host_handle,
         dimension: object.dimension,
         format: object.format,
         usage: object.usage,
@@ -3474,8 +3566,13 @@ fn registration_from_desc(
     if handle == 0 {
         return Err("a texture descriptor names no guest memory");
     }
+    let usage = if desc.flags & TARGET_TEXTURE_FLAGS != 0 {
+        target_texture_usage(desc.flags)
+    } else {
+        usage
+    };
     let (dimension, format, usage) = texture_registration_codes(desc, usage)?;
-    Ok(TextureTableRegistration {
+    let registration = TextureTableRegistration {
         handle,
         dimension,
         format,
@@ -3494,7 +3591,11 @@ fn registration_from_desc(
         } else {
             desc.depth_or_array_size.max(1)
         },
-    })
+    };
+    Ok(NATIVE_TEXTURE_IDENTITIES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .assign(registration))
 }
 
 /// The registration a placed texture view needs, from the words the title
@@ -3714,7 +3815,9 @@ fn register_native_buffer(resource: &Resource, desc: &ResourceDesc) -> HRESULT {
 
 #[cfg(windows)]
 fn register_native_texture(resource: &Resource, desc: &ResourceDesc) -> HRESULT {
-    let id = resource.data() as u64;
+    let address = resource.data() as u64;
+    let id = registration_from_desc(address, desc, 0)
+        .map_or(address, |registration| registration.handle);
     settle_native_texture_registration(
         target_texture_shape(id, desc),
         native_texture_request(id, desc),
@@ -3854,8 +3957,10 @@ impl Drop for Resource {
             life::note(h.texture.as_raw() as usize, life::RELEASED, 0, life::holders(&h.texture));
         }
         crate::bindless::forget(std::ptr::from_ref::<Resource>(self) as usize);
-        forget_dirty_texture_upload(self.data() as u64);
         if self.desc.dimension != BUFFER {
+            if let Some(handle) = native_texture_handle(std::ptr::from_mut(self).cast()) {
+                forget_dirty_texture_upload(handle);
+            }
             let mut map = TEXTURES_AT.lock().unwrap_or_else(|e| e.into_inner());
             let at = self.data() as u64;
             if let Some(list) = map.get_mut(&at) {
@@ -4762,6 +4867,13 @@ pub(crate) fn pending_texture_upload_count() -> usize {
 #[cfg(all(test, any(windows, test, target_os = "macos")))]
 pub(crate) fn reset_dirty_texture_uploads() {
     *pending_texture_uploads() = None;
+    // The identity map is process-wide, and tests reuse freed guest pages.
+    // Clear it with the uploads so one test's shape never renames another's.
+    #[cfg(any(windows, test))]
+    NATIVE_TEXTURE_IDENTITIES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .reset();
 }
 
 /// Inserts a synthetic pending upload (tests).
@@ -5030,7 +5142,7 @@ fn write_texture_subresource(
         ));
     }
 
-    let upload = plan_subresource_upload(
+    let mut upload = plan_subresource_upload(
         handle,
         &desc,
         &texture,
@@ -5038,6 +5150,10 @@ fn write_texture_subresource(
         slice,
         [left, top, front, right, bottom, back],
     )?;
+    #[cfg(any(windows, test))]
+    if let Some(native_handle) = native_texture_handle(this) {
+        upload.handle = native_handle;
+    }
     if !note_pending_texture_upload(upload) {
         return Err(TextureWriteRefusal::Named(
             "the pending upload registry is full",
@@ -5197,7 +5313,11 @@ fn note_mapped_texture_write(this: This, subresource: u32, written: *const c_voi
     };
     let whole = [0, 0, 0, extent[0], extent[1], extent[2]];
     match plan_subresource_upload(handle, &desc, &texture, mip, slice, whole) {
-        Ok(upload) => {
+        Ok(mut upload) => {
+            #[cfg(any(windows, test))]
+            if let Some(native_handle) = native_texture_handle(this) {
+                upload.handle = native_handle;
+            }
             if !note_pending_texture_upload(upload) {
                 refuse_texture_write(TextureWriteRefusal::Named(
                     "the pending upload registry is full",
@@ -7316,6 +7436,47 @@ mod texture_upload_tests {
             // SAFETY: freed once, after the resource is gone.
             unsafe { std::alloc::dealloc(memory, layout) };
         }
+        reset_dirty_texture_uploads();
+    }
+
+    /// Two storage shapes at one guest address are two host textures: the
+    /// first keeps the address as its handle, a later incompatible shape gets
+    /// a synthetic one, and a copy naming either resolves to its own shape.
+    #[test]
+    fn two_storage_shapes_at_one_address_get_distinct_handles() {
+        reset_dirty_texture_uploads();
+        let (memory, layout) = guest_memory(PAGE as usize);
+        let address = memory as u64;
+        let wide = test_texture_at_address(linear_rgba8(16, 8), address);
+        let narrow = test_texture_at_address(linear_rgba8(8, 8), address);
+        let same = test_texture_at_address(linear_rgba8(16, 8), address);
+
+        let wide_handle = native_texture_handle(wide).expect("a wide RGBA8 texture has a handle");
+        assert_eq!(wide_handle, address, "the first shape keeps the address");
+        let narrow_handle = native_texture_handle(narrow).expect("a narrow RGBA8 texture has a handle");
+        assert_ne!(narrow_handle, address, "the second shape needs its own handle");
+        assert_eq!(narrow_handle, 1 << 62 | 1, "synthetic handles stay out of the address space");
+        assert_eq!(
+            native_texture_handle(same),
+            Some(wide_handle),
+            "a compatible user shares the first handle"
+        );
+        assert!(texture_address_has_aliases(address));
+
+        let resolved = alias_registration(narrow_handle).expect("a synthetic handle names its shape");
+        assert_eq!(resolved.handle, narrow_handle);
+        assert_eq!((resolved.width, resolved.height), (8, 8));
+        assert_eq!(
+            alias_registration(address),
+            None,
+            "a guest address is never a synthetic handle"
+        );
+
+        release(same);
+        release(narrow);
+        release(wide);
+        // SAFETY: freed once, after every resource at it is gone.
+        unsafe { std::alloc::dealloc(memory, layout) };
         reset_dirty_texture_uploads();
     }
 

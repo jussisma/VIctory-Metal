@@ -55,18 +55,34 @@ pub(crate) fn capture_counts() -> (u64, u64, u64, u64) {
     )
 }
 
-pub(crate) fn updates(submissions: &[SubmissionV3]) -> Vec<CommandV3> {
-    let mut seen = HashSet::new();
+#[derive(Default)]
+pub(crate) struct ExecuteCapture {
+    seen: HashSet<DescriptorHeapRefV3>,
+    reset: u64,
+}
+
+pub(crate) fn updates(
+    submissions: &[SubmissionV3],
+    execution: &mut ExecuteCapture,
+) -> Vec<CommandV3> {
+    let reset = RESET.load(Ordering::Relaxed);
+    if execution.reset != reset {
+        execution.seen.clear();
+        execution.reset = reset;
+    }
     let mut updates = Vec::new();
+    // Producer continuations restate their own bindings. Copy and clear
+    // submissions can carry heap state but never execute a shader using it.
     for command in submissions
         .iter()
+        .filter(|submission| queue::reads_shader_descriptors(&submission.commands))
         .flat_map(|submission| &submission.commands)
     {
         let CommandV3::SetDescriptorHeaps(heaps) = command else {
             continue;
         };
         for reference in [heaps.cbv_srv_uav, heaps.sampler].into_iter().flatten() {
-            if reference.active && seen.insert(reference) {
+            if reference.active && execution.seen.insert(reference) {
                 if let Some(update) = capture(reference) {
                     let mut previous_version = update.previous_version;
                     // Large sparse heaps may need several consecutive wire
@@ -252,6 +268,11 @@ fn capture(reference: DescriptorHeapRefV3) -> Option<Changes> {
 
     CAPTURES.fetch_add(1, Ordering::Relaxed);
     CAPTURE_SCAN_US.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+    if changed.is_empty() && !initial {
+        snapshot.forgot = forgot;
+        snapshot.mapping = mapping;
+        return None;
+    }
     // Releasing the heap registry before resolving descriptors avoids nesting
     // it with resource creation, registration, and the queue's session lock.
     drop(snapshot);
@@ -562,7 +583,10 @@ fn resolve_raw_texture(
 ) -> Result<(DescriptorTableEntryV3, u32), &'static str> {
     let resolution = bindings::raw_texture_resolution(
         words,
-        queue::texture_registered,
+        |address| {
+            queue::texture_registered(address)
+                && !crate::resource::texture_address_has_aliases(address)
+        },
         crate::resource::texture_objects_at,
     );
     match resolution {
@@ -575,8 +599,8 @@ fn resolve_raw_texture(
                 Ok(false) => return Err("the host refused the raw texture registration"),
                 Err(reason) => return Err(reason),
             }
-            if queue::texture_registered(object.address) {
-                return Ok((DescriptorTableEntryV3::Texture(object.address), 0));
+            if queue::texture_registered(object.host_handle) {
+                return Ok((DescriptorTableEntryV3::Texture(object.host_handle), 0));
             }
             Err("a raw texture registration is not live after the host accepted it")
         }

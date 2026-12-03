@@ -3882,6 +3882,28 @@ pub(crate) fn submit_list_batch_with_root_arguments(
     submit_recorded_batch_with_root_arguments(submissions, plans, record_us).map(Some)
 }
 
+/// Only shader work consumes heap memory. Keep the other list state on the
+/// wire, since a continuation still carries its ordinary bindings.
+#[cfg(windows)]
+pub(crate) fn reads_shader_descriptors(commands: &[CommandV3]) -> bool {
+    commands.iter().any(|command| {
+        matches!(
+            command,
+            CommandV3::Dispatch1d(_)
+                | CommandV3::Dispatch3d(_)
+                | CommandV3::DispatchMesh(_)
+                | CommandV3::Draw(_)
+                | CommandV3::DrawIndexed(_)
+                | CommandV3::DrawInstanced(_)
+                | CommandV3::DrawIndexedInstanced(_)
+                | CommandV3::ExecuteIndirectDraw(_)
+                | CommandV3::ExecuteIndirectDrawIndexed(_)
+                | CommandV3::ExecuteIndirectDispatchMesh(_)
+                | CommandV3::ExecuteIndirectDispatch(_)
+        )
+    })
+}
+
 /// `ExecuteCommandLists` under `VICTORY_BACKEND=metal`.
 ///
 /// Drains each title list's finished Wire v3 submissions (in list order, and
@@ -3899,6 +3921,9 @@ pub fn execute_native(count: u32, lists: *const crate::object::This) {
     }
     // SAFETY: the title passes `count` lists, as `queue::execute` documents.
     let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
+    use crate::descriptor::native_heap;
+    let mut execution = native_heap::ExecuteCapture::default();
+    let mut heap_order = None;
     for &list in lists {
         let started = Instant::now();
         let batch = crate::list::take_submissions(list);
@@ -3922,12 +3947,15 @@ pub fn execute_native(count: u32, lists: *const crate::object::This) {
             .into_iter()
             .map(|recorded| (recorded.submission, recorded.root_arguments))
             .unzip();
-        use crate::descriptor::native_heap;
         let heap_started = Instant::now();
-        let _heap_order = native_heap::SUBMIT
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let updates = native_heap::updates(&submissions);
+        if !submissions.is_empty() {
+            // An ExecuteCommandLists call supplies one ordered batch. Keep
+            // another caller from interleaving heap deltas between its lists.
+            heap_order.get_or_insert_with(|| {
+                native_heap::SUBMIT.lock().unwrap_or_else(|e| e.into_inner())
+            });
+        }
+        let updates = native_heap::updates(&submissions, &mut execution);
         EXEC_HEAP_US.fetch_add(micros(heap_started.elapsed()), Ordering::Relaxed);
         let heap_changes = !updates.is_empty();
         if heap_changes {
