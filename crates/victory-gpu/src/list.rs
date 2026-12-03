@@ -4806,10 +4806,11 @@ fn note_upload_footprint_refused(
     });
 }
 
-/// Logs one texture -> buffer readback footprint, numbers only and at most once
-/// per process. Wire v3 has no texture-to-buffer copy, so this names the exact
-/// geometry the drop loses; it never turns the readback into a fabricated
-/// result.
+/// Logs one texture -> buffer readback footprint the host could not register,
+/// numbers only and at most once per process. A readback whose destination has
+/// no host-visible share backing cannot be named on the wire, so this records
+/// the exact geometry the refusal loses; it never turns the readback into a
+/// fabricated result.
 fn note_readback_footprint_refused(
     dst: &CopyLocation,
     src: &CopyLocation,
@@ -5071,6 +5072,12 @@ extern "system" fn copy_texture_region(
                 if let Some((base, _)) = crate::resource::texture_memory(dst.resource) {
                     crate::resource::note_copy_destination(base as u64);
                 }
+                // The source texture may itself have CPU-written subresources
+                // pending; a bind would flush them, so a readback must too or
+                // it would read stale texels.
+                if let (Some(handle), Some(slot)) = (source_texture, upload_slot) {
+                    flush_dirty_texture_uploads(producer, &[handle], slot);
+                }
                 let result = producer.copy_texture_to_buffer(
                     from,
                     destination,
@@ -5090,7 +5097,7 @@ extern "system" fn copy_texture_region(
                     source_box.as_ref()
                 });
                 return Err(copy_refused(
-                    "CopyTextureRegion: a texture-to-buffer readback has no wire v3 command",
+                    "CopyTextureRegion: a copy location pair has no wire v3 command",
                 ));
             }
             let to = metal_subresource(dst.resource, dst.footprint.offset as u32)?;
