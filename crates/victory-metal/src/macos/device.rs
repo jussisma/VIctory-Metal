@@ -9613,6 +9613,32 @@ fn note_attachment_format_decision(
     );
 }
 
+/// Names the deciding operands when a colour attachment cannot be resolved.
+///
+/// `resolve_texture` already names the live raw `MTLPixelFormat`; this adds the
+/// wire's declared RTV view format and the attachment handle/generation, so a
+/// boot log separates "the title named an unrenderable texture" from "the host
+/// resolved the handle to a stale registration" without a live debugger.
+fn note_attachment_resolve_failure(
+    slot: usize,
+    color: &crate::wire_v3::ColorAttachment,
+    abort: &PrepareAbort,
+) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NOTES: AtomicU64 = AtomicU64::new(0);
+    if NOTES.fetch_add(1, Ordering::Relaxed) >= 8 {
+        return;
+    }
+    eprintln!(
+        "victory-metal-host: attachment_resolve_failed slot={slot} id={:#x} generation={} \
+         view_format={} reason={} outcome=refused-before-encoder",
+        color.allocation_id,
+        color.generation,
+        color.view_format,
+        abort_reason(abort, "attachment-resolve-failed"),
+    );
+}
+
 /// Resolves a transport texture handle through the ADR-013 texture registry.
 fn resolve_registered_texture(state: &DeviceState, handle: u64) -> Option<objc::Id> {
     // A handle registered as a view object resolves to that distinct
@@ -17654,8 +17680,18 @@ fn prepare_render_segment(    state: &mut DeviceState,
     // describe is served with that twin rather than refused.
     let desired_formats = first_pipeline_color_formats(state, commands, carried, &body);
     for (index, color) in pass.colors.iter().enumerate() {
-        let (texture, info) =
-            resolve_texture(state, allocations, color.allocation_id, color.generation)?;
+        let (texture, info) = match resolve_texture(
+            state,
+            allocations,
+            color.allocation_id,
+            color.generation,
+        ) {
+            Ok(resolved) => resolved,
+            Err(abort) => {
+                note_attachment_resolve_failure(index, color, &abort);
+                return Err(abort);
+            }
+        };
         if !info.format.is_color() {
             return Err(MetalError::InvalidArg(
                 "render pass colour attachment requires a colour pixel format",
