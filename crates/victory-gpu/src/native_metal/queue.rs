@@ -39,7 +39,7 @@
 //! [`present_registered`]; nothing here opens a window or a device (the live
 //! sink is the one socket, and only when it is configured).
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -172,6 +172,13 @@ pub struct OutboundFrame {
     /// The registration epoch this frame must not overtake, when it selects a
     /// pipeline (see [`crate::native_metal::pso::wait_for_registration_epoch`]).
     pub(crate) required_epoch: Option<u64>,
+    /// Bottom-of-pipe writes the recording that produced this frame staged.
+    ///
+    /// Attached at enqueue, armed with the frame's wire sequence only after
+    /// the host answers `Ok`, and applied once the shared completion page
+    /// reaches that sequence. A frame that never reaches the host keeps them
+    /// (a transport failure requeues the frame unchanged).
+    pub(crate) writes: Vec<BottomOfPipeWrite>,
 }
 
 /// The first command of a submission that names what the list was doing.
@@ -570,6 +577,7 @@ impl<S: V3Sink> NativeQueue<S> {
                 plan,
                 probe: first_refusal_probe(&candidate.commands),
                 required_epoch,
+                writes: Vec::new(),
             });
             if needs_sequence {
                 unsequenced.push((frame_index, candidate));
@@ -591,6 +599,10 @@ impl<S: V3Sink> NativeQueue<S> {
             self.highest_sequence = self.highest_sequence.max(frame.sequence);
         }
         crate::native_metal::telemetry::note_streamed_batch(&shares);
+        // The whole batch is proven encodable; the writes its last frames
+        // carry now travel with them. A frame kept by a transport failure
+        // keeps them for the retry.
+        attach_staged_writes_to_frames(&mut encoded);
         let count = encoded.len();
         self.outbound.extend(encoded);
         Ok(count)
@@ -612,7 +624,7 @@ impl<S: V3Sink> NativeQueue<S> {
     pub fn flush(&mut self) -> Result<Vec<ReplyStatus>, NativeQueueError> {
         let mut statuses = Vec::with_capacity(self.outbound.len());
         let mut refusal = None;
-        while let Some(frame) = self.outbound.pop_front() {
+        while let Some(mut frame) = self.outbound.pop_front() {
             // A frame that selects a pipeline waits on the registration epoch
             // it observed at enqueue: it never reaches the render socket ahead
             // of a registration that was already in flight. The guest is
@@ -631,6 +643,13 @@ impl<S: V3Sink> NativeQueue<S> {
                 }
                 Ok(status) => {
                     self.sent += 1;
+                    // Only `Ok` proves the host executed this frame. The wire
+                    // sequence it answered with is what the completion page
+                    // will publish, so the frame's bottom-of-pipe writes are
+                    // armed against exactly that value.
+                    if status == ReplyStatus::Ok {
+                        arm_frame_writes(&mut frame, self.sink.last_wire_sequence());
+                    }
                     statuses.push(status);
                 }
                 Err(error) => match &error {
@@ -1065,6 +1084,191 @@ fn pending_signals() -> std::sync::MutexGuard<'static, Vec<PendingSignal>> {
     PENDING.lock().unwrap_or_else(|error| error.into_inner())
 }
 
+/// One bottom-of-pipe write a native list recorded.
+///
+/// D3D12's `Write32/64BitValueBottomOfPipeX` runs when the command list has
+/// run, not when it is recorded. The host D3D12 path keeps the write on its
+/// list and performs it after execution; the native path stages it here until
+/// the shared completion page proves the submission it follows retired.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BottomOfPipeWrite {
+    /// Guest address (unified memory with the host).
+    address: u64,
+    /// What to store, resolved when the write executes.
+    what: crate::queue::Written,
+    /// 4 or 8 bytes.
+    bytes: usize,
+}
+
+/// Writes recorded by a list generation and not yet attached to a submission
+/// sequence, keyed by the list's producer identity (never zero).
+///
+/// Keying by list identity makes `Reset`/`Release` before submission a plain
+/// discard: a recording that never reached `ExecuteCommandLists` leaves the
+/// guest word untouched, exactly as a command list that never ran would.
+#[cfg(any(windows, test, target_os = "macos"))]
+fn staged_writes() -> std::sync::MutexGuard<'static, BTreeMap<u64, Vec<BottomOfPipeWrite>>> {
+    static STAGED: std::sync::Mutex<BTreeMap<u64, Vec<BottomOfPipeWrite>>> =
+        std::sync::Mutex::new(BTreeMap::new());
+    STAGED.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+/// Writes attached to the wire sequence of the submission they follow,
+/// applied once the shared completion page reaches that sequence.
+#[cfg(any(windows, test, target_os = "macos"))]
+fn armed_writes() -> std::sync::MutexGuard<'static, BTreeMap<u64, Vec<BottomOfPipeWrite>>> {
+    static ARMED: std::sync::Mutex<BTreeMap<u64, Vec<BottomOfPipeWrite>>> =
+        std::sync::Mutex::new(BTreeMap::new());
+    ARMED.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+/// Stages one bottom-of-pipe write for `list_id`, in record order.
+///
+/// Returns `false` when the caller must not defer (no list identity or a null
+/// address), so the existing immediate-write fallback stays in charge.
+#[cfg(any(windows, test, target_os = "macos"))]
+pub(crate) fn defer_native_write(
+    list_id: u64,
+    address: u64,
+    what: crate::queue::Written,
+    bytes: usize,
+) -> bool {
+    if list_id == 0 || address == 0 || (bytes != 4 && bytes != 8) {
+        return false;
+    }
+    staged_writes()
+        .entry(list_id)
+        .or_default()
+        .push(BottomOfPipeWrite {
+            address,
+            what,
+            bytes,
+        });
+    true
+}
+
+/// Drops the writes a list generation recorded but never submitted.
+#[cfg(any(windows, test, target_os = "macos"))]
+pub(crate) fn discard_native_writes(list_id: u64) {
+    let _ = staged_writes().remove(&list_id);
+}
+
+/// The distinct logical list identities a batch names.
+#[cfg(any(windows, test, target_os = "macos"))]
+fn batch_list_ids(submissions: &[SubmissionV3]) -> Vec<u64> {
+    let mut ids = Vec::new();
+    for submission in submissions {
+        let Some(identity) = submission.list else {
+            continue;
+        };
+        let id = producer::logical_list_identity(identity).0.list_id;
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    ids
+}
+
+/// Attaches each staged write to the last frame of the list that recorded it.
+///
+/// A streamed recording becomes several frames with distinct continuation
+/// identities; the bottom-of-pipe write belongs after the last of them, so it
+/// is carried by that frame and armed with *its* wire sequence when the host
+/// answers. A frame kept by a transport failure keeps its writes and arms them
+/// on the retry, which is what a deferred list needs.
+#[cfg(any(windows, test, target_os = "macos"))]
+fn attach_staged_writes_to_frames(frames: &mut [OutboundFrame]) {
+    let mut staged = staged_writes();
+    if staged.is_empty() || frames.is_empty() {
+        return;
+    }
+    let mut last: BTreeMap<u64, usize> = BTreeMap::new();
+    for (index, frame) in frames.iter().enumerate() {
+        if let Some(list) = frame.list {
+            let id = producer::logical_list_identity(list).0.list_id;
+            last.insert(id, index);
+        }
+    }
+    for (id, index) in last {
+        if let Some(writes) = staged.remove(&id) {
+            frames[index].writes.extend(writes);
+        }
+    }
+}
+
+/// Drops staged writes for a batch the host did not execute.
+///
+/// A refusal or transport failure means the list never ran, so its
+/// bottom-of-pipe write must not be invented later.
+#[cfg(any(windows, test, target_os = "macos"))]
+fn discard_batch_native_writes(submissions: &[SubmissionV3]) {
+    let ids = batch_list_ids(submissions);
+    if ids.is_empty() {
+        return;
+    }
+    let mut staged = staged_writes();
+    for id in ids {
+        staged.remove(&id);
+    }
+}
+
+/// Applies the writes whose submission the completion page proved.
+///
+/// `completed` is the same contiguous value [`poll_native_fence`] retires
+/// signals with. Sequence order (then record order within a sequence) is
+/// application order, and each entry is removed before it runs, so a write
+/// lands exactly once even when several polls observe the same completion.
+#[cfg(any(windows, test, target_os = "macos"))]
+fn apply_native_writes(completed: u64) {
+    let mut armed = armed_writes();
+    if armed.is_empty() {
+        return;
+    }
+    let ready: Vec<u64> = armed.range(..=completed).map(|(&sequence, _)| sequence).collect();
+    for sequence in ready {
+        if let Some(writes) = armed.remove(&sequence) {
+            for write in writes {
+                if write.address != 0 {
+                    write.what.write(write.address as *mut u8, write.bytes);
+                }
+            }
+        }
+    }
+}
+
+/// Arms the frame's writes at the wire sequence the host executed it as.
+fn arm_frame_writes(frame: &mut OutboundFrame, wire_sequence: Option<u32>) {
+    if frame.writes.is_empty() {
+        return;
+    }
+    let Some(wire) = wire_sequence else {
+        return;
+    };
+    if wire == 0 {
+        return;
+    }
+    let writes = std::mem::take(&mut frame.writes);
+    armed_writes()
+        .entry(u64::from(wire))
+        .or_default()
+        .extend(writes);
+}
+
+/// Drops writes attached to a session that no longer exists.
+#[cfg(any(windows, test, target_os = "macos"))]
+fn discard_armed_native_writes() -> usize {
+    let mut armed = armed_writes();
+    let discarded: usize = armed.values().map(Vec::len).sum();
+    armed.clear();
+    discarded
+}
+
+/// Whether a submitted list's bottom-of-pipe write still needs the page.
+#[cfg(any(windows, test, target_os = "macos"))]
+fn has_armed_native_writes() -> bool {
+    !armed_writes().is_empty()
+}
+
 /// Records a queue `Signal` and completes it as soon as the host has run the
 /// submission it follows.
 ///
@@ -1248,11 +1452,22 @@ pub fn poll_native_fence() {
     // above releases nothing here), so no completion callback can wait on a
     // list's backing bookkeeping while a signal is being retired.
     match completion {
-        Some(completed) => drain_retained(completed),
+        Some(completed) => {
+            // A bottom-of-pipe write follows exactly the same proof as a
+            // signal: the page reached the sequence its list was handed to the
+            // host with. A live session without a page proves nothing, and a
+            // session with no host never ran the list, so neither applies it.
+            apply_native_writes(completed);
+            drain_retained(completed)
+        }
         // A live session with no page proved nothing: keep the backing held.
         None if live_sequence.is_some() => {}
         // No host at all (or a session that ended): nothing can still read it.
-        None => release_retained_on_restart(),
+        // A write the host never ran is discarded, never invented.
+        None => {
+            discard_armed_native_writes();
+            release_retained_on_restart()
+        }
     }
 }
 
@@ -1311,8 +1526,8 @@ pub fn ensure_completion_watcher() {
             .spawn(|| loop {
                 no_present_sentinel();
                 execute_profile();
-                let waiting =
-                    WATCHER_ACTIVE.load(Ordering::Relaxed) && !pending_signals().is_empty();
+                let waiting = WATCHER_ACTIVE.load(Ordering::Relaxed)
+                    && (!pending_signals().is_empty() || has_armed_native_writes());
                 if waiting {
                     let before = crate::fence::events_set();
                     poll_native_fence();
@@ -1616,6 +1831,8 @@ pub fn native_queue_reset() {
     *completion_page() = None;
     let abandoned = std::mem::take(&mut *pending_signals());
     drop(abandoned);
+    staged_writes().clear();
+    discard_armed_native_writes();
     release_retained_on_restart();
     deferred_batches_reset();
     reset_terminal_counting();
@@ -1672,12 +1889,25 @@ pub(crate) fn note_session_restarted(epoch: u64) {
             *pending = kept;
             released
         };
+        // A bottom-of-pipe write attached to the old session's numbering can
+        // never be proved by the new page (which counts from 1 again), so it
+        // is dropped rather than fired by an unrelated future completion. A
+        // write still staged on a recording follows its submission into the
+        // new session and stays.
+        let discarded = discard_armed_native_writes();
         // The old session's command buffers can never complete the new page;
         // releasing its backing here is the only leak-free choice, and nothing
         // of the old session can still read it.
         release_retained_on_restart();
         deferred_batches_reset();
         reset_terminal_counting();
+        if discarded != 0 {
+            tracing::warn!(
+                epoch,
+                discarded,
+                "wire v3 session restarted: unproved bottom-of-pipe writes were dropped"
+            );
+        }
         if released != 0 {
             crate::native_metal::telemetry::note_fences_released_on_restart(
                 u64::try_from(released).unwrap_or(u64::MAX),
@@ -3907,6 +4137,12 @@ pub fn submit_recorded_batch_with_root_arguments(
                 LAST_SEQUENCE.fetch_max(u64::from(fence_sequence), Ordering::AcqRel);
             }
             resolve_deferred_signals(sent);
+            // A title that never calls a fence entry point must still get its
+            // bottom-of-pipe word: the watcher applies an armed write when the
+            // separate page proves the submission that carried it.
+            if has_armed_native_writes() {
+                ensure_completion_watcher();
+            }
             // Retire anything the GPU finished while this batch was in flight.
             // The queue lock is released above, so this is one atomic load on
             // the caller's thread, never a wait: a title that waits on the
@@ -3947,6 +4183,9 @@ pub fn submit_recorded_batch_with_root_arguments(
             Ok(dispatch)
         }
         Err(error) => {
+            // The host never executed this list (or the bytes did not reach
+            // it): its bottom-of-pipe write is dropped, never invented.
+            discard_batch_native_writes(submissions);
             // A terminal session refuses every later batch the same way. It is
             // named and counted once (`session_lost`), not once per frame; the
             // caller still gets the explicit failure HRESULT every time.
@@ -8859,5 +9098,21 @@ pub mod test_support {
                 page.publish(value);
             })
             .is_some()
+    }
+
+    /// Stages a bottom-of-pipe write exactly as `list::defer_write` does on
+    /// the native path.
+    pub fn defer_write(list_id: u64, address: u64, value: u64, bytes: usize) -> bool {
+        super::defer_native_write(list_id, address, crate::queue::Written::Value(value), bytes)
+    }
+
+    /// Drops the writes a list generation recorded but never submitted.
+    pub fn discard_write(list_id: u64) {
+        super::discard_native_writes(list_id);
+    }
+
+    /// Whether any submitted list's write is still waiting for the page.
+    pub fn armed_writes() -> bool {
+        super::has_armed_native_writes()
     }
 }

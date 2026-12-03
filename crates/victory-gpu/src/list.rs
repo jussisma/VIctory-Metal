@@ -4406,6 +4406,19 @@ extern "system" fn list_release(this: This) -> u32 {
             retire_list_pins(this);
         }
     }
+    // A list released without being executed drops the bottom-of-pipe writes
+    // its recording staged: no host ran that list, so nothing may write.
+    #[cfg(any(windows, test))]
+    if !this.is_null() && object::refs(this) == 1 {
+        // SAFETY: the title passes one of our lists.
+        let list = unsafe { &*this.cast::<List>() };
+        let metal = list.metal.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(metal) = metal.as_ref() {
+            crate::native_metal::queue::discard_native_writes(
+                metal.producer().identity().list_id,
+            );
+        }
+    }
     object::release_boxed::<List>(this)
 }
 extern "system" fn list_type(this: This) -> u32 {
@@ -6276,10 +6289,14 @@ fn reset_native(this: This) {
     // SAFETY: the title passes one of our lists.
     let list = unsafe { &*this.cast::<List>() };
     let mut metal = list.metal.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(metal) = metal.as_mut()
-        && let Err(error) = metal.reset()
-    {
-        metal.note_error(error);
+    if let Some(metal) = metal.as_mut() {
+        // The generation being reset never reached `ExecuteCommandLists` (or
+        // already did and its writes were attached at enqueue), so anything
+        // still staged is a recording that must not run.
+        crate::native_metal::queue::discard_native_writes(metal.producer().identity().list_id);
+        if let Err(error) = metal.reset() {
+            metal.note_error(error);
+        }
     }
 }
 
@@ -8003,9 +8020,41 @@ fn defer_write(this: This, address: u64, what: Written, bytes: usize) {
         list.defer_write(address as *mut u8, what, bytes);
         return;
     }
+    // The native path has no host list to carry the write. Stage it with the
+    // recording's identity instead of storing at record time: a list that is
+    // reset or released before `ExecuteCommandLists` never ran, so its
+    // bottom-of-pipe write must not touch guest memory. The queue attaches the
+    // staged writes to the submission's wire sequence and applies them when
+    // the shared completion page proves that sequence retired.
+    #[cfg(any(windows, test))]
+    if stage_native_write(this, address, what, bytes) {
+        return;
+    }
     let _ = this;
     // Without a host GPU nothing runs later: write now.
     what.write(address as *mut u8, bytes);
+}
+
+/// Stages a bottom-of-pipe write on this list's native producer.
+///
+/// Returns `false` when the list has no native producer (the D3D12 path, or a
+/// list whose producer could not be created), so the existing immediate write
+/// stays the fallback. The write is keyed by the producer's list identity, the
+/// same identity its submissions carry.
+#[cfg(any(windows, test))]
+fn stage_native_write(this: This, address: u64, what: Written, bytes: usize) -> bool {
+    if this.is_null() {
+        return false;
+    }
+    // SAFETY: the title passes one of our lists.
+    let list = unsafe { &*this.cast::<List>() };
+    let metal = list.metal.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(metal) = metal.as_ref() else {
+        return false;
+    };
+    let list_id = metal.producer().identity().list_id;
+    drop(metal);
+    crate::native_metal::queue::defer_native_write(list_id, address, what, bytes)
 }
 
 /// The list methods by their slot in older titles' lists (the 2020-era
@@ -10009,5 +10058,45 @@ mod tests {
         assert_eq!(folded.last(), Some(&("omitted", 2)));
 
         census::reset_texture_uploads_for_test();
+    }
+
+    /// A native list stages `Write32BitValueBottomOfPipe` with its producer
+    /// instead of storing at record time, and a `Reset` before the list runs
+    /// discards it.
+    ///
+    /// On the base revision `defer_write` fell through to an immediate store on
+    /// the native path (there is no host list), so the word moved while the
+    /// list was still being recorded.
+    #[cfg(not(windows))]
+    #[test]
+    fn a_native_bottom_of_pipe_write_is_staged_not_stored_at_record_time() {
+        let null = std::ptr::null();
+        let mut allocator = null;
+        assert_eq!(
+            create_allocator(null, 0, &ALLOCATOR_IIDS[0], &mut allocator),
+            S_OK
+        );
+        let mut list = null;
+        assert_eq!(
+            create_list(null, 0, 0, allocator, null, &LIST_IIDS[1], &mut list),
+            S_OK
+        );
+
+        let mut word = 0u32;
+        let target = std::ptr::from_mut(&mut word) as u64;
+        write32(list, target, 0xABCD_1234, 0, 0);
+        assert_eq!(
+            word, 0,
+            "recording a native list's bottom-of-pipe write must not store into guest memory"
+        );
+
+        // The generation never reached `ExecuteCommandLists`: `Reset` must drop
+        // the staged write rather than leave it to a later submission.
+        assert_eq!(reset(list, allocator, null), S_OK);
+        assert_eq!(word, 0, "a reset generation's write must never land");
+
+        let release = |o: This| slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
+        assert_eq!(release(list), 0);
+        assert_eq!(release(allocator), 0);
     }
 }

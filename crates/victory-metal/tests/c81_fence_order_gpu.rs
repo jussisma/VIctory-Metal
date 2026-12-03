@@ -203,3 +203,94 @@ fn a_later_submission_is_never_visible_before_the_earlier_one_retires() {
         .detach_shared_fence_page()
         .expect("the pipeline drains on detach");
 }
+
+/// After a reconnect, the new session's page is cleared and its submissions
+/// are numbered from `1` again. The transport is shared across connections, so
+/// its internal fence state must be rebased at attach: otherwise the first
+/// completion publishes the old session's `next_fence + 1` — above every wire
+/// sequence the new session has received — and a guest signal for still-running
+/// work retires early.
+#[test]
+fn a_new_session_never_publishes_above_its_last_wire_sequence() {
+    let transport = DirectMetalTransport::new().expect("Metal device should open");
+    let pipeline = transport
+        .compile_msl(WORK_MSL, "work")
+        .expect("work kernel should compile");
+    let work = HostPage::zeroed(BYTES);
+    let work_id = work.register(&transport);
+    let allocations = HashMap::from([((WORK_ALLOCATION, GENERATION), work_id)]);
+
+    // First connection: two submissions advance the internal fence to 2.
+    let first_path = TempPage::new();
+    let first_page = Arc::new(
+        FencePageMapping::open_or_create(first_path.0.as_path())
+            .expect("a first-session completion page"),
+    );
+    first_page.page().begin_session();
+    transport
+        .attach_shared_fence_page(Arc::clone(&first_page))
+        .expect("the first completion page attaches");
+    for sequence in 1..=2u32 {
+        let reply = transport
+            .submit_v3(
+                &submission(sequence, pipeline.0, SHORT_THREADS),
+                &allocations,
+            )
+            .expect("the first session accepts its submission");
+        assert_eq!(reply.status, ReplyStatus::Ok);
+    }
+    let deadline = Instant::now() + COMPLETION_TIMEOUT;
+    while first_page.page().completed() < 2 {
+        assert!(
+            Instant::now() < deadline,
+            "the first session never completed (at {})",
+            first_page.page().completed()
+        );
+        std::thread::sleep(COMPLETION_POLL);
+    }
+    transport
+        .detach_shared_fence_page()
+        .expect("the first session drains on detach");
+
+    // Second connection: the host clears the page and numbers from 1 again.
+    let second_path = TempPage::new();
+    let second_page = Arc::new(
+        FencePageMapping::open_or_create(second_path.0.as_path())
+            .expect("a second-session completion page"),
+    );
+    second_page.page().begin_session();
+    transport
+        .attach_shared_fence_page(Arc::clone(&second_page))
+        .expect("the second completion page attaches");
+
+    // One long submission is wire sequence 1. No value above 1 may ever be
+    // published: a guest signal that covers sequence 2 must stay pending until
+    // the new session actually hands the host a second submission.
+    let reply = transport
+        .submit_v3(
+            &submission(1, pipeline.0, LONG_THREADS),
+            &allocations,
+        )
+        .expect("the second session accepts its submission");
+    assert_eq!(reply.status, ReplyStatus::Ok);
+    let deadline = Instant::now() + COMPLETION_TIMEOUT;
+    loop {
+        let completed = second_page.page().completed();
+        assert!(
+            completed <= 1,
+            "the new session published {completed}, above its last wire sequence 1"
+        );
+        if completed == 1 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the second session never completed its submission"
+        );
+        std::thread::sleep(COMPLETION_POLL);
+    }
+
+    transport
+        .detach_shared_fence_page()
+        .expect("the pipeline drains on detach");
+}

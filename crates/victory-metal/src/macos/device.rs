@@ -1302,6 +1302,33 @@ impl AsyncSubmitState {
         }
     }
 
+    /// Re-bases the fence state onto a new host session's numbering.
+    ///
+    /// Called only after [`Self::watermark`] is idle and every completion
+    /// handler of the previous session has run (the caller drains first). The
+    /// new session's page is cleared and its submissions are numbered from
+    /// `1`, so `next_fence`, the watermark and `drained_through` restart too:
+    /// every value the new session publishes is then at most the last wire
+    /// sequence it actually handed to the host.
+    ///
+    /// Held command buffers, visibility counters, pre-pass words, staged
+    /// objects and retire entries all belong to the drained session and are
+    /// dropped. Caller ids the drain already released stay in `released` so
+    /// [`DirectMetalTransport::drain_retired`] still reports them; the retire
+    /// queue is replaced because its own `completed` value is session-local.
+    fn rebase_session(&mut self) {
+        self.next_fence = 0;
+        self.watermark = CompletionWatermark::new();
+        self.drained_through = 0;
+        self.held.clear();
+        self.contexts.clear();
+        self.visibility.clear();
+        self.rect_list_rewrites.clear();
+        self.staged.clear();
+        self.pins.clear();
+        self.retire = RetireQueue::with_capacity(self.retire.capacity());
+    }
+
     /// Completes a submission that encoded no GPU work.
     ///
     /// The fence is reserved in commit order and marked done at once, so the
@@ -2270,13 +2297,23 @@ impl DirectMetalTransport {
     /// with [`Self::detach_shared_fence_page`] (or drop the transport, which
     /// drains the pipeline first).
     ///
-    /// Install the page before the first submission: Metal publishes into the
-    /// page that was current when a buffer was committed.
+    /// The page is per **host session**: the host clears it and numbers the
+    /// session's submissions from `1` again. One transport is shared across
+    /// connections, so attaching a new session's page rebases the internal
+    /// fence state after draining the previous session. Without that, the
+    /// first completion of the new session publishes `old_next_fence + 1` —
+    /// far above any sequence the new session has received — and a guest
+    /// signal for still-running work retires early.
     pub fn attach_shared_fence_page(
         &self,
         mapping: Arc<FencePageMapping>,
     ) -> Result<(), MetalError> {
+        // Finish the previous session against the page it was committed with.
+        // Every completion handler that may still take the state lock has run
+        // by the time this returns, so the rebase below cannot race one.
+        self.wait_for_gpu()?;
         let mut state = self.lock_async()?;
+        state.rebase_session();
         state.shared_fence = Some(mapping);
         Ok(())
     }
