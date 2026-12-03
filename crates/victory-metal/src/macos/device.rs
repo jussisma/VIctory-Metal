@@ -6399,6 +6399,8 @@ enum PreparedBlitOp {
     CopyTextureStaged(blit::TextureStaged),
     /// Pitched upload-buffer to texture copy.
     CopyBufferToTexture(blit::BufferTextureCopy),
+    /// Pitched texture to readback-buffer copy.
+    CopyTextureToBuffer(blit::TextureBufferCopy),
     /// Keeps a host-staged source alive until the copies after it are
     /// encoded; the command buffer retains it from there.
     Retain(#[allow(dead_code)] ObjcObject),
@@ -20854,6 +20856,169 @@ fn prepare_blit_segment(
                     },
                 ));
             }
+            CommandV3::CopyTextureToBuffer(copy) => {
+                let mip = u32::from(copy.mip_level);
+                let slice = u32::from(copy.slice);
+                let (texture, info) = resolve_texture_geometry(
+                    state,
+                    allocations,
+                    copy.source_allocation_id,
+                    copy.source_generation,
+                )
+                .ok_or(PrepareAbort::UnknownHandle)?;
+                if mip >= info.mip_levels || slice >= info.slices {
+                    return Err(MetalError::InvalidArg(
+                        "texture-to-buffer copy mip level or slice is out of range",
+                    )
+                    .into());
+                }
+                if copy.extent.contains(&0) {
+                    return Err(MetalError::InvalidArg(
+                        "texture-to-buffer copy box has a zero extent",
+                    )
+                    .into());
+                }
+                // Metal's texture-to-buffer selector writes one array slice or
+                // one 3D image per call; the guest planner emits depth one.
+                if copy.extent[2] != 1 {
+                    return Err(MetalError::InvalidArg(
+                        "texture-to-buffer copy supports one depth slice per call",
+                    )
+                    .into());
+                }
+                let level_width = (info.width >> mip.min(31)).max(1);
+                let level_height = (info.height >> mip.min(31)).max(1);
+                if copy.origin[0]
+                    .checked_add(copy.extent[0])
+                    .is_none_or(|end| end > level_width)
+                    || copy.origin[1]
+                        .checked_add(copy.extent[1])
+                        .is_none_or(|end| end > level_height)
+                {
+                    return Err(MetalError::InvalidArg(
+                        "texture-to-buffer copy box leaves the source subresource",
+                    )
+                    .into());
+                }
+                let format = TextureFormat::from_mtl_pixel_format(info.mtl_format).ok_or(
+                    MetalError::InvalidArg(
+                        "texture-to-buffer copy source format has no CPU texel layout",
+                    ),
+                )?;
+                let layout = blit::region_layout(
+                    format,
+                    [
+                        copy.origin[0] as usize,
+                        copy.origin[1] as usize,
+                        copy.origin[2] as usize,
+                    ],
+                    [
+                        copy.extent[0] as usize,
+                        copy.extent[1] as usize,
+                        copy.extent[2] as usize,
+                    ],
+                )?;
+                let row_bytes = layout.row_bytes as u64;
+                let rows = u64::from(copy.extent[1]);
+                let bytes_per_row = u64::from(copy.bytes_per_row);
+                if bytes_per_row < row_bytes {
+                    return Err(MetalError::InvalidArg(
+                        "texture-to-buffer copy destination row pitch is smaller than one source row",
+                    )
+                    .into());
+                }
+                if !bytes_per_row.is_multiple_of(layout.alignment as u64) {
+                    return Err(MetalError::InvalidArg(
+                        "texture-to-buffer copy destination row pitch is misaligned for the source format",
+                    )
+                    .into());
+                }
+                // Only complete preceding rows consume the pitch: the guest
+                // footprint ends after the final row's actual bytes.
+                let needed = bytes_per_row
+                    .checked_mul(rows.saturating_sub(1))
+                    .and_then(|preceding| preceding.checked_add(row_bytes))
+                    .ok_or(MetalError::InvalidArg(
+                        "texture-to-buffer copy destination range overflows",
+                    ))?;
+                let Some(registered_id) = allocations
+                    .get(&(
+                        copy.destination_allocation_id,
+                        copy.destination_generation,
+                    ))
+                    .copied()
+                else {
+                    return Err(PrepareAbort::UnknownHandle.into());
+                };
+                let Some(registered) = state.buffers.get(&registered_id.0) else {
+                    return Err(MetalError::InvalidArg(
+                        "texture-to-buffer copy destination is not a buffer",
+                    )
+                    .into());
+                };
+                if !copy
+                    .offset
+                    .is_multiple_of(MTL_BUFFER_OFFSET_ALIGNMENT)
+                {
+                    return Err(MetalError::InvalidArg(
+                        "texture-to-buffer copy destination offset is not 4-byte aligned",
+                    )
+                    .into());
+                }
+                let Some(end) = copy.offset.checked_add(needed) else {
+                    return Err(MetalError::InvalidArg(
+                        "texture-to-buffer copy destination range overflows",
+                    )
+                    .into());
+                };
+                if end > registered.len as u64 {
+                    return Err(MetalError::InvalidArg(
+                        "texture-to-buffer copy destination range is too small",
+                    )
+                    .into());
+                }
+                // The guest reads the bytes through the share file after the
+                // fence, so a CPU-invisible destination would receive them
+                // where the guest can never see them. Refuse by name instead
+                // of writing into it and pretending the readback worked.
+                // SAFETY: `registered.buffer` is a live `MTLBuffer` and
+                // `storageMode` only reads an immutable property.
+                let storage_mode = unsafe {
+                    objc::msg_send_usize_0(
+                        registered.buffer.as_raw(),
+                        objc::sel(c"storageMode"),
+                    )
+                };
+                if storage_mode != MTL_RESOURCE_STORAGE_MODE_SHARED {
+                    return Err(MetalError::InvalidArg(
+                        "texture-to-buffer copy destination is not CPU-visible",
+                    )
+                    .into());
+                }
+                ops.push(PreparedBlitOp::CopyTextureToBuffer(
+                    blit::TextureBufferCopy {
+                        source: blit::TextureSubresourceRef {
+                            texture,
+                            slice: slice as usize,
+                            level: mip as usize,
+                        },
+                        source_origin: [
+                            copy.origin[0] as usize,
+                            copy.origin[1] as usize,
+                            copy.origin[2] as usize,
+                        ],
+                        size: [
+                            copy.extent[0] as usize,
+                            copy.extent[1] as usize,
+                            copy.extent[2] as usize,
+                        ],
+                        buffer: registered.buffer.as_raw(),
+                        destination_offset: copy.offset as usize,
+                        bytes_per_row: copy.bytes_per_row as usize,
+                        bytes_per_image: copy.bytes_per_image as usize,
+                    },
+                ));
+            }
             CommandV3::ResolveSubresource(resolve) => {
                 // A resolve is a blit too: the handle resolves by geometry and
                 // `validate_resolve` compares the raw pixel formats.
@@ -23184,6 +23349,9 @@ impl DirectMetalTransport {
                             }
                             PreparedBlitOp::CopyBufferToTexture(copy) => {
                                 blit::copy_buffer_to_texture(enc, copy)?;
+                            }
+                            PreparedBlitOp::CopyTextureToBuffer(copy) => {
+                                blit::encode_texture_to_buffer(enc, copy)?;
                             }
                             PreparedBlitOp::Retain(_) => {}
                             PreparedBlitOp::ResolveSubresource { src, dst } => {

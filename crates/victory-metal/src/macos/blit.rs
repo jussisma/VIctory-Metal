@@ -1125,6 +1125,128 @@ impl BufferTextureCopy {
     }
 }
 
+/// One pitched texture-to-readback-buffer copy.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct TextureBufferCopy {
+    /// Source texture subresource.
+    pub(crate) source: TextureSubresourceRef,
+    /// Source box origin in texels.
+    pub(crate) source_origin: [usize; 3],
+    /// Box size in texels; every component nonzero.
+    pub(crate) size: [usize; 3],
+    /// Registry-held destination `MTLBuffer`.
+    pub(crate) buffer: objc::Id,
+    /// Byte offset of the first destination row.
+    pub(crate) destination_offset: usize,
+    /// Destination row pitch in bytes.
+    pub(crate) bytes_per_row: usize,
+    /// Destination slice pitch in bytes; zero for a single-slice copy.
+    pub(crate) bytes_per_image: usize,
+}
+
+impl TextureBufferCopy {
+    /// Validates the copy before any encoder call.
+    pub(crate) fn validate(&self) -> Result<(), MetalError> {
+        if self.buffer.is_null() {
+            return Err(MetalError::InvalidArg("readback destination buffer is nil"));
+        }
+        if self.source.texture.is_null() {
+            return Err(MetalError::InvalidArg("readback source texture is nil"));
+        }
+        if self.bytes_per_row == 0 {
+            return Err(MetalError::InvalidArg(
+                "readback destination row pitch must be nonzero",
+            ));
+        }
+        if self.size.contains(&0) {
+            return Err(MetalError::InvalidArg(
+                "readback width, height and depth must be nonzero",
+            ));
+        }
+        let rows = self.size[1];
+        let row_bytes = self
+            .bytes_per_row
+            .checked_mul(rows)
+            .ok_or(MetalError::InvalidArg("readback destination row pitch overflows"))?;
+        if self.size[2] > 1 {
+            if self.bytes_per_image == 0 {
+                return Err(MetalError::InvalidArg(
+                    "readback destination image pitch must be nonzero for a volume copy",
+                ));
+            }
+            if self.bytes_per_image < row_bytes {
+                return Err(MetalError::InvalidArg(
+                    "readback destination image pitch is smaller than one image",
+                ));
+            }
+        } else if self.bytes_per_image != 0 && self.bytes_per_image < row_bytes {
+            return Err(MetalError::InvalidArg(
+                "readback destination image pitch is smaller than one image",
+            ));
+        }
+        validate_box("source", self.source, self.source_origin, self.size)
+    }
+}
+
+/// Copies one texture subresource box into a pitched buffer footprint.
+///
+/// The row pitch and destination offset are supplied by the caller and were
+/// validated against the live source geometry and the destination buffer's
+/// length before this call; a mismatch is therefore an internal invariant, not
+/// a silently truncated copy.
+pub(crate) fn encode_texture_to_buffer(
+    enc: objc::Id,
+    copy: &TextureBufferCopy,
+) -> Result<(), MetalError> {
+    if enc.is_null() {
+        return Err(MetalError::InternalError("blit encoder is nil".to_string()));
+    }
+    copy.validate()?;
+    let origin = MTLOrigin {
+        x: copy.source_origin[0],
+        y: copy.source_origin[1],
+        z: copy.source_origin[2],
+    };
+    let size = MTLSize {
+        width: copy.size[0],
+        height: copy.size[1],
+        depth: copy.size[2],
+    };
+    // SAFETY: `enc` is a live blit encoder, the texture is registry-held and
+    // the buffer is retained for the synchronous submission; every
+    // level/slice/origin/size/pitch was checked before the selector is sent.
+    unsafe {
+        type Fn = unsafe extern "C" fn(
+            objc::Id,
+            objc::Sel,
+            objc::Id,
+            usize,
+            usize,
+            MTLOrigin,
+            MTLSize,
+            objc::Id,
+            usize,
+            usize,
+            usize,
+        );
+        let send: Fn = std::mem::transmute(objc::msg_send_entry());
+        send(
+            enc,
+            objc::sel(c"copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toBuffer:destinationOffset:bytesPerRow:bytesPerImage:"),
+            copy.source.texture,
+            copy.source.slice,
+            copy.source.level,
+            origin,
+            size,
+            copy.buffer,
+            copy.destination_offset,
+            copy.bytes_per_row,
+            copy.bytes_per_image,
+        );
+    }
+    Ok(())
+}
+
 /// Copies one pitched buffer image into a texture subresource.
 ///
 /// The row pitch is supplied by the caller and validated against the live

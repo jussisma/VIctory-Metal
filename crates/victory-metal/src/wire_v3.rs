@@ -510,6 +510,10 @@ pub const OP_COPY_BUFFER_TO_TEXTURE: u16 = 53;
 pub const OP_SET_DESCRIPTOR_HEAPS: u16 = 54;
 /// An ordered update to a whole descriptor heap.
 pub const OP_UPDATE_DESCRIPTOR_HEAP: u16 = 55;
+/// A pitched texture-to-buffer readback (`CopyTextureRegion` into a buffer
+/// footprint). Additive: a frame that never carries it decodes exactly as
+/// before, and no existing opcode moves.
+pub const OP_COPY_TEXTURE_TO_BUFFER: u16 = 56;
 /// Largest view heap represented by the native whole-heap path.
 pub const MAX_WHOLE_VIEW_DESCRIPTORS: u32 = victory_shader::emit::NULL_BUFFER_VIEW - 1;
 /// D3D12's shader-visible sampler heap limit.
@@ -621,6 +625,9 @@ pub enum CommandV3 {
     ClearDepthStencilView(ClearDepthStencilView),
     /// Pitched buffer-to-texture upload (`CopyTextureRegion` from an upload heap).
     CopyBufferToTexture(CopyBufferToTexture),
+    /// Pitched texture-to-buffer readback (`CopyTextureRegion` into a buffer
+    /// footprint). Additive to the frozen v3 stream.
+    CopyTextureToBuffer(CopyTextureToBuffer),
     /// Presents a swapchain surface.
     Present(Present),
 }
@@ -1708,6 +1715,40 @@ pub struct CopyBufferToTexture {
     pub origin: [u32; 3],
 }
 
+/// Pitched private-texture to readback-buffer copy.
+///
+/// The mirror of [`CopyBufferToTexture`]: one mip/slice box of a texture is
+/// written into a buffer footprint. `offset` is the first destination row's
+/// byte offset inside the destination allocation; `bytes_per_row` and
+/// `bytes_per_image` describe the destination pitch. The destination must be a
+/// guest-visible (share-backed) buffer, so the guest reads the bytes after the
+/// submission fence; the host refuses a destination it cannot expose.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CopyTextureToBuffer {
+    /// Source texture allocation ID; never zero.
+    pub source_allocation_id: u64,
+    /// Source generation; never zero.
+    pub source_generation: u32,
+    /// Destination buffer allocation ID; never zero.
+    pub destination_allocation_id: u64,
+    /// Destination generation; never zero.
+    pub destination_generation: u32,
+    /// Byte offset of the first destination row; 4-byte aligned.
+    pub offset: u64,
+    /// Destination row pitch in bytes; nonzero.
+    pub bytes_per_row: u32,
+    /// Destination slice pitch in bytes; zero or at least one full image.
+    pub bytes_per_image: u32,
+    /// Copy box size in texels; every component nonzero.
+    pub extent: [u32; 3],
+    /// Source mip level.
+    pub mip_level: u16,
+    /// Source array slice.
+    pub slice: u16,
+    /// Source box origin in texels.
+    pub origin: [u32; 3],
+}
+
 /// Convenience accessor: the frozen opcode of a command.
 impl CommandV3 {
     /// Returns the wire opcode for this command.
@@ -1753,6 +1794,7 @@ impl CommandV3 {
             Self::ClearRenderTargetView(_) => OP_CLEAR_RENDER_TARGET_VIEW,
             Self::ClearDepthStencilView(_) => OP_CLEAR_DEPTH_STENCIL_VIEW,
             Self::CopyBufferToTexture(_) => OP_COPY_BUFFER_TO_TEXTURE,
+            Self::CopyTextureToBuffer(_) => OP_COPY_TEXTURE_TO_BUFFER,
             Self::Present(_) => OP_PRESENT,
         }
     }
@@ -1828,6 +1870,7 @@ const SET_BLEND_FACTOR_LEN: usize = 24;
 const CLEAR_RENDER_TARGET_VIEW_LEN: usize = 40;
 const CLEAR_DEPTH_STENCIL_VIEW_LEN: usize = 32;
 const COPY_BUFFER_TO_TEXTURE_LEN: usize = 76;
+const COPY_TEXTURE_TO_BUFFER_LEN: usize = 76;
 const PRESENT_LEN: usize = 20;
 
 /// Checked little-endian cursor over a version 3 frame or payload.
@@ -2306,6 +2349,19 @@ fn empty_command(opcode: u16) -> Result<CommandV3, WireError> {
             slice: 0,
             origin: [0; 3],
         }),
+        OP_COPY_TEXTURE_TO_BUFFER => CommandV3::CopyTextureToBuffer(CopyTextureToBuffer {
+            source_allocation_id: 0,
+            source_generation: 0,
+            destination_allocation_id: 0,
+            destination_generation: 0,
+            offset: 0,
+            bytes_per_row: 0,
+            bytes_per_image: 0,
+            extent: [0; 3],
+            mip_level: 0,
+            slice: 0,
+            origin: [0; 3],
+        }),
         other => return Err(WireError::UnknownOpcode(other)),
     })
 }
@@ -2408,6 +2464,7 @@ fn read_command_payload(
         CommandV3::ClearRenderTargetView(clear) => read_clear_render_target_view(reader, clear),
         CommandV3::ClearDepthStencilView(clear) => read_clear_depth_stencil_view(reader, clear),
         CommandV3::CopyBufferToTexture(copy) => read_copy_buffer_to_texture(reader, copy),
+        CommandV3::CopyTextureToBuffer(copy) => read_copy_texture_to_buffer(reader, copy),
         CommandV3::Present(present) => read_present(reader, present),
     }
 }
@@ -3426,6 +3483,40 @@ fn read_copy_buffer_to_texture(
     Ok(())
 }
 
+fn read_copy_texture_to_buffer(
+    reader: &mut ReaderV3<'_>,
+    copy: &mut CopyTextureToBuffer,
+) -> Result<(), WireError> {
+    let source_allocation_id = reader.u64()?;
+    let source_generation = reader.u32()?;
+    validate_handle(source_allocation_id, source_generation)?;
+    let destination_allocation_id = reader.u64()?;
+    let destination_generation = reader.u32()?;
+    validate_handle(destination_allocation_id, destination_generation)?;
+    let offset = reader.u64()?;
+    validate_alignment(offset, "readback destination offset alignment")?;
+    let bytes_per_row = reader.u32()?;
+    let bytes_per_image = reader.u32()?;
+    let extent = [reader.u32()?, reader.u32()?, reader.u32()?];
+    let mip_level = reader.u16()?;
+    let slice = reader.u16()?;
+    let origin = [reader.u32()?, reader.u32()?, reader.u32()?];
+    reader.reserved_u32()?;
+    validate_pitched_copy(offset, bytes_per_row, bytes_per_image, extent, origin)?;
+    copy.source_allocation_id = source_allocation_id;
+    copy.source_generation = source_generation;
+    copy.destination_allocation_id = destination_allocation_id;
+    copy.destination_generation = destination_generation;
+    copy.offset = offset;
+    copy.bytes_per_row = bytes_per_row;
+    copy.bytes_per_image = bytes_per_image;
+    copy.extent = extent;
+    copy.mip_level = mip_level;
+    copy.slice = slice;
+    copy.origin = origin;
+    Ok(())
+}
+
 /// Validates the pitched-copy fields the wire can check without the texture.
 fn validate_pitched_copy(
     offset: u64,
@@ -3546,6 +3637,7 @@ fn command_encoded_len(command: &CommandV3) -> Result<usize, WireError> {
         CommandV3::ClearRenderTargetView(clear) => clear_render_target_view_encoded_len(clear),
         CommandV3::ClearDepthStencilView(clear) => clear_depth_stencil_view_encoded_len(clear),
         CommandV3::CopyBufferToTexture(copy) => copy_buffer_to_texture_encoded_len(copy),
+        CommandV3::CopyTextureToBuffer(copy) => copy_texture_to_buffer_encoded_len(copy),
         CommandV3::Present(present) => present_encoded_len(present),
     }
 }
@@ -4186,6 +4278,20 @@ fn copy_buffer_to_texture_encoded_len(copy: &CopyBufferToTexture) -> Result<usiz
     Ok(COPY_BUFFER_TO_TEXTURE_LEN)
 }
 
+fn copy_texture_to_buffer_encoded_len(copy: &CopyTextureToBuffer) -> Result<usize, WireError> {
+    validate_handle(copy.source_allocation_id, copy.source_generation)?;
+    validate_handle(copy.destination_allocation_id, copy.destination_generation)?;
+    validate_alignment(copy.offset, "readback destination offset alignment")?;
+    validate_pitched_copy(
+        copy.offset,
+        copy.bytes_per_row,
+        copy.bytes_per_image,
+        copy.extent,
+        copy.origin,
+    )?;
+    Ok(COPY_TEXTURE_TO_BUFFER_LEN)
+}
+
 fn validate_subresource(subresource: &TextureSubresource) -> Result<(), WireError> {
     validate_handle(subresource.allocation_id, subresource.generation)
 }
@@ -4588,6 +4694,24 @@ fn write_command(out: &mut Vec<u8>, command: &CommandV3) {
         CommandV3::CopyBufferToTexture(copy) => {
             write_u64(out, copy.allocation_id);
             write_u32(out, copy.generation);
+            write_u64(out, copy.destination_allocation_id);
+            write_u32(out, copy.destination_generation);
+            write_u64(out, copy.offset);
+            write_u32(out, copy.bytes_per_row);
+            write_u32(out, copy.bytes_per_image);
+            for value in copy.extent {
+                write_u32(out, value);
+            }
+            write_u16(out, copy.mip_level);
+            write_u16(out, copy.slice);
+            for value in copy.origin {
+                write_u32(out, value);
+            }
+            write_u32(out, 0);
+        }
+        CommandV3::CopyTextureToBuffer(copy) => {
+            write_u64(out, copy.source_allocation_id);
+            write_u32(out, copy.source_generation);
             write_u64(out, copy.destination_allocation_id);
             write_u32(out, copy.destination_generation);
             write_u64(out, copy.offset);
@@ -5356,6 +5480,19 @@ mod tests {
                 slice: 2,
                 origin: [1, 2, 0],
             }),
+            CommandV3::CopyTextureToBuffer(CopyTextureToBuffer {
+                source_allocation_id: 14,
+                source_generation: 3,
+                destination_allocation_id: 15,
+                destination_generation: 4,
+                offset: 2048,
+                bytes_per_row: 512,
+                bytes_per_image: 0,
+                extent: [8, 4, 1],
+                mip_level: 0,
+                slice: 1,
+                origin: [2, 1, 0],
+            }),
             CommandV3::SetDescriptorHeaps(DescriptorHeapsV3 {
                 cbv_srv_uav: Some(DescriptorHeapRefV3 {
                     allocation_id: 21,
@@ -5433,7 +5570,7 @@ mod tests {
         let submission = rich_submission();
         let decoded = decode_submission_v3(&encoded_rich()).expect("rich frame decodes");
         assert_eq!(decoded, submission);
-        assert_eq!(decoded.commands.len(), 41);
+        assert_eq!(decoded.commands.len(), 42);
 
         let opcodes: std::collections::BTreeSet<u16> =
             decoded.commands.iter().map(CommandV3::opcode).collect();
@@ -5476,6 +5613,7 @@ mod tests {
             OP_CLEAR_RENDER_TARGET_VIEW,
             OP_CLEAR_DEPTH_STENCIL_VIEW,
             OP_COPY_BUFFER_TO_TEXTURE,
+            OP_COPY_TEXTURE_TO_BUFFER,
             OP_SET_DESCRIPTOR_HEAPS,
             OP_PRESENT,
         ] {

@@ -1829,6 +1829,7 @@ impl WorkFamilies {
                 | CommandV3::CopyTexture(_)
                 | CommandV3::CopyTextureRegion(_)
                 | CommandV3::CopyBufferToTexture(_)
+                | CommandV3::CopyTextureToBuffer(_)
                 | CommandV3::ResolveSubresource(_) => families.copy += 1,
                 CommandV3::BeginRenderPass(_) => families.pass += 1,
                 CommandV3::Present(_) => families.present += 1,
@@ -4129,6 +4130,13 @@ impl<E: BatchExecutor> IpcHost<E> {
                         copy.destination_generation,
                     )
             }
+            CommandV3::CopyTextureToBuffer(copy) => {
+                self.reference_valid(copy.source_allocation_id, copy.source_generation)
+                    && self.reference_valid(
+                        copy.destination_allocation_id,
+                        copy.destination_generation,
+                    )
+            }
             CommandV3::ResolveSubresource(copy) => {
                 self.reference_valid(copy.src.allocation_id, copy.src.generation)
                     && self.reference_valid(copy.dst.allocation_id, copy.dst.generation)
@@ -4259,6 +4267,25 @@ impl<E: BatchExecutor> IpcHost<E> {
                         ))
                         .then_some((
                             "upload-destination",
+                            copy.destination_allocation_id,
+                            copy.destination_generation,
+                        ))
+                    })
+            }
+            CommandV3::CopyTextureToBuffer(copy) => {
+                (!self.reference_valid(copy.source_allocation_id, copy.source_generation))
+                    .then_some((
+                        "readback-source",
+                        copy.source_allocation_id,
+                        copy.source_generation,
+                    ))
+                    .or_else(|| {
+                        (!self.reference_valid(
+                            copy.destination_allocation_id,
+                            copy.destination_generation,
+                        ))
+                        .then_some((
+                            "readback-destination",
                             copy.destination_allocation_id,
                             copy.destination_generation,
                         ))

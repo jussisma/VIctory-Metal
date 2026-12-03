@@ -5543,6 +5543,20 @@ pub fn plan_encoder_segments(commands: &[CommandV3]) -> Result<Vec<Segment>, Met
                 open_blit_segment(&mut segments, &mut current, &mut barrier_run, index);
                 pending_work_state = 0;
             }
+            CommandV3::CopyTextureToBuffer(copy) => {
+                if pass_open.is_some() {
+                    return Err(plan_error(
+                        "texture-to-buffer copy inside an open render pass",
+                    ));
+                }
+                if copy.extent.contains(&0) {
+                    return Err(plan_error(
+                        "texture copy width, height and depth must be nonzero",
+                    ));
+                }
+                open_blit_segment(&mut segments, &mut current, &mut barrier_run, index);
+                pending_work_state = 0;
+            }
             CommandV3::ResolveSubresource(_) => {
                 if pass_open.is_some() {
                     return Err(plan_error("texture resolve inside an open render pass"));
@@ -5927,6 +5941,7 @@ pub(crate) fn compute_segment_rejection(command: &CommandV3) -> &'static str {
         ClearRenderTargetView,
         ClearDepthStencilView,
         CopyBufferToTexture,
+        CopyTextureToBuffer,
         Present,
     )
 }
