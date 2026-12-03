@@ -1,6 +1,6 @@
-# Native ARM64 Metal Graphics Backend — Engineering Chronicle (Cycles 60–73)
+# Native ARM64 Metal Graphics Backend — Engineering Chronicle (Cycles 60–74)
 
-> **Purpose:** Reproducible, clean-room engineering chronicle of the iterative architecture, experiments, negative results, reverts, and verified Apple Silicon (M4 Max) hardware measurements for `VIctory-Metal` from `cycle-59` (`514e860e`) through Cycle 73.
+> **Purpose:** Reproducible, clean-room engineering chronicle of the iterative architecture, experiments, negative results, reverts, and verified Apple Silicon (M4 Max) hardware measurements for `VIctory-Metal` from `cycle-59` (`514e860e`) through Cycle 74.
 > **Scope & Compliance:** All measurements were collected on Apple M4 Max (macOS, `aarch64-apple-darwin` native host + Win64 guest under CrossOver Wine/Rosetta 2) with authorized local test inputs. No proprietary executables, assets, or keys are included.
 
 ---
@@ -17,7 +17,7 @@ Every engineering cycle follows an evidence-driven loop:
 
 ---
 
-## 2. Quantitative Progression Summary (Cycles 60–73)
+## 2. Quantitative Progression Summary (Cycles 60–74)
 
 | Milestone | Tag / Commit | Key Architectural Milestone | Cold Translation / Watchdog | Refused Submissions | Compute Dispatches Refused | Draws Refused | Presented Output Progression |
 |---|---|---|---|---:|---:|---:|---|
@@ -36,6 +36,7 @@ Every engineering cycle follows an evidence-driven loop:
 | Cycle 71 | `cycle-71` (`3839ae67`) | Named pipeline/shader attribution, real fence retirement, guest heap-identity seam, whole-heap budget experiment (reverted) | 0 crashes (`2,440` presents) | 128 | `0` | `0` | Hang class **eliminated** (`41,317 → 21,743` faults, all `SubmissionsIgnored` cascade after one named `PageFault`); **47-pass / 330-draw world frame** enumerated; opening-screen frames sample clean (`0` failures) |
 | Cycle 72 | `2c2c48a1`, `51bd94bd`, `daa4d7b2`, `aa451de9` | Versioned whole heaps, fence-safe Metal replicas, streamed sampler records | Guest null write after 3,412 presents in the last binary-identical run | 6 | 191 | 0 indexed | 1.377 ms submit p95 and 166.089 ms p99, zero GPU faults and zero failed samples across 14 opening passes. Exact GPU readbacks through both whole heaps. Lit-world gate open. |
 | Cycle 73 | `e94d2131`, `a08ab78e`, `b955d54e`, `3efb90e1`, `8018ba7c`, `2b045118` | Watchdog attribution, residency-hold cut (16.6×), digest-only pipeline keys (594×), per-slot descriptor evidence | Consent crossed at f3600 (`c73-armed3`: 3,672 presents; `c73-armed2`: 3,633; `c73-armed1`: 0 exceptions in 540 s) | 71 refused submissions (`c73-armed3`: 58 `invalid-argument`, 13 `missing-pipeline`) | Compute drops now a named class; upload/readback named; 56 unresolved table entries and 19 no-RT draws named | 297 indexed draws (`c73-armed3`) | `p95 2.169 ms` / `p99 4.000 ms` (`c73-armed3`, down from `166.089 ms`), `0` GPU faults and `0` failed samples; 13 unresolved decomposed (10 + 1 + 2); world frame still open on upload/readback path |
+| Cycle 74 | `52e8b27f`, `85fc0db5`, `7444641c`, `7753d70a`, `c369e11a`, `e50f3f16`, `1d2b46ad`, `4da2b3c4` | Wire v3 texture-to-buffer readback (opcode 56), share-staged uploads, boxed-copy origin, vector-glyph descriptor reach, initial-PSO bind, deferred USER_DATA constants | 0 crashes (`c74-armed2`: 15,556 presents, binary-identical) | **71 → 0** | compute `attempted = encoded = 15,488`, **0 placeholders** (was 6,205) | `0` | `p50/p95/p99 0.003 / 0.698 / 0.910 ms`, `0` GPU faults and `0` failed samples; named refusals `2,097 → 11`; first-run wizard reached, world pass still open |
 
 ---
 
@@ -251,3 +252,43 @@ The final boot `c73-armed3` is the only binary-identical one of the cycle: three
 3. The `+0x20` table read in the vector-glyph vertex program: lower it as a data read or bind the descriptor the program names.
 4. The 56 unresolved translated table entries and 19 draws with no render targets remain world-load coverage gaps.
 5. Residency bookkeeping grows with the resources ever registered in a boot, and the one-time catch-up sync after a mass registration is still quadratic.
+
+### Cycle 74 — World Uploads, the Glyph Descriptor and Zero Refused Submissions
+
+Cycle 73 left seven named drop classes and two visual refusals. Cycle 74 closed four of them with tests, reversed one Cycle 73 conclusion, and moved the frontier from the world load to the title's own first-run flow.
+
+**The world-load copies now land.** Three changes, each additive and byte-exact. A `CopyTextureRegion` whose staging bytes live in committed, non-share-backed guest memory used to be refused because no share allocation could be named; the guest now copies exactly the footprint into a fresh share-backed range and names that, keeping the pitch and box so the bytes land unchanged (`85fc0db5`). A texture-to-buffer readback had no wire command at all; Wire v3 gained the additive opcode 56 (`CopyTextureToBuffer`) with a host blit that validates the nil buffer, zero or overflowing pitches, and the source box before any encoder, and refuses a destination that is not a CPU-visible shared buffer without writing (`52e8b27f`, `7444641c`, `7753d70a`). The 480-row `source box outside its subresource` class was the guest's own arithmetic: the source origin was the destination `(x,y,z)` and the source check compared `x + (right − left)` with the source extent; the box's own `left/top/front` is now used.
+
+**The compute refusals were a missing initial bind.** `ExecuteIndirect(dispatch)` refused with `no compute pipeline was bound on this list generation` 2,097 times in one boot. The producer's continuation handling was already correct — a bind before a capacity split is re-emitted in the continuation, proven by new tests — but D3D12's initial pipeline (`pInitialState` passed to `CreateCommandList`/`Reset`) never reached the producer at all: 87 distinct compute PSOs were first-bound without any translation line, and 220 lists logged the refusal. `CreateCommandList` and `Reset` now bind the non-null initial PSO through the same path an explicit `SetPipelineState` uses, and `Reset` still clears the previous generation first (`4da2b3c4`). The 25 `Metal buffer argument index must be below 31` refusals were one operand, `index=65284` (`0xFF04`, the wire's compute user-data stage address) reaching `setBytes:atIndex:` because the title recorded root constants before the pipeline that declares them; a stage-addressed write is now deferred to the pipeline selection and applied through the reflected argument buffer by one helper shared with the direct path (`c369e11a`).
+
+**The glyph band was descriptor reach, not lowering.** Cycle 73 concluded the indexed vector-glyph program's `+0x20` read was constant data mis-lowered as a descriptor. Cycle 74 reproduced the published instruction shape and measured the opposite: the tracked address names the table root parameter at byte `0x20` with no computed term, and the loaded dwords are consumed as the descriptor of the following `s_buffer_load_dwordx16 … 0x160`. The guest's own audit shows the run is one CBV descriptor whose data block begins at `base+0x20`; at that address the dwords decode to an address outside the resource heap, and the guest's read of `record+0x80` faulted as reserved, never committed. Per-draw handles are exactly `0x620` apart, one 32-byte descriptor followed by the 0x600-byte block, so the block starts at the next descriptor slot by construction. When a translated-table request's slot is the first byte of a buffer the same root table already enumerated, the guest now resolves it to that bound descriptor instead of decoding record bytes as an RDNA 2 descriptor; any other slot keeps the named gap (`1d2b46ad`, proof `d5189a11`: `case=fixed right_edge=0 left_edge=0 interior=64/64`).
+
+**Live measurements (Apple M4 Max, optimized `diag`, 1280×720, 540 s window, 600 s guard, GPU fault recorder armed, framegraph probe `every:600`).**
+
+| boot | artifacts | presents | host p50 / p95 / p99 | GPU faults | failed samples | refused submissions | outcome |
+|---|---|---:|---|---:|---:|---:|---|
+| `c73-armed3` (baseline) | identical | 3,672 | 0.005 / 2.169 / 4.000 ms | 0 | 0 | 71 | died at `+0x4e9b54a` in the world load |
+| `c74-armed1` | converter rebuilt | 8,281 presents observed | not summarised | 0 | 0 | 0 | invalid: stopped by the 300 s guard default, the orchestrator's omission |
+| `c74-armed2` | **identical** | **15,556** | 0.003 / 0.698 / **0.910 ms** | **0** | **0** | **0** | five first-run wizard pages, then the privacy page with Confirm disabled |
+| `c74-noreadback` (control) | converter rebuilt | — | — | 0 | 0 | — | same wizard with the readback disabled: the readback is not the cause of the flow change |
+
+`c74-armed2` encoded every compute dispatch it attempted (15,488/15,488, zero placeholders, down from 6,205) and logged 11 named refusals in total, all one class, against a peak of 2,097 the cycle before. Window frame time is vsync-bound at 33.4 / 35.8 / 37.1 ms. The 28 framegraph samples are all non-zero but they are first-run UI passes, so the strict world gate is unchanged and open.
+
+**Negative results.** The three landed classes are zero on `c74-armed2`, but that boot never reached the deferred world pass, so they are not a world verdict. The GPU-proven glyph fix does not remove every band: the privacy page still measures three stretched rows, so a second text path or a second table shape remains. `c74-armed1` was invalid because the boot runner's guard defaults to 300 s and the window needed the full 600. The readback was tested as the cause of the new first-run flow with a runtime control and cleared.
+
+**Validation.** Both `diag` binaries build; the four standard suites and every Cycle 74 GPU proof pass, with the Cycle 66–73 regressions, under `MTL_DEBUG_LAYER=1` inside the GPU lock.
+
+| Suite | Passed | Failed | Ignored |
+|---|---:|---:|---:|
+| `victory-shader` | 460 | 0 | 5 |
+| `victory-gpu --lib` | 707 | 0 | 1 |
+| `victory-metal --lib` | 941 | 0 | 11 |
+| `victory-hle --lib` | 89 | 0 | 0 |
+
+The matrix ran 23 steps and all passed, including `--all-targets` for both targets and `git diff --check`.
+
+**Open gates.**
+1. The consent page's checkboxes stay unchecked and Confirm stays disabled under the blind keyboard walk, while the right-hand policy panel and the `SCROLL` hint that `c73-armed3` rendered are absent. The likely mechanism is the 4.5× frame-rate increase changing which UI frames the wall-clock-paced walk lands on. The world frame needs a pointer-capable or frame-delta-paced walk before it can be re-measured.
+2. The 13 `color-format-mismatch` refusals are a packed `B4G4R4A4` surface named where the G-buffer pipeline declares `RGBA8` with `view_format=0`, and the 33 unrenderable attachments are one handle at `BC1_RGBA_sRGB`. Both are fail-closed with bounded decision lines; whether they are stale handles or wrong view formats needs a boot that reaches a world pass.
+3. The privacy page's three band rows: the descriptor-reach rebind does not match that text path.
+4. Residency catch-up after a mass registration is still quadratic.
