@@ -128,7 +128,7 @@ struct List {
     state: std::sync::Mutex<crate::draw::State>,
     /// The native Metal producer when `VICTORY_BACKEND=metal` (ADR-008):
     /// this list records Wire v3 submissions instead of host D3D12 work.
-    #[cfg(windows)]
+    #[cfg(any(windows, test))]
     metal: std::sync::Mutex<Option<crate::native_metal::producer::MetalList>>,
     /// Guest backing pins taken for this list's native bindings, retired by
     /// the queue after the GPU completion that runs them
@@ -205,7 +205,7 @@ pub(crate) fn segments(this: This) -> Vec<std::sync::Arc<crate::host::HostList>>
 }
 
 /// List identifiers for the native path; never zero.
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 fn metal_list_id() -> u64 {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
     static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -216,7 +216,7 @@ fn metal_list_id() -> u64 {
 ///
 /// Not `#[must_use]`: most call sites are state setters whose result does not
 /// matter, while the command census matches on it.
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MetalRun {
     /// No producer ran (another backend, a null list, no native list).
@@ -242,7 +242,7 @@ pub(crate) enum MetalRun {
 /// the command; `Refused` means it refused it by name (the refusal is already
 /// in the telemetry and is returned from `Close`). The command census uses
 /// this to tell a forwarded command from a refusal or a drop.
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 pub(crate) fn with_metal(
     this: This,
     f: impl FnOnce(
@@ -295,14 +295,20 @@ mod lock_attribution {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 pub(crate) fn with_metal_core(
     this: This,
     f: impl FnOnce(&mut crate::native_metal::producer::MetalList) -> Result<(), crate::native_metal::producer::ProducerError>,
 ) -> MetalRun {
     // `from_env` is cached once per process in `backend.rs` (a `OnceLock`), so
-    // this is one load, never a getenv/parse on the record path.
+    // this is one load, never a getenv/parse on the record path. The aarch64
+    // unit tests attach a producer directly and skip the environment switch.
+    #[cfg(windows)]
     if !crate::backend::metal_selected() || this.is_null() {
+        return MetalRun::NotRun;
+    }
+    #[cfg(all(test, not(windows)))]
+    if this.is_null() {
         return MetalRun::NotRun;
     }
     // SAFETY: the title passes one of our lists.
@@ -4115,6 +4121,10 @@ fn new_list(
         return E_INVALIDARG;
     }
     tracing::debug!(kind, "command list");
+    // On aarch64 unit tests a producer is attached unconditionally so the
+    // initial-PSO bind can be proven without the Windows entry points.
+    #[cfg(all(test, not(windows)))]
+    let metal_selected = true;
     #[cfg(windows)]
     let metal_selected =
         crate::backend::GpuBackend::from_env() == crate::backend::GpuBackend::Metal;
@@ -4156,7 +4166,7 @@ fn new_list(
             state.set_pipeline(pipeline);
             std::sync::Mutex::new(state)
         },
-        #[cfg(windows)]
+        #[cfg(any(windows, test))]
         metal: std::sync::Mutex::new(if metal_selected {
             match crate::native_metal::producer::MetalList::new(metal_list_id()) {
                 Ok(metal) => Some(metal),
@@ -4180,6 +4190,14 @@ fn new_list(
     let hr = object::hand_out(LIST, list, iid, &LIST_IIDS, out);
     if hr == S_OK {
         crate::pipeline::bound(pipeline);
+        // D3D12 stores `pInitialState` on the new list; the native producer
+        // needs the same stage(s) recorded, or its first indirect dispatch
+        // has no pipeline. Only the actual argument is used: a null initial
+        // PSO binds nothing.
+        // SAFETY: `hand_out` stored this list's handle in `out` when it
+        // returned `S_OK`.
+        let this = unsafe { *out };
+        bind_initial_pipeline(this, pipeline);
     }
     hr
 }
@@ -4270,13 +4288,9 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         list.metal_uploads
             .store(0, std::sync::atomic::Ordering::Relaxed);
         if crate::backend::GpuBackend::from_env() == crate::backend::GpuBackend::Metal {
-            let mut metal = list.metal.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(metal) = metal.as_mut()
-                && let Err(error) = metal.reset()
-            {
-                metal.note_error(error);
-            }
-            drop(metal);
+            // The new generation starts with an empty native producer: the
+            // previous recording's pipeline and bindings never leak.
+            reset_native(this);
             // The list has run (or its recording was dropped); release the
             // descriptor-table leases and retarget pins it still holds so the
             // cache can evict and the seam can recycle its backing.
@@ -4290,7 +4304,16 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     }
     #[cfg(not(windows))]
     drop(uploads);
+    // The aarch64 unit tests drive `Reset` without the host D3D12 block, so
+    // they reset the attached producer here; production reaches the same
+    // helper inside the block above.
+    #[cfg(all(test, not(windows)))]
+    reset_native(this);
     crate::pipeline::bound(pipeline);
+    // `Reset(allocator, pInitialState)` binds the initial PSO on the fresh
+    // generation exactly as `CreateCommandList` does. A null initial PSO binds
+    // nothing and leaves the just-cleared state empty.
+    bind_initial_pipeline(this, pipeline);
     #[cfg(not(windows))]
     let _ = this;
     S_OK
@@ -5995,7 +6018,7 @@ extern "system" fn set_pipeline(this: This, pipeline: This) {
 /// It carries the refusal's static class word, so the command-drop census names
 /// the translation or host failure instead of collapsing into a bare
 /// `missing_pipeline`. The command still drops; nothing is fabricated.
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 fn compute_refusal_operation(refusal: &crate::pipeline::Refusal) -> &'static str {
     use crate::native_metal::pso::RefusalClass;
     match refusal.class() {
@@ -6021,6 +6044,143 @@ fn compute_refusal_operation(refusal: &crate::pipeline::Refusal) -> &'static str
     }
 }
 
+/// The native host pipeline of a PSO being bound, with the aarch64 unit test
+/// consulting its synthetic registry instead of translating.
+#[cfg(windows)]
+fn native_pipeline_for_bind(
+    pipeline: This,
+) -> Result<crate::pipeline::NativePipeline, crate::pipeline::Refusal> {
+    crate::pipeline::native_pipeline(pipeline)
+}
+
+#[cfg(all(test, not(windows)))]
+fn native_pipeline_for_bind(
+    pipeline: This,
+) -> Result<crate::pipeline::NativePipeline, crate::pipeline::Refusal> {
+    test_pipelines::native_pipeline(pipeline)
+}
+
+/// Binds the `pInitialState` a list generation was created or reset with into
+/// the native producer.
+///
+/// D3D12 keeps the initial PSO on the list; the producer would otherwise start
+/// every generation with no pipeline, so an `ExecuteIndirect(dispatch)` on a
+/// list whose only bind was that initial PSO is refused with "no compute
+/// pipeline was bound on this list generation". Only the actual argument is
+/// used — a null initial PSO binds nothing (and, on `Reset`, leaves the cleared
+/// state clear).
+///
+/// A non-Windows build has no producer to bind into, so this is a no-op there.
+fn bind_initial_pipeline(this: This, pipeline: This) {
+    if pipeline.is_null() {
+        return;
+    }
+    // Only the native backend has a producer to bind into; the D3D12 path
+    // keeps the initial PSO in `draw::State` and must not start a native
+    // translation here.
+    #[cfg(windows)]
+    if !crate::backend::metal_selected() {
+        return;
+    }
+    #[cfg(windows)]
+    note_last_pipeline(this, pipeline);
+    #[cfg(any(windows, test))]
+    set_native_pipeline(this, pipeline);
+    #[cfg(not(any(windows, test)))]
+    let _ = this;
+}
+
+/// Clears the attached native producer for a new list generation.
+///
+/// `Reset` starts the generation empty; the previous recording's pipeline and
+/// bindings never leak into it. The subsequent initial-PSO bind, if any, is
+/// applied after this.
+#[cfg(any(windows, test))]
+fn reset_native(this: This) {
+    // SAFETY: the title passes one of our lists.
+    let list = unsafe { &*this.cast::<List>() };
+    let mut metal = list.metal.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(metal) = metal.as_mut()
+        && let Err(error) = metal.reset()
+    {
+        metal.note_error(error);
+    }
+}
+
+/// Test-only native pipeline registry for the aarch64 unit test.
+///
+/// The Metal producer and the list wiring compile on aarch64, but title PSO
+/// translation lives behind `cfg(windows)`. The unit test registers a synthetic
+/// compute PSO's host id here; `set_native_pipeline` consults this map instead
+/// of translating, so the proof runs against the real producer and the real
+/// list entry points without a host conversion. A pointer that was not
+/// registered is refused, never treated as a pipeline.
+#[cfg(all(test, not(windows)))]
+mod test_pipelines {
+    use super::This;
+    use crate::native_metal::producer::StageUserData;
+    use crate::pipeline::{NativePipeline, Refusal};
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+
+    struct Registered {
+        stages: Vec<&'static str>,
+        id: u64,
+    }
+
+    static REGISTERED: Mutex<Option<HashMap<usize, Registered>>> = Mutex::new(None);
+
+    fn with<R>(f: impl FnOnce(&mut HashMap<usize, Registered>) -> R) -> R {
+        let mut map = REGISTERED.lock().unwrap_or_else(|e| e.into_inner());
+        f(map.get_or_insert_with(HashMap::new))
+    }
+
+    /// Registers `pipeline`'s synthetic host id and stages.
+    pub(super) fn register(pipeline: This, id: u64, stages: &[&'static str]) {
+        with(|map| {
+            map.insert(
+                pipeline as usize,
+                Registered {
+                    stages: stages.to_vec(),
+                    id,
+                },
+            );
+        });
+    }
+
+    /// Forgets a registration (the test releases the PSO afterwards).
+    pub(super) fn forget(pipeline: This) {
+        with(|map| {
+            map.remove(&(pipeline as usize));
+        });
+    }
+
+    /// The stages `set_native_pipeline` would read from the PSO.
+    pub(super) fn stages(pipeline: This) -> Vec<&'static str> {
+        with(|map| {
+            map.get(&(pipeline as usize))
+                .map(|registered| registered.stages.clone())
+                .unwrap_or_else(|| vec!["unregistered"])
+        })
+    }
+
+    /// The synthetic host pipeline, or a refusal for an unregistered pointer.
+    pub(super) fn native_pipeline(pipeline: This) -> Result<NativePipeline, Refusal> {
+        with(|map| match map.get(&(pipeline as usize)) {
+            Some(registered) => Ok(NativePipeline {
+                id: registered.id,
+                user_data: Arc::<[StageUserData]>::from(Vec::new()),
+                placeholder: false,
+            }),
+            None => Err(Refusal::new(
+                crate::native_metal::pso::AttemptKind::Compute,
+                crate::native_metal::pso::RefusalClass::UnsupportedStage,
+                "no synthetic native pipeline is registered for this pointer",
+            )),
+        })
+    }
+}
+
 /// `SetPipelineState` on the native path: the list names the host's own
 /// pipeline id, never the title's pointer.
 ///
@@ -6037,7 +6197,7 @@ fn compute_refusal_operation(refusal: &crate::pipeline::Refusal) -> &'static str
 /// with an id the host never registered, and the refusal is counted exactly
 /// once with its class. Nothing is silently skipped and nothing falls back to
 /// D3DMetal.
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 fn set_native_pipeline(list: This, pipeline: This) {
     use victory_metal::wire_v3::{
         OP_SET_COMPUTE_PIPELINE, OP_SET_GRAPHICS_PIPELINE, OP_SET_MESH_PIPELINE,
@@ -6052,9 +6212,12 @@ fn set_native_pipeline(list: This, pipeline: This) {
         });
         return;
     }
+    #[cfg(windows)]
     let stages = crate::pipeline::stage_names(pipeline);
+    #[cfg(all(test, not(windows)))]
+    let stages = test_pipelines::stages(pipeline);
     if stages.iter().all(|stage| *stage == "compute") {
-        match crate::pipeline::native_pipeline(pipeline) {
+        match native_pipeline_for_bind(pipeline) {
             Ok(pipeline) => {
                 if pipeline.placeholder {
                     // The host made the no-op placeholder for a compute PSO
@@ -6073,6 +6236,7 @@ fn set_native_pipeline(list: This, pipeline: This) {
                         );
                         producer.set_compute_pipeline(pipeline.id)
                     });
+                    #[cfg(windows)]
                     note_translated_dirty(
                         list,
                         crate::native_metal::producer::RootSignatureStage::Compute,
@@ -6120,7 +6284,7 @@ fn set_native_pipeline(list: This, pipeline: This) {
     } else {
         ("graphics", OP_SET_GRAPHICS_PIPELINE)
     };
-    match crate::pipeline::native_pipeline(pipeline) {
+    match native_pipeline_for_bind(pipeline) {
         Ok(registered) => {
             let id = registered.id;
             tracing::info!(?pipeline, stage, id, "native pipeline registered");
@@ -6135,6 +6299,7 @@ fn set_native_pipeline(list: This, pipeline: This) {
                     producer.set_pipeline(id)
                 }
             });
+            #[cfg(windows)]
             note_translated_dirty(
                 list,
                 crate::native_metal::producer::RootSignatureStage::Graphics,
@@ -7973,6 +8138,180 @@ mod tests {
                 assert_eq!(release(pipeline), 0);
             }
         });
+        assert_eq!(release(allocator), 0);
+    }
+
+    /// Cycle 74: `pInitialState` must reach the native producer, not only
+    /// `pipeline::bound`.
+    ///
+    /// A list created with a compute PSO, then given an
+    /// `ExecuteIndirect(dispatch)`, must encode the `SetComputePipeline` bind
+    /// ahead of the dispatch. On the base revision the producer has no compute
+    /// pipeline and `execute_indirect_dispatch` returns
+    /// `ComputePipelineUnavailable` ("no compute pipeline was bound on this
+    /// list generation").
+    ///
+    /// `Reset` to a different initial PSO binds the new one and encodes no bind
+    /// to the old one; `Reset` with a null initial PSO clears the stage and the
+    /// next indirect dispatch is refused for the same named reason.
+    #[cfg(not(windows))]
+    #[test]
+    fn an_initial_compute_pso_binds_before_an_indirect_dispatch() {
+        use crate::native_metal::producer::MetalList;
+        use crate::pipeline::{ComputeHead, create_compute};
+        use victory_metal::wire_v3::{CommandV3, IndirectArguments};
+
+        /// The synthetic host ids the unit-test registry resolves.
+        const PIPELINE_A: u64 = 0xC74_0001;
+        const PIPELINE_B: u64 = 0xC74_0002;
+
+        let release = |o: This| slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
+
+        // A synthetic compute description matching the public ABI.
+        #[repr(C)]
+        struct ComputeDesc {
+            root: This,
+            code: *const u8,
+            size: usize,
+        }
+
+        fn compute_pso(bytes: &[u8]) -> This {
+            let desc = ComputeDesc {
+                root: std::ptr::null(),
+                code: bytes.as_ptr(),
+                size: bytes.len(),
+            };
+            let head = std::ptr::from_ref(&desc).cast::<ComputeHead>();
+            let mut pipeline = std::ptr::null();
+            assert_eq!(
+                create_compute(std::ptr::null(), head, &PAGEABLE_IIDS[0], &mut pipeline),
+                S_OK
+            );
+            assert!(!pipeline.is_null());
+            pipeline
+        }
+
+        fn indirect() -> IndirectArguments {
+            IndirectArguments {
+                allocation_id: 0xC74_0003,
+                generation: 1,
+                offset: 0,
+                max_count: 1,
+                count: None,
+            }
+        }
+
+        /// Records one indirect compute dispatch and returns the encoded
+        /// commands.
+        fn dispatch_and_flush(metal: &mut MetalList) -> Vec<CommandV3> {
+            metal
+                .producer_mut()
+                .set_compute_threadgroup_size([4, 1, 1])
+                .expect("threadgroup");
+            metal
+                .producer_mut()
+                .execute_indirect_dispatch(indirect())
+                .expect("the indirect dispatch is encoded");
+            metal
+                .producer_mut()
+                .flush_all()
+                .expect("flush")
+                .into_iter()
+                .flat_map(|submission| submission.commands)
+                .collect()
+        }
+
+        let null = std::ptr::null();
+        let mut allocator = null;
+        assert_eq!(
+            create_allocator(null, 0, &ALLOCATOR_IIDS[0], &mut allocator),
+            S_OK
+        );
+        let a = compute_pso(&[0xa5, 0xb6, 0xc7]);
+        let b = compute_pso(&[0xd8, 0xe9, 0xfa]);
+        test_pipelines::register(a, PIPELINE_A, &["compute"]);
+        test_pipelines::register(b, PIPELINE_B, &["compute"]);
+
+        let mut list = null;
+        assert_eq!(
+            create_list(null, 0, 0, allocator, a, &LIST_IIDS[1], &mut list),
+            S_OK
+        );
+
+        {
+            // SAFETY: `create_list` returned one of our lists.
+            let record = unsafe { &*list.cast::<List>() };
+            let mut metal = record.metal.lock().unwrap_or_else(|e| e.into_inner());
+            let metal = metal.as_mut().expect("a native producer is attached");
+            let commands = dispatch_and_flush(metal);
+            let bind = commands
+                .iter()
+                .position(|command| matches!(command, CommandV3::SetComputePipeline(_)))
+                .unwrap_or_else(|| {
+                    panic!("the initial PSO bind is in the encoded stream: {commands:?}")
+                });
+            let dispatch = commands
+                .iter()
+                .position(|command| matches!(command, CommandV3::ExecuteIndirectDispatch(_)))
+                .expect("the indirect dispatch is encoded");
+            assert_eq!(bind, 0, "the initial bind is the first command");
+            assert!(bind < dispatch, "the bind precedes the dispatch");
+            assert!(matches!(
+                &commands[bind],
+                CommandV3::SetComputePipeline(pipeline) if pipeline.pipeline_id == PIPELINE_A
+            ));
+        }
+
+        // Reset to a different initial PSO: the new generation binds B, not A.
+        assert_eq!(reset(list, allocator, b), S_OK);
+        {
+            // SAFETY: the title passes one of our lists.
+            let record = unsafe { &*list.cast::<List>() };
+            let mut metal = record.metal.lock().unwrap_or_else(|e| e.into_inner());
+            let metal = metal.as_mut().expect("a native producer is attached");
+            let commands = dispatch_and_flush(metal);
+            let binds: Vec<u64> = commands
+                .iter()
+                .filter_map(|command| match command {
+                    CommandV3::SetComputePipeline(pipeline) => Some(pipeline.pipeline_id),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                binds,
+                vec![PIPELINE_B],
+                "the new generation binds the new initial PSO and drops the old"
+            );
+        }
+
+        // Reset with a null initial PSO clears the stage: no bind, no dispatch.
+        assert_eq!(reset(list, allocator, null), S_OK);
+        {
+            // SAFETY: the title passes one of our lists.
+            let record = unsafe { &*list.cast::<List>() };
+            let mut metal = record.metal.lock().unwrap_or_else(|e| e.into_inner());
+            let metal = metal.as_mut().expect("a native producer is attached");
+            metal
+                .producer_mut()
+                .set_compute_threadgroup_size([4, 1, 1])
+                .expect("threadgroup");
+            let error = metal
+                .producer_mut()
+                .execute_indirect_dispatch(indirect())
+                .expect_err("a null initial PSO clears the compute stage");
+            assert!(
+                error
+                    .to_string()
+                    .contains("no compute pipeline was bound on this list generation"),
+                "the refusal names the cleared generation: {error}"
+            );
+        }
+
+        test_pipelines::forget(a);
+        test_pipelines::forget(b);
+        assert_eq!(release(list), 0);
+        assert_eq!(release(b), 0);
+        assert_eq!(release(a), 0);
         assert_eq!(release(allocator), 0);
     }
 
