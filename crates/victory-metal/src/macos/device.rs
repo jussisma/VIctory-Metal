@@ -23351,7 +23351,20 @@ impl DirectMetalTransport {
                                 blit::copy_buffer_to_texture(enc, copy)?;
                             }
                             PreparedBlitOp::CopyTextureToBuffer(copy) => {
-                                blit::encode_texture_to_buffer(enc, copy)?;
+                                // Close the encoder before an error leaves the
+                                // scope: an encoder released unended aborts under
+                                // the Metal debug layer.
+                                if let Err(error) = blit::encode_texture_to_buffer(enc, copy) {
+                                    // SAFETY: `enc` is the live blit encoder
+                                    // opened above and no work follows.
+                                    unsafe {
+                                        objc::msg_send_void_0(
+                                            enc,
+                                            objc::sel(c"endEncoding"),
+                                        );
+                                    }
+                                    return Err(error.into());
+                                }
                             }
                             PreparedBlitOp::Retain(_) => {}
                             PreparedBlitOp::ResolveSubresource { src, dst } => {

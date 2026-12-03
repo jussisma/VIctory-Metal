@@ -1216,23 +1216,8 @@ pub(crate) fn encode_texture_to_buffer(
     // the buffer is retained for the synchronous submission; every
     // level/slice/origin/size/pitch was checked before the selector is sent.
     unsafe {
-        type Fn = unsafe extern "C" fn(
-            objc::Id,
-            objc::Sel,
-            objc::Id,
-            usize,
-            usize,
-            MTLOrigin,
-            MTLSize,
-            objc::Id,
-            usize,
-            usize,
-            usize,
-        );
-        let send: Fn = std::mem::transmute(objc::msg_send_entry());
-        send(
+        copy_texture_to_buffer(
             enc,
-            objc::sel(c"copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toBuffer:destinationOffset:bytesPerRow:bytesPerImage:"),
             copy.source.texture,
             copy.source.slice,
             copy.source.level,
@@ -1241,7 +1226,8 @@ pub(crate) fn encode_texture_to_buffer(
             copy.buffer,
             copy.destination_offset,
             copy.bytes_per_row,
-            copy.bytes_per_image,
+            // MTLBlitOptionNone.
+            0,
         );
     }
     Ok(())

@@ -438,21 +438,35 @@ fn a_readback_into_a_non_share_backed_destination_is_refused_and_writes_nothing(
         slice: 0,
         origin: [0; 3],
     };
-    let status = submit(
-        &transport,
-        2,
-        vec![CommandV3::CopyTextureToBuffer(readback)],
-        &[],
-        &[
-            (TEXTURE_HANDLE, VmBufferId(TEXTURE_HANDLE)),
-            (PRIVATE_TEXTURE_HANDLE, VmBufferId(PRIVATE_TEXTURE_HANDLE)),
-        ],
+    let mut allocations: HashMap<(u64, u32), VmBufferId> = HashMap::new();
+    allocations.insert((TEXTURE_HANDLE, GENERATION), VmBufferId(TEXTURE_HANDLE));
+    allocations.insert(
+        (PRIVATE_TEXTURE_HANDLE, GENERATION),
+        VmBufferId(PRIVATE_TEXTURE_HANDLE),
     );
-    assert_ne!(
-        status,
-        ReplyStatus::Ok,
-        "a readback into a non-share destination is refused, not executed"
+    let result = transport.submit_v3(
+        &SubmissionV3 {
+            sequence: 2,
+            list: None,
+            commands: vec![CommandV3::CopyTextureToBuffer(readback)],
+        },
+        &allocations,
     );
+    match result {
+        Ok(reply) => assert_ne!(
+            reply.status,
+            ReplyStatus::Ok,
+            "a readback into a non-share destination is refused, not executed"
+        ),
+        Err(error) => {
+            let text = error.to_string();
+            assert!(
+                text.contains("not a buffer") || text.contains("CPU-visible"),
+                "the refusal names the destination class: {text}"
+            );
+            eprintln!("refused non-share readback by name: {text}");
+        }
+    }
     // The refusal is named before an encoder exists; the rejected submission
     // wrote nothing, and the private destination still reads back zero.
     wait(&transport);
