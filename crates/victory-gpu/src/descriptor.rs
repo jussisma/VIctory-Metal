@@ -1152,6 +1152,51 @@ pub(crate) fn view(handle: u64) -> Option<ViewPin> {
     view.names_a_resource().then_some(view)
 }
 
+/// The guest range a live constant-buffer view record names.
+///
+/// A descriptor-table slot or a root CBV may hold one of this backend's own
+/// [`VIEW_TAG`] records instead of a console descriptor. The record is a
+/// *reference*, not the constant block it names: binding the record's own
+/// storage makes a shader read `[tag, index, generation]` (and the slot's
+/// trailing bytes) as constants. Every binding path that is handed a guest
+/// descriptor handle resolves it here before treating the address as buffer
+/// storage.
+///
+/// Returns `None` when `handle` holds no current record or the record names
+/// something other than a constant buffer. A stale record is not a constant
+/// view: the caller keeps its own classification instead of inventing one.
+#[cfg(any(windows, test, target_os = "macos"))]
+pub fn constant_view(handle: u64) -> Option<(u64, u32)> {
+    if handle == 0 {
+        return None;
+    }
+    // SAFETY: the handle is a descriptor slot the title passes back.
+    let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+    if tag != VIEW_TAG {
+        return None;
+    }
+    let views = VIEWS.read().unwrap_or_else(|e| e.into_inner());
+    let (view, current) = views.list.get(i as usize)?;
+    if *current != generation {
+        return None;
+    }
+    match view {
+        View::Constant(address, size) => Some((*address, *size)),
+        _ => None,
+    }
+}
+
+/// Writes a constant-buffer view registry record at `handle`.
+///
+/// The live producer writes this from `CreateConstantBufferView`. Host-side
+/// tests and the binding proofs use it to build a real record without a guest
+/// device, so the resolver they exercise is the one the live path uses.
+#[cfg(any(test, target_os = "macos"))]
+#[doc(hidden)]
+pub fn write_constant_view(handle: u64, address: u64, size: u32) {
+    record(handle, View::Constant(address, size));
+}
+
 /// A description of `N` words, if the title passes one.
 fn words<const N: usize>(desc: *const [u32; N]) -> Option<[u32; N]> {
     // SAFETY: the title passes a description or null.
