@@ -1805,6 +1805,44 @@ impl ComputeBindingRefusal {
     }
 }
 
+/// Resolves a root CBV/SRV/UAV address, whether it names buffer storage or one
+/// of this backend's live `vVIE` view records.
+///
+/// The call normally carries a GPU virtual address. A title may instead pass
+/// the GPU descriptor handle of a CBV/SRV/UAV slot (the live vector-text
+/// pipeline does): those bytes are a registry record, not buffer storage. A
+/// record is authoritative exactly as it is for a descriptor-table slot, so it
+/// resolves through the live-view registry to the range it references and is
+/// never bound as its own storage. Everything else stays the existing page
+/// window: an ordinary buffer address, and a title-written raw descriptor that
+/// is not one of our records, keep their previous classification.
+#[cfg(windows)]
+fn resolve_root_view_address(
+    this: This,
+    resolver: &dyn crate::native_metal::bindings::GuestRangeResolver,
+    slot: u16,
+    address: u64,
+) -> Result<
+    crate::native_metal::bindings::Resolved<victory_metal::wire_v3::RootBufferView>,
+    crate::native_metal::bindings::ResolveError,
+> {
+    use crate::native_metal::bindings::{self, DescriptorSlot, ResolveError};
+
+    let _ = this;
+    if crate::descriptor::tagged(address) {
+        return match crate::descriptor_view_slot(crate::descriptor::view(address)) {
+            DescriptorSlot::Live(_, binding) if binding.address != 0 && binding.len != 0 => {
+                bindings::root_buffer_view(resolver, slot, binding.address, binding.len)
+            }
+            DescriptorSlot::Unresolvable(why) => Err(ResolveError::Invalid(why)),
+            _ => Err(ResolveError::Invalid(
+                "a root view descriptor names no live buffer",
+            )),
+        };
+    }
+    bindings::root_buffer_view_page(resolver, slot, address)
+}
+
 /// Resolves and pins one compute root CBV/SRV/UAV and checks the host
 /// registry.
 ///
@@ -1814,6 +1852,7 @@ impl ComputeBindingRefusal {
 /// answers whether the allocation is visible to the host; a refusal retires the
 /// pin the resolution took, so a refused call leaves no backing pinned.
 #[cfg(any(windows, test))]
+#[cfg_attr(not(test), allow(dead_code))]
 fn resolve_compute_root_view(
     resolver: &dyn crate::native_metal::bindings::GuestRangeResolver,
     slot: u16,
@@ -1859,36 +1898,32 @@ fn bind_compute_root_view(this: This, slot: u32, address: u64) {
         );
         return;
     };
-    let resolved = match resolve_compute_root_view(&*resolver, slot, address, |allocation_id| {
-        queue::register_allocation_entry(allocation_id)
-            .map_err(|error| error.to_string())
-    }) {
+    let resolved = match resolve_root_view_address(this, &*resolver, slot, address) {
         Ok(resolved) => resolved,
-        Err(refusal) => {
-            match &refusal {
-                ComputeBindingRefusal::Unresolved(error) => {
-                    tracing::warn!(error = %error, "a compute root view could not be resolved");
-                }
-                ComputeBindingRefusal::Unregistered(error) => {
-                    tracing::warn!(
-                        error = %error,
-                        "a compute root view's allocation is not registered with the host"
-                    );
-                    crate::native_metal::telemetry::note_registration_failure();
-                }
-            }
-            let operation = match &refusal {
-                ComputeBindingRefusal::Unresolved(_) => {
-                    "a compute root view could not be resolved"
-                }
-                ComputeBindingRefusal::Unregistered(_) => {
-                    "a compute root view's allocation is not registered with the host"
-                }
-            };
-            with_metal(this, |_| Err(refusal.producer_error(operation)));
+        Err(error) => {
+            tracing::warn!(error = %error, "a compute root view could not be resolved");
+            let refusal = ComputeBindingRefusal::Unresolved(error);
+            with_metal(this, |_| {
+                Err(refusal.producer_error("a compute root view could not be resolved"))
+            });
             return;
         }
     };
+    if let Err(error) = queue::register_allocation_entry(resolved.entry.allocation_id) {
+        bindings::retire_all(&*resolver, &resolved.tokens);
+        tracing::warn!(
+            %error,
+            "a compute root view's allocation is not registered with the host"
+        );
+        crate::native_metal::telemetry::note_registration_failure();
+        let refusal = ComputeBindingRefusal::Unregistered(error.to_string());
+        with_metal(this, |_| {
+            Err(refusal.producer_error(
+                "a compute root view's allocation is not registered with the host",
+            ))
+        });
+        return;
+    }
     let (view, tokens) = resolved.into_parts();
     let mut recorded = None;
     with_metal(this, |producer| {
@@ -1940,7 +1975,7 @@ fn bind_graphics_root_view(this: This, slot: u32, address: u64) {
         );
         return;
     };
-    let resolved = match bindings::root_buffer_view_page(&*resolver, slot, address) {
+    let resolved = match resolve_root_view_address(this, &*resolver, slot, address) {
         Ok(resolved) => resolved,
         Err(error) => {
             crate::native_metal::telemetry::note_graphics_root_argument_dropped();
