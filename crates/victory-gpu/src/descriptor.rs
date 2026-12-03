@@ -21,6 +21,8 @@ pub(crate) mod native_heap;
 // Also built for tests, which run where `host` cannot.
 #[cfg(any(windows, test))]
 mod paged;
+/// C81: the bounded tail watch over placed guest ranges.
+pub mod tail_watch;
 
 const HEAP_IIDS: [Iid; 4] = [
     guid(
@@ -585,6 +587,12 @@ impl Drop for Heap {
         drop(heaps);
         crate::port_descriptors::let_go(self.start);
         crate::memory::release(at);
+        // C81: the placed heap's block tails are no longer readable.
+        if let Some(size) = increment(self.desc.kind)
+            .map(|step| u64::from(step) * u64::from(self.desc.count))
+        {
+            tail_watch::unregister(self.start, size);
+        }
     }
 }
 
@@ -739,6 +747,12 @@ fn record_attachment_view(resource: This, desc: *const [u32; 6], handle: u64, ta
     );
     // SAFETY: the handle is a descriptor slot, at least 112 bytes.
     unsafe { (handle as *mut RtvRecord).write_unaligned(record) };
+    // C81: name an attachment record store that lands on a watched tail.
+    tail_watch::note_write(
+        "descriptor.attachment",
+        handle,
+        std::mem::size_of::<RtvRecord>() as u64,
+    );
     // ADR-054: an RTV/DSV is the earliest point a texture is known to be an
     // attachment, so register it with the host now. Best-effort: view creation
     // has no D3D12 failure contract, and the bind path still refuses a pass
@@ -978,6 +992,8 @@ fn record(handle: u64, view: View) {
         if let Some((i, generation)) = found {
             // SAFETY: the handle is a descriptor slot, at least 16 bytes.
             unsafe { (handle as *mut [u32; 3]).write_unaligned([VIEW_TAG, i, generation]) };
+            // C81: name a descriptor store that lands on a watched block tail.
+            tail_watch::note_write("descriptor.record", handle, 12);
         }
         found.is_some()
     };
@@ -1010,6 +1026,8 @@ fn record(handle: u64, view: View) {
     let generation = views.list[i as usize].1;
     // SAFETY: the handle is a descriptor slot, at least 16 bytes.
     unsafe { (handle as *mut [u32; 3]).write_unaligned([VIEW_TAG, i, generation]) };
+    // C81: name a descriptor store that lands on a watched block tail.
+    tail_watch::note_write("descriptor.record", handle, 12);
     drop(views);
     #[cfg(windows)]
     mirror(handle);
@@ -1583,6 +1601,9 @@ fn create_heap_impl(
             crate::guest_va::PAGE_READWRITE,
             "gpu.heap.placed",
         );
+        // C81: watch the 64 KiB tails of the placed heap whose last block a
+        // title deferred-release record was found in.
+        tail_watch::register_placed(start, size);
     }
     #[cfg(windows)]
     if visible && result == crate::object::S_OK {

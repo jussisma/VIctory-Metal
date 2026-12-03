@@ -886,6 +886,42 @@ fn report_written(shown: &[usize]) {
     }
 }
 
+/// C81: tells the tail watch about a host copy into physical pages, at the
+/// guest addresses those pages are shown at, with the exact byte range of
+/// this copy inside each page.
+fn note_tail_writes(pages: &[usize], within: usize, len: usize, site: &'static str) {
+    if len == 0 || !victory_gpu::descriptor::tail_watch::enabled() {
+        return;
+    }
+    let physical = physical();
+    let first = within / PAGE;
+    let last = (within + len - 1) / PAGE;
+    for slot in first..=last {
+        let Some(page) = pages.get(slot).copied() else {
+            continue;
+        };
+        let Some(slice) = physical.pages.get(&page) else {
+            continue;
+        };
+        let Some(shown) = physical.shown.get(&slice.key(0)) else {
+            continue;
+        };
+        let start = if slot == first { within % PAGE } else { 0 };
+        let end = if slot == last {
+            (within + len - 1) % PAGE + 1
+        } else {
+            PAGE
+        };
+        for &base in shown {
+            victory_gpu::descriptor::tail_watch::note_write(
+                site,
+                (base + start) as u64,
+                (end - start) as u64,
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 thread_local! {
     /// The title addresses this thread's writes into physical pages reported.
@@ -916,6 +952,9 @@ fn physical() -> MutexGuard<'static, Physical> {
 /// It takes the mapper's lock with `try_lock`: the crash may have happened
 /// while another thread held it, and the report must never deadlock.
 pub(crate) fn fault_physical_dump(at: usize) {
+    // C81: the tail watch answers first, so a change it saw in a placed
+    // heap's 64 KiB block tail is in the fault log even if no poll ran.
+    victory_gpu::descriptor::tail_watch::fault_dump(at as u64);
     let Ok(physical) = PHYSICAL.try_lock() else {
         tracing::error!(
             target: "victory_guest_va",
@@ -1240,6 +1279,13 @@ pub(crate) fn write_physical(pages: &[usize], offset: usize, data: &[u8]) -> boo
             "dstorage.write",
         );
     }
+    // C81: the same copy at the guest addresses showing those pages.
+    note_tail_writes(
+        pages.get(offset / PAGE..).unwrap_or(&[]),
+        offset % PAGE,
+        data.len(),
+        "dstorage.write",
+    );
     // Where the pages show once written (see `PageWindow`).
     report_written(&shown_at(pages.get(offset / PAGE..(offset + data.len()).div_ceil(PAGE)).unwrap_or(&[])));
     true
@@ -1267,6 +1313,7 @@ impl Drop for PageWindow {
             let mut physical = physical();
             physical.note_written(&self.pages, self.within, self.len, "dstorage.window");
         }
+        note_tail_writes(&self.pages, self.within, self.len, "dstorage.window");
         report_written(&shown_at(&self.pages));
     }
 }
@@ -1623,6 +1670,10 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
     let detail = Arc::as_ptr(&slice.section) as u64;
     physical.views.insert(base, (len, slice));
     physical.views_changed();
+    // C81: a remap over a watched block tail is a host-side write. Call it
+    // after the mapping is live; a preserved mapping reads back unchanged and
+    // records no report.
+    victory_gpu::descriptor::tail_watch::note_write("xmem.map", base as u64, len as u64);
     // C70: the title's range is mapped again (physical pages or an alias).
     victory_gpu::guest_va::record_detail(
         victory_gpu::guest_va::Op::Map,
