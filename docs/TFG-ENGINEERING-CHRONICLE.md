@@ -42,6 +42,8 @@ Every engineering cycle follows an evidence-driven loop:
 | Cycle 77 | `1fe5a9d5`, `71dbceb7`, `f3b312e0`, `c25b9997` | Mesh-pipeline shader identity in the fault recorder, named-only glyph descriptor reach, counted post-Reset compute-PSO carry | `c77-final` binary-identical, consent crossed at f1200, `0` GPU faults | `0` | **`1,335 → 16`** (`compute_dispatch_carried = 3,235`) | `0` | Host-side mesh PSO compile burst stalled a submission past the 10 s wire timeout at f1825; streak census unchanged (`18` rows / `14` bands); lit-world gate open |
 | Cycle 78 | `091cbe75`, `0f669733`, `feaf4fb4`, `556f0c39`, `61188920` | v3 submit commit/backpressure and lazy PSO variants off the device state lock, transactional XMem physical-page mapping, non-blocking guest-VA ledger, bounded live glyph byte probe | `c78-final` binary-identical, consent crossed at f1200, **`0` GPU faults, `0` refused submissions, `0` wire timeouts** | `0` | 9,203 submits / 0 refused; `compute_unbound = 0` | `0` | **The 10 s submit stall and `METAL_SESSION_LOST` are gone** (worst first bind 10,007 → 2,834 ms). The crash becomes a title-side deliberate fatal write (`+0x23cf683`); `+0x4e9b54a` did not reproduce. World gate open: UI-only passes, streaks `18` rows / `14` bands |
 
+| Cycle 79 | `52e8eb35`, `d33ba216`, `c9a77e37`, `4c2b4183`, `51b6ba3b`, `0881c07d`, `addbab19`, `25b6121e`, `d091710a` | Concurrent graphics and mesh first binds, fence-keyed encode trails, full-size view-tracking buffers, direct mesh token resolution, presented-texture capture | `c79-armed4` reached the world command stream and stalled at fence 10437. `c79-armed6` presented 15,736 frames through its 540 s window. `c79-armed7` aborted at Metal startup. | 0 in `c79-armed6` | Five stalled pipeline identities matched to cached DXIL and Metal AIR | — | 12 distinct compiles entered the M4 Max gate together. `c79-armed6` recorded 0 GPU errors and 0 sample failures during first-run UI. Final world acceptance awaits recovery of IOSurface and a repeat boot. |
+
 ---
 
 ## 3. Cycle-by-Cycle Engineering Chronicle
@@ -727,3 +729,131 @@ inside the GPU lock (including `c78_pso_decouple_gpu`, `c78_submit_lock_gpu`,
    ledger armed and probe the page when it recurs.
 5. 686 unresolved compute root views and 16 first-generation compute refusals
    remain from Cycle 77.
+
+### Cycle 79 — World-entry submission forensics and native view tracking
+
+The renderer crossed the previous 30 s title watchdog and submitted world work
+on Apple M4 Max. The continuation verified a GPU buffer-sizing defect in that
+work and a separate guest pipeline-reference defect. The causal contribution
+of each fix to the historical stall remains open. The final lit-world gate
+remains open.
+
+#### Architecture decisions and integration commits
+
+- **ADR-C79-1 — Register first binds concurrently.** `52e8eb35` publishes
+  pending graphics IDs, runs host calls off the recording thread and uses
+  per-key compile exclusion. The M4 Max measurements recorded in the commit
+  were 5.5, 17.5, 30.7, 38.1 and 38.6 cold unique compiles/s at concurrency 1,
+  4, 8, 12 and 16. The derived cap was 12 on this 16-core host.
+  `c9a77e37` extends the scheme to mesh, releases registration locks before
+  host calls and reports real stage identities. Its recorded baseline was up
+  to 22.8 s in `SetPipelineState` during one frame, around 1.0 s in bind work
+  and 8,525 mesh registrations.
+- **ADR-C79-2 — Attribute waiting to actual command buffers.** `d33ba216`
+  adds the encode trail to slow and stalled buffer reports. `4c2b4183` joins
+  transport fences to recorder sequences through a bounded map. Earlier
+  `c79-armed3` had a stalled fence with no correlated trail.
+- **ADR-C79-3 — Allocate for the native shader's pointee ABI.** `0881c07d`
+  gives the root SRV `t2` in space 2 a full 16 MiB table initialized with
+  `VIEW_MARK_NONE` and zero phase. It gives the companion root UAV `u1`
+  1,048,580 zeroed bytes for the write/read bitmap, emulated texture atomic
+  locks and timeout counter. The allocations are lazy and shared across
+  stages and dispatches. Native shared views require no host copy-back marks.
+  Explicit bindings still take precedence. The synthetic GPU test reads the
+  last descriptor and checks a tail atomic across separate submissions.
+- **ADR-C79-4 — Resolve pipeline IDs on every mesh work command.**
+  `25b6121e` covers direct `DispatchMesh` alongside the mesh selection and
+  indirect dispatch. The wire record embeds its own ID. An unresolved
+  registration token there could reach the host after the selection had
+  already been resolved. Tests cover ready and refused tokens in both forms.
+- **ADR-C79-5 — Capture from the presented texture.** `addbab19` adds an
+  on-demand capture to the existing full readback when
+  `VICTORY_METAL_FRAME_PROBE` and `VICTORY_METAL_FRAME_CAPTURE_DIR` are set.
+  A `request` file asks the host for an atomic `capture.ppm` publication.
+  The local launcher adapter converts it to PNG. `d091710a` adds a
+  byte-level color-order test and updates the existing full-surface test for
+  the new probe interface.
+- **Compile regression.** `51b6ba3b` commits the inherited hardware test.
+  The initial serialized matrix recorded 12 distinct registrations and 12
+  simultaneous gate entrants in 223 ms with a 200 ms injected compile delay.
+  Six same-key registrations compiled once in 221 ms. Those timings measure
+  concurrency and de-duplication under Metal API validation.
+
+#### Fault order and exact shader evidence
+
+`c79-armed2` counted 185 errors across two signatures. Sequence 4132 was
+the first address page fault (Metal code 3), attributed to render pipeline
+12391. Sequence 4217 repeated it. Starting at 4219 the queue reported
+`SubmissionsIgnored` (code 4). That run's render shader identity
+`1f5962a2ce9803c8` was the hash of the shared entry name. It cannot identify a
+distinct render library.
+
+`c79-armed4` first reported a hang at sequence 3986. Its affected encoders
+named mesh library `46c50d306f389548` and compute identity `d741ee48a01f9cd1`.
+Sequence 3987 was an innocent recovery victim. At fence 10437 the host then
+waited 11,948 ms in Metal completion for sequence 4339, whose last recorded
+operation was compute pass 6. The capture ended without a terminal GPU
+callback for 4339. An earlier fault and a later blocked fence are separate
+observations.
+
+| Recorded stage and pipeline | Shader identity | Trail entries | DXIL bytes | Metal library bytes |
+|---|---|---:|---:|---:|
+| Compute 14089 | `a4ad584746ee702d` | 9 | 2,948 | 4,832 |
+| Compute 14124 | `ec7566df9e37cb37` | 2 | 84,304 | 70,512 |
+| Compute 14125 | `5e96b990e9065302` | 2 | 32,260 | 28,628 |
+| Mesh 12344 | `dd5883c2b7346e64` | 8 | 29,544 | 28,344 |
+| Mesh 12011 | `e52fc000212c4ac4` | 10 | 30,258 | 28,864 |
+
+All five libraries matched local guest translation records via the
+converter's reflected DXIL digest. The two affected identities from 3986
+also matched. Metal AIR for `a4ad584746ee702d` shows no loop or barrier. It
+writes a 16-byte record, reads two view-mark dwords at a descriptor-indexed
+offset and can issue atomic ORs to the mark bitmap. The old host allocated
+eight bytes per pointer, placed `t2` and `u1` in adjacent slices, and
+initialized them to zero. A legal descriptor index can read beyond that
+storage and zero enables marking. All five stalled identities declare view
+tracking and omit the separate `t1` view-address table. The mapped AIR and
+DXIL establish the out-of-bounds binding hazard. The exact GPU access behind
+3986 or 4339 and the original console instruction streams remain unresolved.
+The report retains hashes and metadata only.
+
+#### Hardware observations and remaining gates
+
+| Boot | 540 s window | Presents | GPU errors | Failed pass samples | Host refusals | Visual result |
+|---|---|---:|---:|---:|---:|---|
+| `c79-armed5` | Completed | 15,143 | 0 | 0 | 1 | First-run UI and calibration. Consent unconfirmed. |
+| `c79-armed6` | Completed | 15,736 | 0 | 0 | 0 | First-run UI. Peak two draw passes per sampled frame and no confirmed consent. |
+| `c79-armed7` | Aborted before ready | 0 | — | — | — | macOS IOSurface startup failure. |
+
+Pre/post artifact hashes matched in all three launches. `c79-armed5`
+reused the historical host and guest build. `c79-armed6` included the
+view-tracking change. It sampled 54 passes over 27 frames. The first
+boot had one mixed-submission refusal and the host's last site was
+`pipeline:mesh`. The direct-dispatch token bug is independently present
+in that source revision. The exact failing command in that mixed
+submission remains unresolved.
+
+The initial validation matrix launched at `51b6ba3b` passed all 51
+steps, including both optimized builds, all four lib suites and the
+serialized Cycle 66–79 hardware targets then present. On the combined
+revision both optimized builds and both `--all-targets` checks passed,
+as did 460 shader tests, 724 GPU-crate lib tests, 89 HLE lib tests, 36 host
+binding tests and the capture byte-order test. The view-tracking hardware
+test compiled and aborted before dispatch.
+IOSurface reported `e00002c7` and 1,020 existing clients, including 701
+attributed to the window-capture executable. The same initialization
+failure prevented the ordinary optimized host from becoming ready in
+`c79-armed7`. The two existing exiting process entries did not clear
+after targeted signals. The GPU lock was released.
+
+- Recover the macOS GPU service, then run the view-tracking GPU test and
+  full serialized matrix on the combined revision.
+- Correlate the equivalent pipeline identities across a clean world-entry
+  replay, including the first fault site if any.
+- Complete a binary-identical 540 s `c79-final` with at least 20 sampled
+  deferred scene passes, zero GPU errors, failed samples and host refusals,
+  and directly inspected captures showing lit world pixels.
+
+Evidence is under `.swarm/logs/c79-armed{2,4,5,6,7}/`,
+`.swarm/logs/c79-shader-identity-census.log` and
+`.swarm/logs/c79-validation-*`.
