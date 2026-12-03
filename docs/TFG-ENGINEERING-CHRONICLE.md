@@ -39,6 +39,7 @@ Every engineering cycle follows an evidence-driven loop:
 | Cycle 74 | `52e8b27f`, `85fc0db5`, `7444641c`, `7753d70a`, `c369e11a`, `e50f3f16`, `1d2b46ad`, `4da2b3c4` | Wire v3 texture-to-buffer readback (opcode 56), share-staged uploads, boxed-copy origin, vector-glyph descriptor reach, initial-PSO bind, deferred USER_DATA constants | 0 crashes (`c74-armed2`: 15,556 presents, binary-identical) | **71 → 0** | compute `attempted = encoded = 15,488`, **0 placeholders** (was 6,205) | `0` | `p50/p95/p99 0.003 / 0.698 / 0.910 ms`, `0` GPU faults and `0` failed samples; named refusals `2,097 → 11`; first-run wizard reached, world pass still open |
 | Cycle 75 | `762169f5`, `86e92f47`, `8990c5a7` | Block-row readbacks, isolated diagnostic controller input, indexed residency membership | Consent crossed automatically. `c75-final` ended on the no-present watchdog after 1,642 presents | 0 | 1,935 / 1,935 encoded, 0 placeholders | 0 indexed | 0 recorded GPU errors, 0 failed samples, 3 privacy-page bands. Lit-world gate open. |
 | Cycle 76 | `8558d5a5`, `de6afaf6`, `48169309`, `e8117fb1`, `d8fbf656`, `461044f6`, `dda6a8c2` | Background fence watcher, lazy colour-format pipeline variants, in-place committed heap-span comparison + execute profiler, compressed texel origins, aliased texture handles per storage shape, shader-carrying heap captures | Consent crossed automatically in every armed boot; `c76-armed7` presented 1,806 frames with **0 refused submissions** and then hit one post-consent GPU page fault and `+0x4e9b54a` | **1 → 0** (`c76-armed7`) | 28,019 / 28,681 encoded, 1,098 placeholders, 0 refused | 0 | Heap phase 55.7 s → 21.5 s cumulative and whole-heap scan 308 GiB → 70.8 GiB at comparable frames; pixel probes unchanged; lit-world gate open |
+| Cycle 77 | `1fe5a9d5`, `71dbceb7`, `f3b312e0`, `c25b9997` | Mesh-pipeline shader identity in the fault recorder, named-only glyph descriptor reach, counted post-Reset compute-PSO carry | `c77-final` binary-identical, consent crossed at f1200, `0` GPU faults | `0` | **`1,335 → 16`** (`compute_dispatch_carried = 3,235`) | `0` | Host-side mesh PSO compile burst stalled a submission past the 10 s wire timeout at f1825; streak census unchanged (`18` rows / `14` bands); lit-world gate open |
 
 ---
 
@@ -397,3 +398,171 @@ The in-place committed-span comparison took the per-capture cost from 3.35 ms to
 3. The privacy page's three stretched rows.
 4. `no compute pipeline was bound on this list generation` remains the largest named refusal (1,286 in `c76-armed7`).
 5. Residency catch-up after a mass registration is still quadratic.
+
+### Cycle 77 — Post-Reset Compute Continuity, Mesh Fault Identity and the World-Load Host Stall
+
+**Cycle 77 commits on `integrate/metal-arm64`:** `1fe5a9d5` (mesh fault shader identity), `5139898a` (merge), `71dbceb7` (named-only glyph descriptor reach), `1f121e37` (merge), `f3b312e0` (compute continuity test), `0e1c3b7d` (merge), `c25b9997` (post-Reset compute carry), `88da045e` (merge), and the Cycle 77 documentation commit at the branch tip.
+
+Cycle 77 started from three claims. The first was that the `+0x4e9b54a`
+container walk was the single crash between the post-consent load and a lit
+world. The second was that Cycle 76 had regressed the white highlighted
+selection bar from a bounded rectangle to the full window width. The third was
+that the 1,286 `ExecuteIndirect(dispatch): no compute pipeline was bound on
+this list generation` refusals were a producer state-tracking defect. Two of
+the three claims survived contact with evidence; the second did not.
+
+**The selection bar was never a regression.** `c75-armed2/shot-0108.png` is the
+same legal page as `c76-final/shot-0045.png`, and it already showed the bar
+running from x = 22 to x = 1280. The clean 500-pixel rectangle in
+`c75-armed2/shot-0527.png` belongs to a narrower selection widget on a
+different page. The bar and the text streaks therefore share one mechanism — a
+vector-glyph vertex projected far to the right — and that mechanism is not a
+Cycle 76 change. No Cycle 76 commit was bisected, because there was nothing to
+bisect.
+
+**Named-only descriptor reach (`71dbceb7`).** The indexed vector-glyph vertex
+program reads its projection through descriptor-table entry 1 at byte `0x20`,
+while the guest enumerated a single 32-byte record. The Cycle 74 fallback reads
+`handle + 0x20`, which is the per-draw constant block, so record bytes were
+decoded as a descriptor and the projection became garbage. The new rule
+resolves the committed record at a named slot only when that record's own
+target proves it names mapped guest memory; otherwise the Cycle 74 bound-buffer
+reuse applies, and unnamed entries stay unbound. The reach is bounded twice: to
+named indices, and to slots inside the active heap. A unit and Metal test pair
+reproduces the live shape — pre-cycle binding `0x101b7a00` (the block), new
+binding `0x10190000` (kind `Srv`), finite floats at `+0x160` — and the
+pre-cycle control quad sweeps to the viewport edge. **The live streaks did not
+change**: the live glyph table's named slot does not resolve as a record, so
+the rule correctly keeps the fallback. The census over `c77-final/shots/shot-0060.png`
+is byte-for-byte the Cycle 76 result: 18 stretched rows in 14 bands at rows
+208–218 and 396–524.
+
+**Post-Reset compute continuity (`c25b9997`).** The refusal requires no bound
+compute pipeline, no recorded bind refusal and no placeholder. Continuation
+splits, close, flush and abandon all preserve the compute state; only a guest
+`Reset` creates a fresh generation. The live evidence is one list at generation
+797 issuing indirect compute dispatches on generations where it never binds a
+compute PSO. D3D12 leaves command-list state undefined after `Reset`, and the
+producer already preserves compute state across continuation splits, so the
+reset now carries the last compute pipeline, its placeholder flag and its
+threadgroup size into the next generation — compute stage only, per list
+object, never graphics or mesh — until the guest binds or clears compute state.
+Carried dispatches are counted and logged (first eight, bounded). `c77-final`
+recorded `compute_dispatch_carried = 3,235` and the named refusal class fell
+from 1,335 to 16 (98.8 %). The 16 residual refusals are generations with no
+prior compute bind at all: a truthful drop, not a tracking defect.
+
+**Mesh fault attribution (`1fe5a9d5`).** The mesh registration path now stores
+`shader_id` of the entry point for the wire pipeline handle, and the recorder
+resolves it when a bind site can name only the handle; an unknown handle still
+prints `shader=?`. A hardware test compiles a real mesh pipeline and asserts
+`pipe=<handle> shader=<hash>` on the encode trail. Re-reading `c76-armed7` with
+the better attribution separated the fault from the identity: pipeline `13209`
+was registered as a mesh stage at `03:56:30.246` with
+`hash=0f73a9ae763e96e2`, and the fault was at `03:56:32.557` — 2.31 s later,
+not the ten seconds of the Cycle 76 report — while the same PSO completed in
+another pass of the same submission. The identity is therefore not the trigger;
+the binding is. Aliased handles and world-work binding still cannot be
+separated without a control boot that disables the aliasing filter.
+
+**Crash forensics and the guest-VM ledger.** The `+0x4e9b54a` read is
+`mov 0xc(%rcx),%eax` with `rcx = [r15+8]`, a `{+0 next, +8 pointer, +0x10 u32}`
+record in an interval tree whose node always ends 0x18 bytes below a 64 KiB
+boundary. Across four boots the control flow is identical and the content
+differs, so the slot is stale or uninitialised, not racy. No Rust constant can
+emit the `0x7e00…` high dword; it matches a GFX10 `v_mov_b32` encoding, i.e.
+the bytes look like a slice of title-compiled shader code, but no
+in-repository producer writes guest memory. The slot lies inside a recorded
+`CreatedRange` refused 32 times for non-consecutive pages, and no logged host
+write covers it. The guest-VM ledger that exists to answer this question was
+disarmed in all four boots; the next measurement is
+`VICTORY_GUEST_VA_TRACE=1` together with `VICTORY_GUEST_VA_PROBE=<node page>`,
+which prints map/free ownership and proves a title-side write or a
+use-after-free.
+
+**The new frontier is host-side.** `c77-final` is binary-identical, crossed
+consent at frame 1200, presented 1,824 frames, submitted 9,799 lists with zero
+refusals and recorded no GPU fault. It did not reach `+0x4e9b54a`. Instead, at
+frame 1825 the guest's no-present sentinel fired four times (5 s to 20 s,
+`queue_busy=true`) while the host's last log lines were mesh
+`binary_archive_compile` entries of 341–487 ms with `pipeline_request`
+`inflight=5`. The guest then hit the 10 s wire submit timeout, the replay
+allocation timed out, and the session was declared lost
+(`METAL_SESSION_LOST reason=reconnect_refused`). The host was terminated by the
+launcher and its log carries no panic. Synchronous pipeline compilation on the
+submission path, not a GPU fault, is what now holds the post-consent load.
+Because the run ended ten frames before the crash site, the container walk is
+**not** proven cleared. A repeat boot with the guest-VM ledger armed stalled in
+the host's `NativeSwapchain::present` wait 26 s in and produced no frames, so it
+is recorded as inconclusive rather than as evidence.
+
+**ADR-C77-1 — Named-only descriptor reach.** A translated requirement may
+reach the entry it names past the enumerated run; the slot is bound only when
+the committed record's own target resolves to mapped guest memory, else the
+Cycle 74 bound-buffer reuse applies, and unnamed entries stay unbound.
+Reversible; `crates/victory-gpu/src/list.rs`.
+
+**ADR-C77-2 — Post-Reset compute carry.** A `Reset` carries the list's last
+compute pipeline (and its threadgroup size) into the next generation as a
+counted compatibility behaviour, until the guest binds or clears compute state.
+Compute stage only, per list object. Reversible; `list.rs`, `producer.rs`,
+`telemetry.rs`.
+
+**ADR-C77-3 — The bar is one mechanism.** The full-width selection bar is not a
+Cycle 76 regression; it and the text streaks are one vector-glyph geometry
+defect and must be fixed together. Reversible; documentation only.
+
+**Live measurements (Apple M4 Max, 16 CPU cores, 64 GiB, macOS 27.0, optimized
+`diag` on both sides, 1280 × 720 window, 3840 × 2160 probe surface, 540 s
+requested window, 600 s guard, armed GPU fault recorder, framegraph probe at
+`every:600`).**
+
+| Boot | Commits | Present frames | Telemetry p50 / p95 / p99 (ms) | Refused submissions | GPU faults | Consent | Outcome |
+|---|---|---:|---|---:|---:|---|---|
+| `c76-final` | `dda6a8c2` | 1,834 | 1.509 / 7.968 / 19.479 | 0 | 0 | f1200 | `+0x4e9b54a` read `0x7e00020000b2190c` |
+| `c77-final` | `88da045e` (binary-identical) | 1,824 | 1.558 / 9.085 / 20.136 | 0 | 0 | f1200 | **no crash**; no-present sentinel f1825, 10 s submit timeout, session lost |
+| `c77-armed2` | `88da045e` + ledger | — | — | — | — | — | inconclusive: host main thread parked in `NativeSwapchain::present` 26 s in |
+
+**Compute continuity at the last frame telemetry.**
+
+| Counter | `c76-final` (f1835) | `c77-final` (f1825) |
+|---|---:|---:|
+| `ExecuteIndirect(dispatch): no compute pipeline was bound on this list generation` | 1,335 | **16** |
+| `compute_dispatch_carried` | absent | **3,235** |
+| `compute_dispatch_placeholder` | 1,318 | 675 |
+| `compute_dispatch_attempted / encoded` | 32,758 / 31,908 | 19,834 / 19,430 |
+| `a compute root view could not be resolved` | 605 | 686 |
+| `a placed texture view names no device memory` | 363 | 4 |
+
+**Negative results.** The glyph reach rule did not change the live binding and
+the streak census is identical. The selection-bar regression does not exist.
+The `+0x4e9b54a` crash did not reproduce, but the run ended before its frames,
+so it is not cleared. The mesh page fault on pipeline `13209` remains
+unexplained; the attribution change proves only that the identity is not the
+trigger. The ledger-armed repeat boot was inconclusive.
+
+**Validation.** Both `diag` builds, both `--all-targets` checks and
+`git diff --check` passed. The serialized matrix ran 45 steps and all passed,
+including every Cycle 66–77 `victory-metal` and `victory-gpu` GPU target
+(36 targets, 114 tests) under `MTL_DEBUG_LAYER=1` inside the GPU lock.
+Logs: `.swarm/logs/c77-validation-*.log`.
+
+| Suite | Passed | Failed | Ignored |
+|---|---:|---:|---:|
+| `victory-shader` | 460 | 0 | 5 |
+| `victory-gpu --lib` | 712 | 0 | 1 |
+| `victory-metal --lib` | 943 | 0 | 11 |
+| `victory-hle --lib` | 89 | 0 | 0 |
+
+**Open gates.**
+1. Synchronous host-side mesh PSO compilation stalls a submission past the 10 s
+   wire timeout at world load (f1825); move compilation off the submission path
+   or give the submission a bounded budget that does not expire under a compile
+   burst.
+2. Run the guest-VM ledger probe (`TRACE` plus `PROBE`) and name the writer of
+   the stale `+0x4e9b54a` slot.
+3. Dump the live glyph pipeline's named-slot bytes; the reach rule is in place
+   but the live slot is not a descriptor record.
+4. 686 unresolved compute root views and 16 first-generation compute refusals.
+5. Run the alias-disabled control boot for the mesh pipeline `13209` fault and
+   read the now-attributed `shader=` value.
