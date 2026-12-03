@@ -12,6 +12,9 @@
 //! starts: an unimplemented opcode returns an explicit error (ADR-008).
 
 pub mod abi_trace;
+/// Cycle 79: pending tokens for graphics first binds whose host registration
+/// runs beside the render thread, resolved right before a submission encodes.
+pub mod async_bind;
 pub mod bindings;
 pub mod client;
 pub mod copy;

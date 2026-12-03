@@ -23015,8 +23015,15 @@ impl DirectMetalTransport {
         // whose Metal-visible content is the same shares the compiled object
         // instead of entering the compiler again. Metal pipeline construction
         // runs outside the submission/resource-state lock.
-        static COMPILE: [Mutex<()>; 32] = [const { Mutex::new(()) }; 32];
-        let shard = usize::from(key.digest()[0]) % COMPILE.len();
+        //
+        // Cycle 79: the wait is per key, not per shard. The old 32-way shard
+        // mutex was held across the compile *and* its compile-gate wait, so an
+        // urgent first bind could wait behind an unrelated speculative
+        // registration that merely hashed to the same shard and was itself
+        // parked behind the gate (`c78-armed1`: `shard_wait` 123.2 s total,
+        // `c78-final`'s slowest bind 575 ms of 950 ms in `shard_wait`). Only a
+        // registration of the very same key waits now; it then reuses the
+        // finished entry through `reuse_by_key`.
         // The canonical (Metal-visible) identity hashes every stage's metallib,
         // so it is computed before the registry lock is taken: the lock then
         // never covers hashing, and a duplicate that shares the compiled
@@ -23024,7 +23031,7 @@ impl DirectMetalTransport {
         let canonical = layout.canonical_digest(stages);
         let _compiling = {
             let _wait = crate::pipeline_timing::Scope::new(crate::pipeline_timing::Bucket::ShardWait);
-            COMPILE[shard].lock().unwrap_or_else(|e| e.into_inner())
+            compiling_keys().enter(key.digest())
         };
         let mut state = {
             let _lock = crate::pipeline_timing::Scope::new(crate::pipeline_timing::Bucket::StateLock);
@@ -34052,5 +34059,102 @@ mod pipeline_pass_compatibility_tests {
             json_value().contains("\"depth_only_pass_discarded\": []"),
             "reset drops the admission rows"
         );
+    }
+}
+
+/// Pipeline keys whose compilation is in flight (Cycle 79).
+///
+/// A registration of key `k` waits only while another registration of `k` is
+/// compiling; registrations of different keys never wait on each other. This
+/// replaces a fixed 32-way shard mutex whose false sharing let an urgent first
+/// bind queue behind an unrelated, gate-parked speculative compile.
+pub(crate) struct CompilingKeys {
+    busy: Mutex<HashSet<[u8; 32]>>,
+    settled: std::sync::Condvar,
+}
+
+/// Holds one key in flight; dropping it lets the next same-key registration in.
+pub(crate) struct CompilingKey<'a> {
+    keys: &'a CompilingKeys,
+    key: [u8; 32],
+}
+
+impl CompilingKeys {
+    pub(crate) fn new() -> Self {
+        Self {
+            busy: Mutex::new(HashSet::new()),
+            settled: std::sync::Condvar::new(),
+        }
+    }
+
+    /// Waits until no other registration of `key` is compiling, then marks it.
+    pub(crate) fn enter(&self, key: [u8; 32]) -> CompilingKey<'_> {
+        let mut busy = self.busy.lock().unwrap_or_else(|e| e.into_inner());
+        while busy.contains(&key) {
+            busy = self.settled.wait(busy).unwrap_or_else(|e| e.into_inner());
+        }
+        busy.insert(key);
+        CompilingKey { keys: self, key }
+    }
+
+    /// Keys compiling right now.
+    #[cfg(test)]
+    pub(crate) fn in_flight(&self) -> usize {
+        self.busy.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+}
+
+impl Drop for CompilingKey<'_> {
+    fn drop(&mut self) {
+        let mut busy = self.keys.busy.lock().unwrap_or_else(|e| e.into_inner());
+        busy.remove(&self.key);
+        drop(busy);
+        self.keys.settled.notify_all();
+    }
+}
+
+fn compiling_keys() -> &'static CompilingKeys {
+    static KEYS: std::sync::OnceLock<CompilingKeys> = std::sync::OnceLock::new();
+    KEYS.get_or_init(CompilingKeys::new)
+}
+
+#[cfg(test)]
+mod compiling_keys_tests {
+    use super::CompilingKeys;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    /// Two different keys compile side by side: neither waits for the other.
+    #[test]
+    fn different_keys_never_wait_on_each_other() {
+        let keys = CompilingKeys::new();
+        let a = keys.enter([1; 32]);
+        let started = Instant::now();
+        let b = keys.enter([2; 32]);
+        assert!(started.elapsed() < Duration::from_millis(50));
+        assert_eq!(keys.in_flight(), 2);
+        drop((a, b));
+        assert_eq!(keys.in_flight(), 0);
+    }
+
+    /// The same key is admitted once at a time: the second waits for the first.
+    #[test]
+    fn the_same_key_is_compiled_once_at_a_time() {
+        let keys = CompilingKeys::new();
+        let inside = AtomicUsize::new(0);
+        let peak = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..6 {
+                scope.spawn(|| {
+                    let _held = keys.enter([7; 32]);
+                    let now = inside.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(now, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(5));
+                    inside.fetch_sub(1, Ordering::SeqCst);
+                });
+            }
+        });
+        assert_eq!(peak.load(Ordering::SeqCst), 1);
+        assert_eq!(keys.in_flight(), 0);
     }
 }

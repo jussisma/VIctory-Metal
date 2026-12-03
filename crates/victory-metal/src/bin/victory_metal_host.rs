@@ -201,14 +201,17 @@ const SESSION_IO_TIMEOUT: Duration = Duration::from_secs(30);
 /// Bounded concurrent sessions (ADR-041, Cycle 61).
 ///
 /// One render peer, five first-bind sockets and six prewarm workers (Cycle 52),
-/// then eight shader-translation connections (Cycle 61). The guest's socket
-/// counts are `victory_gpu::native_metal::client::{PIPELINE_SOCKETS,
+/// then eight shader-translation connections (Cycle 61), then eight async
+/// graphics first-bind workers (Cycle 79). The guest's socket counts are
+/// `victory_gpu::native_metal::client::{PIPELINE_SOCKETS,
 /// SHADER_TRANSLATE_SOCKETS}`; the host cannot name those constants, so the
-/// numbers are asserted here and must be raised with them.
-const MAX_CONCURRENT_SESSIONS: usize = 20;
-/// The guest's 11 pipeline sockets, its 8 translation connections and the
+/// numbers are asserted here and must be raised with them. The accept loop
+/// admits an extra session only while `extras + 1 < MAX`, so the bound is one
+/// above the extra-session count.
+const MAX_CONCURRENT_SESSIONS: usize = 32;
+/// The guest's 19 pipeline sockets, its 8 translation connections and the
 /// render session.
-const _: () = assert!(MAX_CONCURRENT_SESSIONS >= 1 + 5 + 6 + 8);
+const _: () = assert!(MAX_CONCURRENT_SESSIONS > 1 + 5 + 6 + 8 + 8);
 
 #[cfg(not(target_os = "macos"))]
 fn main() -> ExitCode {

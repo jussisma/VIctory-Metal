@@ -3626,6 +3626,29 @@ pub fn submit_recorded_batch_with_root_arguments(
     // submission's bytes and is reported only in the host's own counters.
     let _ = sync_title_memory_map();
 
+    // Cycle 79: a graphics first bind may have recorded a pending token while
+    // its host registration runs on a worker. Every token this batch names is
+    // settled and replaced by its host id here, before the queue lock is
+    // taken, so the wait never holds a present or another submitter. A batch
+    // with no token is passed through untouched (no copy).
+    let resolved: Vec<SubmissionV3>;
+    let submissions = if submissions
+        .iter()
+        .any(|submission| super::async_bind::names_token(&submission.commands))
+    {
+        let mut owned = submissions.to_vec();
+        for submission in &mut owned {
+            super::async_bind::resolve_submission(
+                &mut submission.commands,
+                super::async_bind::RESOLVE_TIMEOUT,
+            );
+        }
+        resolved = owned;
+        resolved.as_slice()
+    } else {
+        submissions
+    };
+
     let mut queue = native_queue();
     let outcome =
         dispatch_measured_with_root_arguments(GpuBackend::Metal, &mut queue, submissions, plans);

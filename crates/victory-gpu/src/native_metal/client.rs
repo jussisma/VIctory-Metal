@@ -209,7 +209,9 @@ pub const PIPELINE_FLAG_SPECULATIVE: u8 = 1;
 /// The header flags for a registration made on the current thread.
 fn pipeline_frame_flags() -> u8 {
     let slot = PIPELINE_WORKER_SLOT.with(std::cell::Cell::get);
-    if slot != usize::MAX && slot >= FIRST_BIND_SOCKETS {
+    // Only the prewarm range is speculative; the Cycle 79 async-bind sockets
+    // above it carry a first bind a frame will wait for.
+    if slot != usize::MAX && (FIRST_BIND_SOCKETS..ASYNC_BIND_SOCKET_BASE).contains(&slot) {
         PIPELINE_FLAG_SPECULATIVE
     } else {
         0
@@ -2558,8 +2560,23 @@ pub(crate) const PREWARM_WORKERS: usize = 6;
 /// most eleven extra sessions beside the render session.
 pub(crate) const FIRST_BIND_SOCKETS: usize = 5;
 
-/// The socket count: first-bind slots first, then the prewarm workers.
-pub(crate) const PIPELINE_SOCKETS: usize = FIRST_BIND_SOCKETS + PREWARM_WORKERS;
+/// Async graphics first-bind workers (Cycle 79).
+///
+/// A graphics first bind hands its host round trip to one of these and
+/// records a pending token. `c78-final` bound 121 cold pipelines serially in
+/// one frame; an M4 Max compiles about 38 cold pipelines per second at
+/// twelve-way concurrency against 5.5 serially, so eight urgent sockets beside
+/// the first-bind range cover the host's compile cap without a guest-side
+/// queue in front of it.
+pub(crate) const ASYNC_BIND_WORKERS: usize = 8;
+
+/// The first async-bind slot: after the first-bind and prewarm ranges.
+pub(crate) const ASYNC_BIND_SOCKET_BASE: usize = FIRST_BIND_SOCKETS + PREWARM_WORKERS;
+
+/// The socket count: first-bind slots first, then the prewarm workers, then
+/// the async-bind workers.
+pub(crate) const PIPELINE_SOCKETS: usize =
+    FIRST_BIND_SOCKETS + PREWARM_WORKERS + ASYNC_BIND_WORKERS;
 
 /// Dedicated host shader-translation connections (Cycle 61).
 ///
@@ -4568,17 +4585,19 @@ mod tests {
             "the first prewarm slot is speculative"
         );
         assert_eq!(
-            flags(PIPELINE_SOCKETS - 1),
+            flags(ASYNC_BIND_SOCKET_BASE - 1),
             PIPELINE_FLAG_SPECULATIVE,
             "the last prewarm slot is speculative"
         );
+        assert_eq!(flags(ASYNC_BIND_SOCKET_BASE), 0, "an async bind is urgent");
+        assert_eq!(flags(PIPELINE_SOCKETS - 1), 0, "every async bind is urgent");
         PIPELINE_WORKER_SLOT.with(|cell| cell.set(usize::MAX));
         assert_eq!(
             PIPELINE_SOCKETS,
-            FIRST_BIND_SOCKETS + PREWARM_WORKERS,
-            "the socket count is the two ranges"
+            FIRST_BIND_SOCKETS + PREWARM_WORKERS + ASYNC_BIND_WORKERS,
+            "the socket count is the three ranges"
         );
-        assert_eq!(PIPELINE_SOCKETS, 11, "five binds and six prewarm workers");
+        assert_eq!(PIPELINE_SOCKETS, 19, "five binds, six prewarm and eight async binds");
     }
 
     #[test]

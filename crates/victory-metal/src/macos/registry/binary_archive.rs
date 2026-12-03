@@ -262,7 +262,7 @@ pub fn gate_timeout_ms() -> u64 {
 }
 
 /// The named default for how many compile sessions may be inside the gate at
-/// once.
+/// once, before the machine's own parallelism is consulted.
 ///
 /// One was ADR-217's answer to a nine-thread compiler crash. Cycle 56 measured
 /// what the remaining serialization costs the title: with one session the
@@ -271,24 +271,49 @@ pub fn gate_timeout_ms() -> u64 {
 /// (boot #180) and the title's own fatal path ran; with four the gate's total
 /// wait fell to 223-248 ms, `peak_active` was 4 with `violations=0`, and one of
 /// two identical-binary boots showed no slow first bind at all and presented
-/// 6,411 frames (boots #181/#182). Four is therefore the default, still below
-/// the nine-thread shape ADR-217 was written for. A measurement can raise or
-/// lower it with [`COMPILE_SESSIONS_ENV`]; the value is clamped to
-/// [`MAX_CONCURRENT_COMPILE_SESSIONS`] so no configuration can re-create the
-/// nine-thread burst.
+/// 6,411 frames (boots #181/#182). Four is the floor of the derived default.
+///
+/// Cycle 79 (ADR-C79-2) supplied the contention evidence ADR-225's amendment
+/// asked for: `c78-armed1` waited 215.5 s in this gate at `cap=4` (max single
+/// wait 1.75 s), and a cold-compile probe on the Apple M4 Max (16 CPU cores,
+/// unique kernels, no shader-cache hit) measured 5.5 pipelines/s serially,
+/// 17.5/s at four sessions, 30.7/s at eight, 38.1/s at twelve and 38.6/s at
+/// sixteen — the curve is flat past twelve while per-compile latency keeps
+/// rising (226 → 297 → 379 ms). ADR-217's crash was ungated *library loads*
+/// from nine threads; every load and lookup is still inside a session here
+/// (`libraries_outside_session = 0` is reported and asserted).
 pub const DEFAULT_CONCURRENT_COMPILE_SESSIONS: usize = 4;
 
-/// The hard ceiling [`compile_session_cap`] clamps to.
-pub const MAX_CONCURRENT_COMPILE_SESSIONS: usize = 4;
+/// The derived default never exceeds this: twelve is where the measured M4 Max
+/// compile throughput stops growing.
+pub const DERIVED_COMPILE_SESSIONS_CEILING: usize = 12;
+
+/// The hard ceiling [`compile_session_cap`] clamps any configuration to.
+pub const MAX_CONCURRENT_COMPILE_SESSIONS: usize = 16;
 
 /// The environment variable that overrides the compile-session cap.
 pub const COMPILE_SESSIONS_ENV: &str = "VICTORY_METAL_COMPILE_SESSIONS";
+
+/// The default cap for a machine with `parallelism` hardware threads: four
+/// threads stay free for the render, submit and present threads, inside
+/// `DEFAULT_CONCURRENT_COMPILE_SESSIONS ..= DERIVED_COMPILE_SESSIONS_CEILING`.
+pub const fn derived_compile_session_cap(parallelism: usize) -> usize {
+    let free = parallelism.saturating_sub(4);
+    if free < DEFAULT_CONCURRENT_COMPILE_SESSIONS {
+        DEFAULT_CONCURRENT_COMPILE_SESSIONS
+    } else if free > DERIVED_COMPILE_SESSIONS_CEILING {
+        DERIVED_COMPILE_SESSIONS_CEILING
+    } else {
+        free
+    }
+}
 
 /// The bounded number of compile sessions admitted at once.
 ///
 /// Read once per process. A value outside `1..=MAX_CONCURRENT_COMPILE_SESSIONS`
 /// is clamped rather than refused, so a typo can neither disable the gate nor
-/// remove its bound.
+/// remove its bound. With no override the cap is derived from
+/// `available_parallelism` ([`derived_compile_session_cap`]).
 pub(crate) fn compile_session_cap() -> usize {
     static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *CAP.get_or_init(|| {
@@ -296,7 +321,11 @@ pub(crate) fn compile_session_cap() -> usize {
             .ok()
             .and_then(|value| value.trim().parse::<usize>().ok())
             .map(|value| value.clamp(1, MAX_CONCURRENT_COMPILE_SESSIONS))
-            .unwrap_or(DEFAULT_CONCURRENT_COMPILE_SESSIONS)
+            .unwrap_or_else(|| {
+                derived_compile_session_cap(
+                    std::thread::available_parallelism().map_or(0, std::num::NonZeroUsize::get),
+                )
+            })
     })
 }
 
@@ -1289,6 +1318,19 @@ mod tests {
     ///
     /// A gate with the serial cap would leave `peak` at one and fail; the
     /// configured cap (default four) lets the second session in immediately.
+    /// Cycle 79: the derived default follows the measured throughput curve:
+    /// never below the Cycle 56 four, never past the twelve where an M4 Max
+    /// stops gaining, and a 16-thread machine gets twelve.
+    #[test]
+    fn the_derived_compile_cap_follows_the_measured_curve() {
+        assert_eq!(derived_compile_session_cap(0), 4);
+        assert_eq!(derived_compile_session_cap(8), 4);
+        assert_eq!(derived_compile_session_cap(10), 6);
+        assert_eq!(derived_compile_session_cap(16), 12);
+        assert_eq!(derived_compile_session_cap(64), 12);
+        assert!(DERIVED_COMPILE_SESSIONS_CEILING <= MAX_CONCURRENT_COMPILE_SESSIONS);
+    }
+
     #[test]
     fn compile_gate_admits_every_session_under_its_cap() {
         let gate = CompileGate {
