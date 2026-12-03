@@ -6282,9 +6282,12 @@ enum PreparedRenderOp {
         vertex_count: usize,
         /// Wire byte length of the bound position range.
         length: u64,
-        /// Byte offset of the `float2` position inside one vertex record, as
-        /// the bound pipeline's layout declares it.
+        /// Byte offset of the position inside one vertex record, as the bound
+        /// pipeline's layout declares it.
         position_offset: u32,
+        /// Declared position format, so the synthesized fourth corner is read
+        /// and written in the width the descriptor fetches.
+        position_format: Option<crate::macos::vertex_layout::VertexFormat>,
         /// Wire pipeline handle selected when this draw was prepared, for the
         /// opt-in visibility probe's per-pipeline attribution.
         pipeline_id: u64,
@@ -7552,19 +7555,22 @@ fn capture_glyph_draw(
             let crate::wire_v3::DescriptorTableEntryV3::Buffer(binding) = entry else {
                 continue;
             };
-            let len = GLYPH_CONSTANT_BYTES.min(usize::try_from(binding.length).unwrap_or(0));
+            // Read the window from the allocation, not from the (possibly
+            // narrower) wire view: the projection the program reaches may sit
+            // just past the declared constant-buffer length.
+            let requested = GLYPH_CONSTANT_BYTES;
             let Some((buffer, offset, length)) = resolve_buffer_range(
                 state,
                 allocations,
                 binding.allocation_id,
                 binding.generation,
                 binding.offset,
-                u64::try_from(len).unwrap_or(0),
+                u64::try_from(requested).unwrap_or(0),
                 "glyph-constant",
             ) else {
                 continue;
             };
-            let len = len.min(usize::try_from(length).unwrap_or(0));
+            let len = requested.min(usize::try_from(length).unwrap_or(0));
             if let Some(bytes) = capture_buffer_window(buffer, offset, len) {
                 tables.push(GlyphCaptureTable {
                     label: format!("table-{:04x}-entry-{entry_index}", table.set),
@@ -7577,6 +7583,51 @@ fn capture_glyph_draw(
         }
     }
 
+    // The index range names the vertices the draw actually reaches. A draw
+    // whose last triangle reads past the declared view length is the shape the
+    // live streaks have: the head window is clean and the bad vertex lives at
+    // the tail of the reached range.
+    let mut indices = None;
+    let index = index_buffer.and_then(|(buffer, offset)| {
+        let len = GLYPH_INDEX_BYTES.min(index_byte_len);
+        let bytes = capture_buffer_window(buffer, offset, len)?;
+        let width = match index_type {
+            Some(IndexType::Uint16) => 2,
+            Some(IndexType::Uint32) => 4,
+            None => 0,
+        };
+        if width != 0 {
+            let mut low = u32::MAX;
+            let mut high = 0u32;
+            for chunk in bytes.chunks_exact(width) {
+                let value = if width == 2 {
+                    u32::from(u16::from_le_bytes([chunk[0], chunk[1]]))
+                } else {
+                    u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]])
+                };
+                low = low.min(value);
+                high = high.max(value);
+            }
+            if low != u32::MAX {
+                indices = Some((low, high));
+            }
+        }
+        Some(GlyphCaptureBuffer {
+            label: "index".to_string(),
+            slot: 0,
+            offset: u64::try_from(offset).unwrap_or(0),
+            stride: 0,
+            length: u64::try_from(index_byte_len).unwrap_or(0),
+            bytes,
+        })
+    });
+    let max_vertex = indices.and_then(|(_, high)| {
+        i64::from(base_vertex)
+            .checked_add(i64::from(high))
+            .filter(|vertex| *vertex >= 0)
+    });
+
+    let mut span_captures = 0usize;
     let mut buffers = Vec::new();
     for bound in vertex_buffers {
         let len = GLYPH_BUFFER_BYTES.min(usize::try_from(bound.length).unwrap_or(0));
@@ -7593,20 +7644,58 @@ fn capture_glyph_draw(
                 bytes,
             });
         }
+        if let (Some(max_vertex), true) = (max_vertex, bound.stride > 0) {
+            let span = (max_vertex as u64)
+                .saturating_add(1)
+                .saturating_mul(u64::from(bound.stride));
+            // The whole referenced span, when it is small enough. This is the
+            // window that names the extreme vertex: the head and tail samples
+            // leave the middle unobserved.
+            if span <= crate::macos::draw_probe::GLYPH_SPAN_BYTES as u64
+                && span_captures < crate::macos::draw_probe::MAX_GLYPH_SPANS
+            {
+                if let (Ok(len), Ok(at)) = (
+                    usize::try_from(span),
+                    usize::try_from(bound.offset),
+                ) && let Some(bytes) = capture_buffer_window(bound.buffer, at, len)
+                {
+                    span_captures += 1;
+                    buffers.push(GlyphCaptureBuffer {
+                        label: format!("vb-slot{}-span", bound.slot),
+                        slot: u32::try_from(bound.slot).unwrap_or(u32::MAX),
+                        offset: u64::try_from(at).unwrap_or(0),
+                        stride: bound.stride,
+                        length: bound.length,
+                        bytes,
+                    });
+                }
+            }
+            // The last `GLYPH_BUFFER_BYTES / stride` vertices the draw reaches.
+            // The start is floored to a whole vertex so stride 20 (2 KiB is not
+            // a multiple of 20) still decodes from vertex zero.
+            let window_vertices = GLYPH_BUFFER_BYTES as u64 / u64::from(bound.stride);
+            if window_vertices > 0 && span > GLYPH_BUFFER_BYTES as u64 {
+                let start_vertex = (max_vertex as u64)
+                    .saturating_add(1)
+                    .saturating_sub(window_vertices);
+                let tail = start_vertex.saturating_mul(u64::from(bound.stride));
+                if let Ok(tail) = u64::try_from(tail) {
+                    let at = (bound.offset as u64).saturating_add(tail);
+                    let at = usize::try_from(at).unwrap_or(usize::MAX);
+                    if let Some(bytes) = capture_buffer_window(bound.buffer, at, len) {
+                        buffers.push(GlyphCaptureBuffer {
+                            label: format!("vb-slot{}-tail", bound.slot),
+                            slot: u32::try_from(bound.slot).unwrap_or(u32::MAX),
+                            offset: u64::try_from(at).unwrap_or(0),
+                            stride: bound.stride,
+                            length: bound.length,
+                            bytes,
+                        });
+                    }
+                }
+            }
+        }
     }
-
-    let index = index_buffer.and_then(|(buffer, offset)| {
-        let len = GLYPH_INDEX_BYTES.min(index_byte_len);
-        let bytes = capture_buffer_window(buffer, offset, len)?;
-        Some(GlyphCaptureBuffer {
-            label: "index".to_string(),
-            slot: 0,
-            offset: u64::try_from(offset).unwrap_or(0),
-            stride: 0,
-            length: u64::try_from(index_byte_len).unwrap_or(0),
-            bytes,
-        })
-    });
 
     let steps: Vec<GlyphCaptureLayoutSlot> = layout.map_or_else(Vec::new, |layout| {
         layout
@@ -7681,6 +7770,8 @@ fn capture_glyph_draw(
         tables,
         buffers,
         index,
+        index_min: indices.map(|(low, _)| low),
+        index_max: indices.map(|(_, high)| high),
     };
     let _ = draw_probe::write_glyph_capture(&capture);
 }
@@ -8834,6 +8925,20 @@ fn rect_list_position_offset(
         .unwrap_or(crate::macos::render::RECT_LIST_POSITION_OFFSET as u32)
 }
 
+/// Declared format of the position attribute inside the bound rect-list stream.
+///
+/// The expansion computes the fourth corner in the position's own component
+/// space, so it needs the format the descriptor fetches, not an assumed
+/// `float2`. `None` (no layout) keeps the legacy float read.
+fn rect_list_position_format(
+    layout: Option<&crate::macos::vertex_layout::VertexLayout>,
+    slot: usize,
+) -> Option<crate::macos::vertex_layout::VertexFormat> {
+    layout
+        .and_then(|layout| u8::try_from(slot).ok().and_then(|slot| layout.position_attribute(slot)))
+        .map(|attribute| attribute.format)
+}
+
 /// Encodes one draw op, expanding a rect list into two triangles (ADR-065).
 ///
 /// A rect list the host cannot expand is a named, counted refusal: the
@@ -8880,6 +8985,7 @@ fn push_draw_ops(
                 pipeline_id,
                 guest_topology,
                 position_offset: rect_list_position_offset(layout, position.binding.slot),
+                position_format: rect_list_position_format(layout, position.binding.slot),
                 expand: RectListExpansion::Cpu,
             });
             // The expansion's own bind asks the encoder whether the corner slot
@@ -24584,6 +24690,7 @@ impl DirectMetalTransport {
                                     vertex_start,
                                     vertex_count,
                                     position_offset,
+                                    position_format,
                                     pipeline_id,
                                     guest_topology,
                                     ..
@@ -24615,6 +24722,7 @@ impl DirectMetalTransport {
                                             // corner slot needs it.
                                             None,
                                             usize::try_from(*position_offset).unwrap_or(0),
+                                            *position_format,
                                         )?
                                     };
                                     // A refusal is counted under its own name inside
