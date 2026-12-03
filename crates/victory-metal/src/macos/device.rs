@@ -302,6 +302,8 @@ pub(crate) struct DeviceState {
     /// Root-signature ABI registered for a content-hashed pipeline handle.
     abis: HashMap<u64, PipelineAbi>,
     static_sampler_tables: HashMap<Vec<[u32; 10]>, StaticSamplerTable>,
+    /// Native shaders share the view-tracking bitmap and texture atomic locks.
+    view_tracking: Option<ViewTrackingBuffers>,
     /// Lazily created host registries and the persistent residency set.
     texture_registry: Option<TextureRegistry>,
     pipeline_registry: Option<PipelineRegistry>,
@@ -1802,6 +1804,7 @@ impl DirectMetalTransport {
                 content_pipelines: HashMap::new(),
                 abis: HashMap::new(),
                 static_sampler_tables: HashMap::new(),
+                view_tracking: None,
                 texture_registry: None,
                 pipeline_registry: None,
                 residency: None,
@@ -11262,6 +11265,30 @@ fn new_argument_buffer(device: objc::Id, bytes: &[u8]) -> Result<ObjcObject, Met
     Ok(buffer)
 }
 
+struct ViewTrackingBuffers {
+    marks: ObjcObject,
+    writes: ObjcObject,
+}
+
+impl ViewTrackingBuffers {
+    const MARK_BYTES: usize = victory_shader::emit::HEAP_VIEWS as usize * 8;
+    const WRITE_BYTES: usize = victory_shader::emit::VIEW_WRITES_BYTES as usize;
+
+    fn new(device: objc::Id) -> Result<Self, MetalError> {
+        // Native views share their backing allocations, so there are no
+        // copied view pages to mark. Each descriptor still has a base and
+        // phase, and the UAV also serves read tracking and texture atomics.
+        let mut marks = vec![0; Self::MARK_BYTES];
+        for record in marks.chunks_exact_mut(8) {
+            record[..4].copy_from_slice(&victory_shader::emit::VIEW_MARK_NONE.to_le_bytes());
+        }
+        Ok(Self {
+            marks: new_argument_buffer(device, &marks)?,
+            writes: new_argument_buffer(device, &vec![0; Self::WRITE_BYTES])?,
+        })
+    }
+}
+
 /// Returns the shared zero-filled heap argument buffer, creating it once.
 ///
 /// This is the empty heap bound at a converter-declared heap index when the
@@ -16219,9 +16246,8 @@ fn flush_abi(
             }
         }
 
-        // MEMORY_SPACE: the live page table `t0` and write bitmap `u0` when a
-        // map is installed, and one zero-filled shared buffer carved into one
-        // aligned sub-range per remaining unbound parameter.
+        // MEMORY_SPACE: bind the live title map and native view tracking
+        // by their ABI register. Remaining unbound views get zero defaults.
         let bound = &bound_per_stage[stage_index];
         let mut unbound: Vec<usize> = Vec::new();
         let mut title_parameters = 0u64;
@@ -16249,6 +16275,40 @@ fn flush_abi(
                         .saturating_add(binding.heap_bytes);
                     continue;
                 }
+            }
+            let marks = parameter.kind() == RootParameterKind::ShaderResourceView
+                && parameter.register() == victory_shader::emit::VIEW_MARKS;
+            let writes = parameter.kind() == RootParameterKind::UnorderedAccessView
+                && parameter.register() == victory_shader::emit::VIEW_WRITES;
+            if marks || writes {
+                if state.view_tracking.is_none() {
+                    state.view_tracking = Some(ViewTrackingBuffers::new(device)?);
+                }
+                let tracking = state
+                    .view_tracking
+                    .as_ref()
+                    .expect("view tracking initialized");
+                let (buffer, bytes, usage) = if marks {
+                    (
+                        &tracking.marks,
+                        ViewTrackingBuffers::MARK_BYTES,
+                        MTL_RESOURCE_USAGE_READ,
+                    )
+                } else {
+                    (
+                        &tracking.writes,
+                        ViewTrackingBuffers::WRITE_BYTES,
+                        MTL_RESOURCE_USAGE_READ | MTL_RESOURCE_USAGE_WRITE,
+                    )
+                };
+                let raw = buffer.as_raw();
+                builder.set_buffer_address(index, buffer_gpu_address(raw))?;
+                resources.push((raw, usage));
+                tables.push(retain_object(raw).ok_or_else(|| {
+                    MetalError::InternalError("view-tracking buffer retain returned null".into())
+                })?);
+                transport.count_memory_space(1, bytes as u64);
+                continue;
             }
             unbound.push(index);
         }
