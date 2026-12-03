@@ -43,7 +43,7 @@ Every engineering cycle follows an evidence-driven loop:
 | Cycle 78 | `091cbe75`, `0f669733`, `feaf4fb4`, `556f0c39`, `61188920` | v3 submit commit/backpressure and lazy PSO variants off the device state lock, transactional XMem physical-page mapping, non-blocking guest-VA ledger, bounded live glyph byte probe | `c78-final` binary-identical, consent crossed at f1200, **`0` GPU faults, `0` refused submissions, `0` wire timeouts** | `0` | 9,203 submits / 0 refused; `compute_unbound = 0` | `0` | **The 10 s submit stall and `METAL_SESSION_LOST` are gone** (worst first bind 10,007 → 2,834 ms). The crash becomes a title-side deliberate fatal write (`+0x23cf683`); `+0x4e9b54a` did not reproduce. World gate open: UI-only passes, streaks `18` rows / `14` bands |
 
 | Cycle 79 | `52e8eb35`, `d33ba216`, `c9a77e37`, `4c2b4183`, `51b6ba3b`, `0881c07d`, `addbab19`, `25b6121e`, `d091710a` | Concurrent graphics and mesh first binds, fence-keyed encode trails, full-size view-tracking buffers, direct mesh token resolution, presented-texture capture | `c79-armed4` reached the world command stream and stalled at fence 10437. `c79-armed6` presented 15,736 frames through its 540 s window. `c79-armed7` aborted at Metal startup. | 0 in `c79-armed6` | Five stalled pipeline identities matched to cached DXIL and Metal AIR | — | 12 distinct compiles entered the M4 Max gate together. `c79-armed6` recorded 0 GPU errors and 0 sample failures during first-run UI. Final world acceptance awaits recovery of IOSurface and a repeat boot. |
-| Cycle 80 | `9e8e1276`, `2928d809` | Per-page guest-VA ownership index with an armable physical/section/share fault dump; format-aware rect-list fourth corner and a 2 KiB live glyph capture | `c80-world1` binary-identical to `902e6101`, consent crossed at f1800, 2,175 presents, `0` GPU faults, `0` failed samples, `0` refused submissions, `gpu_time slow=0`; the guest still faults at `+0x4e9b54a` | `0` | 13,998 / 13,998 encoded, 0 refused | `0` indexed | The GPU hang is gone. The crash is intermittent and now shows three corruption signatures (null object, garbage object, garbage `next`); the rect-list defect is fixed and proven, the live 14 bands are localised to the indexed text pipeline's projection reach. Lit-world gate open. |
+| Cycle 80 | `9e8e1276`, `2928d809`, `a90a49fc` | Per-page guest-VA ownership index with an armable physical/section/share fault dump; format-aware rect-list fourth corner and a 2 KiB live glyph capture | `c80-world1` binary-identical to `902e6101`, consent crossed at f1800, 2,175 presents, `0` GPU faults, `0` failed samples, `0` refused submissions, `gpu_time slow=0`; the guest still faults at `+0x4e9b54a` | `0` | 13,998 / 13,998 encoded, 0 refused | `0` indexed | The GPU hang is gone. The crash is intermittent and now shows three corruption signatures (null object, garbage object, garbage `next`); the rect-list defect is fixed and proven, the live 14 bands are localised to the indexed text pipeline's projection reach. Lit-world gate open. |
 
 ---
 
@@ -910,6 +910,21 @@ than fallen.
   record's memory is overwritten or reused after it was linked. The walk is a
   deferred-release queue over live COM objects. The ordering and lifetime audit
   is therefore the next instrument, not another mapping change.
+- **ADR-C80-4 — Hold guest backing until the completion page proves the
+  submission retired (`a90a49fc`).** Since ADR-017 the version-3 reply is
+  written after `commit`, not after GPU completion, but `retire_list_pins`
+  released a finished list's descriptor-table leases and resolved backing pins
+  as soon as the list was reset or released, on the stated assumption that the
+  reply is synchronous. It is not, so the guest could evict or recycle backing
+  while a committed command buffer still read it. A portable `RetainedPins` FIFO
+  now holds each batch behind the submitted sequence, drains only what a
+  contiguous completion value proves, releases already-covered batches at once
+  and clears on session loss. The Metal side drains and retires a fence's staged
+  objects and caller pins before publishing that fence's completion value, with a
+  debug assertion and a test that pins the order; guest-visible fence values and
+  event ordering are unchanged. The fix is a real defect in its own right but did
+  not remove the guest fault: `c80-world2` on `3a506dbc` still dies at
+  `+0x4e9b54a` with a null object pointer.
 
 #### Live measurements
 
@@ -920,8 +935,13 @@ than fallen.
 | `c80-attach` | `9e8e1276` | 300 s | 3,716 | f3000 | **3,045** | 0 | 0 | post-consent GPU address fault |
 | `c80-final` | `9e8e1276` | 300 s | 3,719 | f3600 | **2** | 0 | 0 | post-consent GPU hang |
 | `c80-world1` | `902e6101` | 540 s | 2,175 | f1800 | **0** | **0** | **0** | `+0x4e9b54a` after consent |
+| `c80-world2` | `3a506dbc` | 540 s | 1,835 | f1200 | **0** | **0** | **0** | `+0x4e9b54a` after consent |
 
-`c80-world1` is binary-identical to `902e6101`: `gpu_time buffers=3494
+Both 540 s boots are binary-identical to their merge. `c80-world2` (`3a506dbc`)
+recorded `gpu_time buffers=3860 total_ms=3319 max_ms=48 slow=0`,
+`gpu_fault_summary errors=0`, `pass_sample_failures=0`,
+`host_refused_submissions=0`, consent at frame 1200 and 1,835 presents before the
+same `+0x4e9b54a` with `rcx=0`. `c80-world1` is binary-identical to `902e6101`: `gpu_time buffers=3494
 total_ms=3223 max_ms=32 slow=0`, transport p50/p95/p99 = 0.006 / 2.328 / 4.128 ms,
 window p50/p95/p99 = 33.401 / 297.485 / 2,159.336 ms, `pass_sample_failures=0`,
 `host_refused_submissions=0`, `0` indexed-draw refusals. The framegraph sampled
@@ -952,11 +972,14 @@ change and `stretched_rows=0 bands=0` after it, while `c73_ui_streak_gpu` and
 
 #### Hardware observations and remaining gates
 
-The serialized matrix on `902e6101` passed 54 of 54 steps: both optimized
+The serialized matrix on `3a506dbc` passed 56 of 56 steps (54 of 54 on
+`902e6101` before the lifetime merge), including the two new lifetime targets
+`c80_lifetime_order_gpu` and `c80_lifetime_hold`: both optimized
 builds, 953 `victory-metal` library tests (11 ignored), 460 shader tests
 (5 ignored), 731 `victory-gpu` library tests (1 ignored), 89 `victory-hle`
 library tests, 28 Metal `*_gpu` targets including `c79_view_tracking_gpu`,
-`c79_compile_throughput_gpu` and `c80_glyph_streaks_gpu`, the mesh fault
+`c79_compile_throughput_gpu`, `c80_glyph_streaks_gpu` and
+`c80_lifetime_order_gpu`, the mesh fault
 attribution target, the two xmem ownership targets, 13 `victory-gpu` targets,
 both `--all-targets` checks and `git diff --check`. Every Metal target ran with
 `MTL_DEBUG_LAYER=1`, one at a time, inside the GPU lock.
@@ -972,6 +995,6 @@ both `--all-targets` checks and `git diff --check`. Every Metal target ran with
 - The live text bands need the indexed text pipeline's projection reach; the
   rect-list defect is fixed and proven separately.
 
-Evidence is under `.swarm/logs/c80-{regdump,writes,probe,attach,final,world1}/`,
+Evidence is under `.swarm/logs/c80-{regdump,writes,probe,attach,final,world1,world2}/`,
 `.swarm/logs/c80-validation-*`, `.swarm/logs/c80-glyph4-captures/` and
 `.swarm/reports/c80-kill-4e9b54a-and-world.md`.
