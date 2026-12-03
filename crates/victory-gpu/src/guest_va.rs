@@ -24,6 +24,20 @@
 //!   guest fault (see [`fault_dump`], reached through the runtime's
 //!   unhandled-exception filter) or for `VICTORY_GUEST_VA_PROBE=<hex>`.
 //!
+//! # Surviving the ring (C80)
+//!
+//! A boot drops order 200k records while [`MAX_RECORDS`] is 4096, so the ring
+//! alone almost never retains the history of the page a late fault lands on.
+//! Behind the same switch, [`Ledger`] therefore also keeps a per-page
+//! ownership index: every 4 KiB page a record covers gets the last
+//! [`PAGE_HISTORY`] transitions that touched it (op, owner, base, length,
+//! protection, sequence number and an optional physical-mapping identity).
+//! Ranges too large to expand page by page are kept whole in a bounded coarse
+//! list, and the index itself is bounded to [`MAX_PAGE_ENTRIES`] pages with
+//! oldest-first eviction. [`dump_lines`] answers from the index first, so the
+//! faulting page's last writer is named even after the ring has turned over.
+//! The whole structure is allocated only when the switch is on.
+//!
 //! Nothing here carries a title name, an asset path or a title string: only
 //! the static owner names this runtime passes and the integer ranges.
 //!
@@ -41,13 +55,25 @@
 //! guest_va_dump_history n=1 index=91 op=free base=0x1_0000_0000 len=0x400_0000 prot=0x4 owner=xmem.free
 //! ```
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Condvar, LazyLock, Mutex, Once, OnceLock};
 
 /// The ledger's record cap (the oldest record is dropped past it).
 pub const MAX_RECORDS: usize = 4096;
 /// Events printed for one address's page in a dump or probe answer.
 pub const MAX_HISTORY: usize = 32;
+/// The granularity of the per-page ownership index (the host's page).
+pub const INDEX_PAGE: usize = 4096;
+/// Transitions remembered per indexed page, newest replacing the oldest.
+pub const PAGE_HISTORY: usize = 4;
+/// Indexed pages before the oldest entry is evicted (bounded memory).
+pub const MAX_PAGE_ENTRIES: usize = 1 << 15;
+/// The largest record expanded into the per-page index; longer ones are kept
+/// whole in the coarse list (a multi-GiB reservation would otherwise fill the
+/// entire index with its own pages).
+pub const MAX_INDEX_PAGES: usize = 4096;
+/// Coarse ranges retained for pages the index does not hold.
+pub const MAX_COARSE: usize = 1024;
 /// Refuse to print a line longer than this; longer ones are shortened.
 pub const MAX_LINE: usize = 512;
 /// One answer line plus [`MAX_HISTORY`] event lines.
@@ -142,6 +168,95 @@ impl Record {
             self.protect,
             self.owner
         ))
+    }
+}
+
+/// One event as the per-page index retains it. It is [`Record`] plus an
+/// opaque identity for the physical allocation a mapping shows (0 for an
+/// ordinary virtual-address event), so two guest addresses backed by one
+/// section can be recognised as aliases.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Transition {
+    /// Monotonic event index, the same number [`Record::index`] carries.
+    pub index: u64,
+    pub op: Op,
+    pub base: usize,
+    pub len: usize,
+    pub protect: u32,
+    pub owner: &'static str,
+    /// Identity of the section a mapping shows; 0 when the event names no
+    /// physical backing. Equal values are the same physical bytes.
+    pub detail: u64,
+}
+
+impl Transition {
+    /// Whether `at` lies in this event's range. A zero-length event is
+    /// treated as one byte at its base, so a release still names its address.
+    pub const fn contains(&self, at: usize) -> bool {
+        let len = if self.len == 0 { 1 } else { self.len };
+        at >= self.base && at - self.base < len
+    }
+
+    /// The history line, one per transition.
+    pub fn line(&self) -> String {
+        shorten(&format!(
+            "guest_va_page_history index={} op={} base={:#x} len={:#x} prot={:#x} owner={} detail={:#x}",
+            self.index,
+            self.op.name(),
+            self.base,
+            self.len,
+            self.protect,
+            self.owner,
+            self.detail
+        ))
+    }
+}
+
+impl From<Record> for Transition {
+    fn from(record: Record) -> Self {
+        Transition {
+            index: record.index,
+            op: record.op,
+            base: record.base,
+            len: record.len,
+            protect: record.protect,
+            owner: record.owner,
+            detail: 0,
+        }
+    }
+}
+
+/// The last [`PAGE_HISTORY`] transitions of one 4 KiB page, oldest overwritten
+/// first.
+#[derive(Clone, Copy, Debug)]
+struct PageSlot {
+    transitions: [Option<Transition>; PAGE_HISTORY],
+    next: usize,
+}
+
+impl PageSlot {
+    fn new(transition: Transition) -> Self {
+        let mut slot = PageSlot {
+            transitions: [None; PAGE_HISTORY],
+            next: 0,
+        };
+        slot.push(transition);
+        slot
+    }
+
+    fn push(&mut self, transition: Transition) {
+        self.transitions[self.next] = Some(transition);
+        self.next = (self.next + 1) % PAGE_HISTORY;
+    }
+
+    /// Newest first, following the write cursor rather than array order (the
+    /// fourth write wraps to the front).
+    fn newest(&self) -> impl Iterator<Item = Transition> + '_ {
+        let next = self.next;
+        (0..PAGE_HISTORY).filter_map(move |back| {
+            let at = (next + PAGE_HISTORY - 1 - back) % PAGE_HISTORY;
+            self.transitions[at]
+        })
     }
 }
 
@@ -253,6 +368,16 @@ pub struct Ledger {
     bytes_mapped: u64,
     bytes_released: u64,
     drops: u64,
+    /// The per-page ownership index: 4 KiB page number -> last transitions.
+    pages: HashMap<usize, PageSlot>,
+    /// Page keys in creation order, for oldest-first eviction.
+    page_order: VecDeque<usize>,
+    /// Indexed pages evicted to keep [`MAX_PAGE_ENTRIES`].
+    page_evictions: u64,
+    /// Ranges too long to expand page by page, newest last.
+    coarse: VecDeque<Transition>,
+    /// Coarse ranges evicted at [`MAX_COARSE`].
+    coarse_drops: u64,
 }
 
 impl Default for Ledger {
@@ -277,6 +402,11 @@ impl Ledger {
             bytes_mapped: 0,
             bytes_released: 0,
             drops: 0,
+            pages: HashMap::new(),
+            page_order: VecDeque::new(),
+            page_evictions: 0,
+            coarse: VecDeque::new(),
+            coarse_drops: 0,
         }
     }
 
@@ -313,6 +443,22 @@ impl Ledger {
         protect: u32,
         owner: &'static str,
     ) -> Option<Record> {
+        self.record_detail_if(armed, op, base, len, protect, owner, 0)
+    }
+
+    /// [`Ledger::record_if`] with a physical-mapping identity: transitions of
+    /// the same `detail` name the same physical bytes, whatever guest address
+    /// they appear at.
+    pub fn record_detail_if(
+        &mut self,
+        armed: bool,
+        op: Op,
+        base: usize,
+        len: usize,
+        protect: u32,
+        owner: &'static str,
+        detail: u64,
+    ) -> Option<Record> {
         if !armed {
             return None;
         }
@@ -339,6 +485,17 @@ impl Ledger {
             protect,
             owner,
         };
+        // The per-page index is independent of the ring's cap: it is what
+        // answers after the ring has forgotten the page.
+        self.index_transition(Transition {
+            index,
+            op,
+            base,
+            len,
+            protect,
+            owner,
+            detail,
+        });
         if self.capacity == 0 {
             self.drops = self.drops.saturating_add(1);
             return Some(record);
@@ -362,6 +519,20 @@ impl Ledger {
         owner: &'static str,
     ) -> Record {
         self.record_if(true, op, base, len, protect, owner)
+            .expect("an armed ledger records")
+    }
+
+    /// [`Ledger::record`] with a physical-mapping identity.
+    pub fn record_detail(
+        &mut self,
+        op: Op,
+        base: usize,
+        len: usize,
+        protect: u32,
+        owner: &'static str,
+        detail: u64,
+    ) -> Record {
+        self.record_detail_if(true, op, base, len, protect, owner, detail)
             .expect("an armed ledger records")
     }
 
@@ -435,6 +606,137 @@ impl Ledger {
             .collect()
     }
 
+    /// Adds `transition` to the per-page index. Ranges longer than
+    /// [`MAX_INDEX_PAGES`] are kept whole in the bounded coarse list instead,
+    /// so a multi-GiB reservation can never evict every interesting page.
+    fn index_transition(&mut self, transition: Transition) {
+        let len = transition.len.max(1);
+        let first = transition.base / INDEX_PAGE;
+        let after = match transition.base.checked_add(len - 1) {
+            Some(last) => last / INDEX_PAGE,
+            None => usize::MAX / INDEX_PAGE,
+        };
+        let count = after.saturating_sub(first).saturating_add(1);
+        if count > MAX_INDEX_PAGES {
+            if self.coarse.len() == MAX_COARSE {
+                self.coarse.pop_front();
+                self.coarse_drops = self.coarse_drops.saturating_add(1);
+            }
+            self.coarse.push_back(transition);
+            return;
+        }
+        for page in first..=after {
+            if let Some(slot) = self.pages.get_mut(&page) {
+                slot.push(transition);
+                continue;
+            }
+            while self.pages.len() >= MAX_PAGE_ENTRIES {
+                let Some(evicted) = self.page_order.pop_front() else {
+                    break;
+                };
+                self.pages.remove(&evicted);
+                self.page_evictions = self.page_evictions.saturating_add(1);
+            }
+            self.pages.insert(page, PageSlot::new(transition));
+            self.page_order.push_back(page);
+        }
+    }
+
+    /// The newest transition of the page containing `at`, from the page index
+    /// first, then a retained coarse range, then the ring. `None` means no
+    /// retained event touched the page.
+    pub fn page_last(&self, at: usize) -> Option<Transition> {
+        let page = at / INDEX_PAGE;
+        let mut newest = self
+            .pages
+            .get(&page)
+            .and_then(|slot| slot.newest().next());
+        for coarse in self.coarse.iter().rev().filter(|t| t.contains(at)) {
+            if newest.is_none_or(|current| coarse.index > current.index) {
+                newest = Some(*coarse);
+            }
+            break;
+        }
+        if let Some(record) = self.records.iter().rev().find(|r| r.contains(at))
+            && newest.is_none_or(|current| record.index > current.index)
+        {
+            newest = Some((*record).into());
+        }
+        newest
+    }
+
+    /// The last transitions of the page containing `at`, newest first,
+    /// gathered from the page index, the coarse list and the ring and
+    /// deduplicated by sequence number.
+    pub fn page_history(&self, at: usize, limit: usize) -> Vec<Transition> {
+        let page = at / INDEX_PAGE;
+        let mut found: Vec<Transition> = Vec::new();
+        if let Some(slot) = self.pages.get(&page) {
+            found.extend(slot.newest());
+        }
+        found.extend(self.coarse.iter().rev().filter(|t| t.contains(at)).copied());
+        found.extend(
+            self.records
+                .iter()
+                .rev()
+                .filter(|r| r.contains(at))
+                .map(|r| Transition::from(*r)),
+        );
+        found.sort_by(|a, b| b.index.cmp(&a.index));
+        found.dedup_by_key(|transition| transition.index);
+        found.truncate(limit.min(MAX_HISTORY));
+        found
+    }
+
+    /// Every retained transition that names the same physical backing as
+    /// `detail` at an address other than the page containing `at`, newest
+    /// first and deduplicated by (base, length). This is the double-mapping
+    /// answer: the same section shown at two guest addresses.
+    pub fn aliases_of(&self, detail: u64, at: usize, limit: usize) -> Vec<Transition> {
+        if detail == 0 {
+            return Vec::new();
+        }
+        let mut found: Vec<Transition> = Vec::new();
+        for slot in self.pages.values() {
+            // Only the page's newest transition can still be the live owner of
+            // an address; older ones were replaced on the same page.
+            for transition in slot.newest().take(1) {
+                if transition.detail == detail && !transition.contains(at) {
+                    found.push(transition);
+                }
+            }
+        }
+        found.extend(
+            self.coarse
+                .iter()
+                .filter(|t| t.detail == detail && !t.contains(at))
+                .copied(),
+        );
+        found.sort_by(|a, b| b.index.cmp(&a.index));
+        let mut seen: Vec<(usize, usize)> = Vec::new();
+        found.retain(|transition| {
+            let key = (transition.base, transition.len);
+            if seen.contains(&key) {
+                return false;
+            }
+            seen.push(key);
+            true
+        });
+        found.truncate(limit.min(MAX_HISTORY));
+        found
+    }
+
+    /// How much of the per-page index is occupied: `(pages, evictions,
+    /// coarse ranges, coarse drops)`.
+    pub fn page_index_stats(&self) -> (usize, u64, usize, u64) {
+        (
+            self.pages.len(),
+            self.page_evictions,
+            self.coarse.len(),
+            self.coarse_drops,
+        )
+    }
+
     /// The summary line: totals stay exact past the cap, `retained` says how
     /// much of the history the ring still holds.
     pub fn summary_line(&self) -> String {
@@ -487,6 +789,61 @@ pub fn dump_lines(ledger: &Ledger, at: usize) -> Vec<String> {
             record.protect,
             record.owner
         )));
+    }
+    lines
+}
+
+/// Alias lines printed for one faulting page.
+pub const MAX_ALIAS_LINES: usize = 8;
+
+/// The per-page ownership block: the page's newest transition (index, op,
+/// owner, range, protection and physical identity), up to [`MAX_HISTORY`]
+/// retained transitions on that page, and every retained address showing the
+/// same physical backing. Answering from the index rather than the ring makes
+/// it survive the ring's turnover.
+pub fn page_dump_lines(ledger: &Ledger, at: usize) -> Vec<String> {
+    let page = at / INDEX_PAGE;
+    let last = ledger.page_last(at);
+    let (pages, evictions, coarse, coarse_drops) = ledger.page_index_stats();
+    let mut lines = Vec::with_capacity(2 + MAX_HISTORY + MAX_ALIAS_LINES);
+    lines.push(shorten(&format!(
+        "guest_va_page at={at:#x} page={:#x} entries={pages} evicted={evictions} \
+         coarse={coarse} coarse_dropped={coarse_drops} last={}",
+        page,
+        last.map_or_else(
+            || "none".to_string(),
+            |t| format!(
+                "#{} {} {} base={:#x} len={:#x} prot={:#x} detail={:#x}",
+                t.index,
+                t.op.name(),
+                t.owner,
+                t.base,
+                t.len,
+                t.protect,
+                t.detail
+            )
+        )
+    )));
+    for transition in ledger.page_history(at, MAX_HISTORY) {
+        lines.push(transition.line());
+    }
+    if let Some(last) = last {
+        for (n, transition) in ledger
+            .aliases_of(last.detail, at, MAX_ALIAS_LINES)
+            .into_iter()
+            .enumerate()
+        {
+            lines.push(shorten(&format!(
+                "guest_va_alias n={} index={} base={:#x} len={:#x} prot={:#x} owner={} detail={:#x}",
+                n + 1,
+                transition.index,
+                transition.base,
+                transition.len,
+                transition.protect,
+                transition.owner,
+                transition.detail
+            )));
+        }
     }
     lines
 }
@@ -666,18 +1023,40 @@ fn emit_batch(batch: Vec<Pending>) {
 /// `EMIT`. No thread takes `PENDING` while holding `LEDGER`, or `LEDGER` while
 /// holding `PENDING`, so there is no cycle.
 pub fn record(op: Op, base: usize, len: usize, protect: u32, owner: &'static str) {
-    record_when(enabled(), op, base, len, protect, owner);
+    record_when(enabled(), op, base, len, protect, owner, 0);
+}
+
+/// [`record`] for a mapping of physical bytes: `detail` is an identity that
+/// is equal exactly when two mappings show the same backing, so the dump can
+/// name a second guest address backed by the same section.
+pub fn record_detail(
+    op: Op,
+    base: usize,
+    len: usize,
+    protect: u32,
+    owner: &'static str,
+    detail: u64,
+) {
+    record_when(enabled(), op, base, len, protect, owner, detail);
 }
 
 /// [`record`] with an explicit arm switch (tests, and the disarmed fast path
 /// without reading the environment).
-fn record_when(armed: bool, op: Op, base: usize, len: usize, protect: u32, owner: &'static str) {
+fn record_when(
+    armed: bool,
+    op: Op,
+    base: usize,
+    len: usize,
+    protect: u32,
+    owner: &'static str,
+    detail: u64,
+) {
     if !armed {
         return;
     }
     let pending = {
         let mut ledger = ledger();
-        let Some(record) = ledger.record_if(true, op, base, len, protect, owner) else {
+        let Some(record) = ledger.record_detail_if(true, op, base, len, protect, owner, detail) else {
             return;
         };
         // The probe answer the synchronous emitter would have computed: taken
@@ -741,6 +1120,7 @@ pub fn probe_lines() -> Option<Vec<String>> {
     let at = probe_target()?;
     let ledger = ledger();
     let mut lines = dump_lines(&ledger, at);
+    lines.extend(page_dump_lines(&ledger, at));
     // The dump's first line says `guest_va_dump`; rename it to make the
     // on-demand answer greppable on its own.
     if let Some(first) = lines.first_mut() {
@@ -800,10 +1180,66 @@ pub fn fault_address(
     }
 }
 
+/// An auxiliary per-page dump installed by a component that keeps its own
+/// page table (the physical-page mapper). It is called with the faulting
+/// address after the VA ledger's block, so the same page's physical backing
+/// and aliases are named in the same report.
+pub type PageDump = fn(usize);
+
+static PAGE_DUMP: OnceLock<PageDump> = OnceLock::new();
+
+/// Installs [`PageDump`] once. Later calls are ignored.
+pub fn install_page_dump(dump: PageDump) {
+    let _ = PAGE_DUMP.set(dump);
+}
+
+/// The general-purpose registers a faulting x86-64 instruction may hold a
+/// mapped guest pointer in. Read from the exception's context record; nothing
+/// is dereferenced.
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn register_values(
+    pointers: &windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS,
+) -> Vec<(&'static str, usize)> {
+    // SAFETY: the system's context record for the exception being dispatched;
+    // every field is a plain integer.
+    let context = unsafe { pointers.ContextRecord.as_ref() };
+    let Some(c) = context else {
+        return Vec::new();
+    };
+    vec![
+        ("rax", c.Rax as usize),
+        ("rbx", c.Rbx as usize),
+        ("rcx", c.Rcx as usize),
+        ("rdx", c.Rdx as usize),
+        ("rsi", c.Rsi as usize),
+        ("rdi", c.Rdi as usize),
+        ("rbp", c.Rbp as usize),
+        ("rsp", c.Rsp as usize),
+        ("r8", c.R8 as usize),
+        ("r9", c.R9 as usize),
+        ("r10", c.R10 as usize),
+        ("r11", c.R11 as usize),
+        ("r12", c.R12 as usize),
+        ("r13", c.R13 as usize),
+        ("r14", c.R14 as usize),
+        ("r15", c.R15 as usize),
+        ("rip", c.Rip as usize),
+    ]
+}
+
+/// At most this many register-held pages get their own block, so a fault dump
+/// stays bounded even with every register mapped.
+pub const MAX_REGISTER_PAGES: usize = 6;
+
 /// The crash-time dump of the ledger filtered to the faulting address, for
 /// the runtime's unhandled-exception filter: the fault address is taken from
 /// the exception record (the read/write target of an access violation, else
 /// the faulting instruction), then the probe address if one is set.
+///
+/// The faulting *pointer* is usually a field read from an object or list node
+/// whose address is in a register, so the pages the registers point into are
+/// dumped too when the index still knows them. That is what names the owner
+/// of the record a bad pointer came out of, not just the unmapped target.
 ///
 /// Does nothing when the trace is off.
 #[cfg(windows)]
@@ -818,7 +1254,7 @@ pub fn fault_dump(info: *const std::ffi::c_void) {
     flush();
     // SAFETY: the filter is handed the system's exception pointers for the
     // exception being dispatched.
-    let (code, address, at) = unsafe {
+    let (code, address, at, registers) = unsafe {
         let pointers = &*info.cast::<EXCEPTION_POINTERS>();
         let Some(record) = pointers.ExceptionRecord.as_ref() else {
             return;
@@ -831,12 +1267,17 @@ pub fn fault_dump(info: *const std::ffi::c_void) {
             &record.ExceptionInformation,
             address,
         );
-        (code, address, at)
+        #[cfg(target_arch = "x86_64")]
+        let registers = register_values(pointers);
+        #[cfg(not(target_arch = "x86_64"))]
+        let registers: Vec<(&'static str, usize)> = Vec::new();
+        (code, address, at, registers)
     };
     let lines = {
         let ledger = ledger();
         let mut lines = vec![ledger.summary_line()];
         lines.extend(dump_lines(&ledger, at));
+        lines.extend(page_dump_lines(&ledger, at));
         lines
     };
     tracing::error!(
@@ -848,6 +1289,49 @@ pub fn fault_dump(info: *const std::ffi::c_void) {
     );
     for line in lines {
         tracing::error!(target: "victory_guest_va", "{}", line);
+    }
+    // The register-held pages: the object/list node the bad pointer was read
+    // from is usually one of these. Only a page the index still knows is
+    // dumped, and only a bounded number of them.
+    let mut register_pages: Vec<usize> = Vec::new();
+    let register_blocks: Vec<Vec<String>> = {
+        let ledger = ledger();
+        let mut seen: Vec<usize> = Vec::new();
+        let mut blocks = Vec::new();
+        for (name, value) in &registers {
+            if *value == 0 {
+                continue;
+            }
+            let page = value / INDEX_PAGE;
+            if page == at / INDEX_PAGE || seen.contains(&page) {
+                continue;
+            }
+            if ledger.page_last(*value).is_none() {
+                continue;
+            }
+            seen.push(page);
+            register_pages.push(page * INDEX_PAGE);
+            let mut block = vec![shorten(&format!(
+                "guest_va_register name={name} at={value:#x}"
+            ))];
+            block.extend(page_dump_lines(&ledger, *value));
+            blocks.push(block);
+            if blocks.len() == MAX_REGISTER_PAGES {
+                break;
+            }
+        }
+        blocks
+    };
+    for block in register_blocks {
+        for line in block {
+            tracing::error!(target: "victory_guest_va", "{}", line);
+        }
+    }
+    if let Some(page_dump) = PAGE_DUMP.get() {
+        page_dump(at);
+        for page in register_pages {
+            page_dump(page);
+        }
     }
     if probe_target().is_some_and(|probe| probe != at)
         && let Some(lines) = probe_lines()
@@ -1105,6 +1589,115 @@ mod tests {
         queue.push(pending(0));
         assert!(queue.items.is_empty());
         assert_eq!(queue.drops, 1);
+    }
+
+    #[test]
+    fn the_page_index_still_names_the_writer_after_the_ring_has_turned_over() {
+        let mut ledger = Ledger::with_capacity(2);
+        ledger.record(Op::Map, 0x4_0000, 0x2000, 4, "xmem.share");
+        ledger.record(Op::Unmap, 0x4_0000, 0x2000, 0, "xmem.pages");
+        // Enough unrelated traffic to evict both records from the ring.
+        for i in 0..64usize {
+            ledger.record(Op::Map, 0x1000_0000 + i * 0x1000, 0x1000, 4, "other");
+        }
+        assert!(ledger.history(0x4_0100, PAGE, MAX_HISTORY).is_empty());
+        let last = ledger.page_last(0x4_0100).expect("the page index kept it");
+        assert_eq!(last.op, Op::Unmap);
+        assert_eq!(last.owner, "xmem.pages");
+        assert_eq!(last.base, 0x4_0000);
+        assert_eq!(last.len, 0x2000);
+        let history = ledger.page_history(0x4_0100, MAX_HISTORY);
+        assert_eq!(history.len(), 2, "map then unmap, newest first: {history:?}");
+        assert_eq!(history[0].op, Op::Unmap);
+        assert_eq!(history[1].op, Op::Map);
+        assert_eq!(history[1].owner, "xmem.share");
+        assert!(history[0].index > history[1].index);
+    }
+
+    #[test]
+    fn a_page_keeps_only_its_last_transitions_newest_first() {
+        // A one-record ring cannot supply the older events, so only the page
+        // index's PAGE_HISTORY answers.
+        let mut ledger = Ledger::with_capacity(1);
+        for i in 0..6u64 {
+            ledger.record(Op::Map, 0x80_0000, 0x1000, 4, "cycle");
+            let _ = i;
+        }
+        let history = ledger.page_history(0x80_0000, MAX_HISTORY);
+        assert_eq!(history.len(), PAGE_HISTORY);
+        let indices: Vec<u64> = history.iter().map(|t| t.index).collect();
+        let mut descending = indices.clone();
+        descending.sort_by(|a, b| b.cmp(a));
+        assert_eq!(indices, descending, "newest first");
+        assert_eq!(indices, vec![5, 4, 3, 2]);
+    }
+
+    #[test]
+    fn a_range_too_large_to_expand_is_kept_coarse_and_answers_pages_inside_it() {
+        let mut ledger = Ledger::with_capacity(4);
+        let base = 0xed8_0000;
+        let len = 0xae00_0000;
+        ledger.record(Op::Reserve, base, len, 0, "xmem.alloc");
+        let (pages, evictions, coarse, _) = ledger.page_index_stats();
+        assert_eq!(pages, 0, "a multi-GiB range must not fill the page index");
+        assert_eq!(evictions, 0);
+        assert_eq!(coarse, 1);
+        let last = ledger.page_last(0x0f51_ffe8).expect("inside the coarse range");
+        assert_eq!(last.op, Op::Reserve);
+        assert_eq!(last.base, base);
+        assert_eq!(last.len, len);
+    }
+
+    #[test]
+    fn an_alias_detail_names_the_second_guest_address_showing_one_backing() {
+        let mut ledger = small_ledger();
+        ledger.record_detail(Op::Map, 0x10_0000, 0x1_0000, 4, "xmem.pages", 0xabc);
+        ledger.record_detail(Op::Map, 0x50_0000, 0x1_0000, 4, "xmem.alias", 0xabc);
+        ledger.record_detail(Op::Map, 0x90_0000, 0x1_0000, 4, "unrelated", 0xdef);
+        let aliases = ledger.aliases_of(0xabc, 0x10_0100, MAX_ALIAS_LINES);
+        assert_eq!(aliases.len(), 1, "{aliases:?}");
+        assert_eq!(aliases[0].base, 0x50_0000);
+        assert_eq!(aliases[0].owner, "xmem.alias");
+        assert!(ledger.aliases_of(0, 0x10_0100, MAX_ALIAS_LINES).is_empty());
+    }
+
+    #[test]
+    fn the_page_index_is_bound_and_evicts_oldest_first() {
+        let mut ledger = Ledger::with_capacity(4);
+        for i in 0..MAX_PAGE_ENTRIES + 8 {
+            ledger.record(Op::Map, i * INDEX_PAGE, INDEX_PAGE, 4, "many");
+        }
+        let (pages, evictions, _, _) = ledger.page_index_stats();
+        assert_eq!(pages, MAX_PAGE_ENTRIES);
+        assert_eq!(evictions, 8);
+        // The newest pages are still answered; the first eight are gone from
+        // the index (and from the tiny ring).
+        assert!(ledger.page_last(7 * INDEX_PAGE).is_none());
+        assert!(ledger.page_last((MAX_PAGE_ENTRIES + 7) * INDEX_PAGE).is_some());
+    }
+
+    #[test]
+    fn a_disarmed_record_allocates_no_page_index() {
+        let mut ledger = Ledger::default();
+        assert!(
+            ledger
+                .record_detail_if(false, Op::Map, 0x4000, 0x1000, 4, "test", 0x1)
+                .is_none()
+        );
+        assert_eq!(ledger.page_index_stats(), (0, 0, 0, 0));
+        assert!(ledger.page_last(0x4000).is_none());
+    }
+
+    #[test]
+    fn the_page_block_has_a_fixed_greppable_shape() {
+        let mut ledger = small_ledger();
+        ledger.record_detail(Op::Map, 0x4000, 0x2000, 4, "xmem.pages", 0x77);
+        let lines = page_dump_lines(&ledger, 0x4100);
+        assert!(lines[0].starts_with("guest_va_page at=0x4100 page=0x4 "));
+        assert!(lines[0].contains("last=#0 map xmem.pages"));
+        assert!(lines[0].contains("detail=0x77"));
+        assert!(lines[1].starts_with("guest_va_page_history index=0 op=map"));
+        assert!(lines.iter().all(|line| line.len() <= MAX_LINE));
     }
 
     #[test]

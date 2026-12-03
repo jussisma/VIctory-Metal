@@ -1256,12 +1256,15 @@ pub(crate) fn back_committed_region(at: usize, size: usize) -> CommittedBacking 
         return restore_or_lost(at, map_size);
     }
     // C70: the title's committed range is a view of the share file again.
-    victory_gpu::guest_va::record(
+    // C80: `detail` is the section identity, so a fault dump can name another
+    // guest address backed by the same physical bytes.
+    victory_gpu::guest_va::record_detail(
         victory_gpu::guest_va::Op::Map,
         at,
         map_size,
         PAGE_READWRITE,
         "xmem.share",
+        Arc::as_ptr(&section) as u64,
     );
     // The bytes at these addresses are new (a zeroed commit): pages the GPU
     // side guarded for the old contents are stale.
