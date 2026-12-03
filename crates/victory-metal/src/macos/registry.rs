@@ -4381,6 +4381,10 @@ pub struct PipelineEntry {
     /// `None` for a colour pipeline and for a depth-only state that declares no
     /// colour format.
     colour_pass: Option<Arc<ColourPassPipeline>>,
+    /// Variants of a colour pipeline compiled for a pass whose attachment
+    /// formats differ from the declared ones only within a shader output class
+    /// (Cycle 76). `None` for compute and pixel-less pipelines.
+    formats: Option<Arc<FormatVariants>>,
     state: PipelineState,
     raw_state: Vec<u8>,
     reuse_count: u64,
@@ -4500,6 +4504,27 @@ impl PipelineEntry {
             .ok()?;
             ObjcObject::from_retained(raw)
         }).as_ref().map(ObjcObject::as_raw)
+    }
+
+    /// Raw state of this colour pipeline compiled for `pass_formats`, the
+    /// pass's actual colour attachment formats (Metal pixel-format numbers).
+    ///
+    /// D3D12 hardware stores what the render target's own format says and
+    /// converts the shader's export to it; Metal instead requires the pipeline
+    /// to name the attachment formats exactly. A variant is built only when
+    /// every attachment keeps its shader output class (float, unsigned or
+    /// signed integer) and both formats are colour-renderable, so the variant
+    /// is the same program writing the same values through the conversion the
+    /// pass's texture defines. Anything else returns `None` and the pair keeps
+    /// its named refusal.
+    pub(crate) fn colour_formats_raw(
+        &self,
+        device: objc::Id,
+        declared: &[u32],
+        pass_formats: &[u32],
+    ) -> Option<objc::Id> {
+        let variants = self.formats.as_ref()?;
+        variants.get(device, declared, pass_formats)
     }
 
     /// Raw `MTLComputePipelineState`/`MTLRenderPipelineState` handle.
@@ -4731,12 +4756,13 @@ impl PipelineRegistry {
         compute_threadgroup: Option<[u32; 3]>,
     ) -> Option<PipelineId> {
         let representative = self.canonical_entries.get(canonical)?.clone();
-        let (object, depth_only, colour_pass, raster_sample_count, state_matches) = {
+        let (object, depth_only, colour_pass, formats, raster_sample_count, state_matches) = {
             let entry = self.pipelines.get(&representative)?;
             (
                 entry.object.clone(),
                 entry.depth_only.clone(),
                 entry.colour_pass.clone(),
+                entry.formats.clone(),
                 entry.raster_sample_count,
                 entry.raw_state == state,
             )
@@ -4756,6 +4782,7 @@ impl PipelineRegistry {
                 object,
                 depth_only,
                 colour_pass,
+                formats,
                 state: parsed,
                 raw_state: state.to_vec(),
                 reuse_count: 0,
@@ -4808,9 +4835,10 @@ impl PipelineRegistry {
         // The single-metallib path is a whole compile too: one admission for
         // the library load, the function lookups and the creation.
         let _compile = admit_compile(stage.as_str())?;
-        let (object, depth_only, colour_pass, raster_sample_count) = match stage {
+        let (object, depth_only, colour_pass, formats, raster_sample_count) = match stage {
             PipelineStage::Compute => (
                 create_compute_pso(self.device.as_raw(), canonical, metallib, entry)?,
+                None,
                 None,
                 None,
                 0,
@@ -4827,6 +4855,7 @@ impl PipelineRegistry {
                     built.object,
                     built.depth_only,
                     built.colour_pass,
+                    built.formats,
                     built.raster_sample_count,
                 )
             }
@@ -4837,6 +4866,7 @@ impl PipelineRegistry {
                     built.object,
                     built.depth_only,
                     built.colour_pass,
+                    built.formats,
                     built.raster_sample_count,
                 )
             }
@@ -4849,6 +4879,7 @@ impl PipelineRegistry {
             object,
             depth_only,
             colour_pass,
+            formats,
             parsed_state,
             state,
             compute_threadgroup,
@@ -4866,6 +4897,7 @@ impl PipelineRegistry {
         object: ObjcObject,
         depth_only: Option<Arc<DepthOnlyPipeline>>,
         colour_pass: Option<Arc<ColourPassPipeline>>,
+        formats: Option<Arc<FormatVariants>>,
         parsed_state: PipelineState,
         state: &[u8],
         compute_threadgroup: Option<[u32; 3]>,
@@ -4879,6 +4911,7 @@ impl PipelineRegistry {
             object: Arc::new(object),
             depth_only,
             colour_pass,
+            formats,
             state: parsed_state,
             raw_state: state.to_vec(),
             reuse_count: 0,
@@ -5179,13 +5212,14 @@ impl StagedPipelineLayout {
         // One admission before the first metallib byte is read: the library
         // load, the function lookups and the creation are one compiler unit.
         let _compile = admit_compile(self.stage.as_str())?;
-        let (object, depth_only, colour_pass, raster_sample_count) = match self.stage {
+        let (object, depth_only, colour_pass, formats, raster_sample_count) = match self.stage {
             PipelineStage::Graphics => {
                 let built = create_graphics_pso_stages(device, canonical, stages, &self.parsed)?;
                 (
                     built.object,
                     built.depth_only,
                     built.colour_pass,
+                    built.formats,
                     built.raster_sample_count,
                 )
             }
@@ -5195,11 +5229,12 @@ impl StagedPipelineLayout {
                     built.object,
                     built.depth_only,
                     built.colour_pass,
+                    built.formats,
                     built.raster_sample_count,
                 )
             }
             PipelineStage::Compute => {
-                (create_compute_pso_stages(device, canonical, stages)?, None, None, 0)
+                (create_compute_pso_stages(device, canonical, stages)?, None, None, None, 0)
             }
         };
         Ok(PipelineEntry {
@@ -5210,6 +5245,7 @@ impl StagedPipelineLayout {
             object: Arc::new(object),
             depth_only,
             colour_pass,
+            formats,
             state: self.parsed,
             raw_state: state.to_vec(),
             reuse_count: 0,
@@ -5454,8 +5490,169 @@ struct CreatedPipeline {
     object: ObjcObject,
     depth_only: Option<Arc<DepthOnlyPipeline>>,
     colour_pass: Option<Arc<ColourPassPipeline>>,
+    formats: Option<Arc<FormatVariants>>,
     raster_sample_count: u32,
 }
+
+/// A colour pipeline's descriptor template and the variants compiled from it
+/// for the attachment formats a pass actually binds (Cycle 76).
+///
+/// The template is a shallow `copy` of the creation descriptor taken before any
+/// other variant edits it: it shares the creation's `MTLFunction`s and only
+/// differs in the attachment pixel formats each variant sets.
+pub(crate) struct FormatVariants {
+    template: Mutex<ObjcObject>,
+    kind: binary_archive::Kind,
+    key: binary_archive::Key,
+    built: Mutex<HashMap<Vec<u32>, Option<ObjcObject>>>,
+}
+
+/// Bounded number of distinct format variants one pipeline may hold.
+const MAX_FORMAT_VARIANTS: usize = 8;
+
+impl FormatVariants {
+    fn new(
+        descriptor: &ObjcObject,
+        state: &PipelineState,
+        kind: binary_archive::Kind,
+        key: binary_archive::Key,
+    ) -> Option<Arc<Self>> {
+        if state.fragment_entry.as_deref().is_none_or(str::is_empty)
+            || state.color_formats.is_empty()
+        {
+            return None;
+        }
+        // SAFETY: `copy` on a live descriptor returns a +1 retained copy.
+        let copy = unsafe { objc::msg_send_id_0(descriptor.as_raw(), objc::sel(c"copy")) };
+        let template = ObjcObject::from_retained(copy)?;
+        Some(Arc::new(Self {
+            template: Mutex::new(template),
+            kind,
+            key,
+            built: Mutex::new(HashMap::new()),
+        }))
+    }
+
+    fn get(&self, device: objc::Id, declared: &[u32], pass: &[u32]) -> Option<objc::Id> {
+        if !format_variant_admissible(declared, pass) {
+            return None;
+        }
+        let mut built = self.built.lock().unwrap_or_else(|poison| poison.into_inner());
+        if let Some(found) = built.get(pass) {
+            return found.as_ref().map(ObjcObject::as_raw);
+        }
+        if built.len() >= MAX_FORMAT_VARIANTS {
+            return None;
+        }
+        let made = self.compile(device, pass);
+        if made.is_some() {
+            FORMAT_VARIANTS_BUILT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        } else {
+            FORMAT_VARIANTS_FAILED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        let raw = made.as_ref().map(ObjcObject::as_raw);
+        built.insert(pass.to_vec(), made);
+        raw
+    }
+
+    fn compile(&self, device: objc::Id, pass: &[u32]) -> Option<ObjcObject> {
+        let _pool = AutoreleasePool::new();
+        let _compile = admit_compile("colour-format variant").ok()?;
+        let template = self.template.lock().unwrap_or_else(|poison| poison.into_inner());
+        // SAFETY: a +1 copy of a live descriptor; the template stays unedited.
+        let copy = unsafe { objc::msg_send_id_0(template.as_raw(), objc::sel(c"copy")) };
+        drop(template);
+        let descriptor = ObjcObject::from_retained(copy)?;
+        let attachments = unsafe {
+            objc::msg_send_id_0(descriptor.as_raw(), objc::sel(c"colorAttachments"))
+        };
+        if attachments.is_null() {
+            return None;
+        }
+        for (index, &format) in pass.iter().enumerate() {
+            let attachment = unsafe {
+                objc::msg_send_id_usize(
+                    attachments,
+                    objc::sel(c"objectAtIndexedSubscript:"),
+                    index,
+                )
+            };
+            if attachment.is_null() {
+                return None;
+            }
+            unsafe {
+                objc::msg_send_void_usize(
+                    attachment,
+                    objc::sel(c"setPixelFormat:"),
+                    format as usize,
+                );
+            }
+        }
+        let mut error = objc::empty_id();
+        let raw = admitted(
+            binary_archive::compile(device, descriptor.as_raw(), self.kind, self.key, &mut error),
+            "colour-format variant",
+        )
+        .ok()?;
+        ObjcObject::from_retained(raw)
+    }
+}
+
+/// Colour-format variants compiled, and variants Metal refused.
+static FORMAT_VARIANTS_BUILT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static FORMAT_VARIANTS_FAILED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// `(built, failed)` colour-format variants so far.
+pub fn format_variant_counts() -> (u64, u64) {
+    (
+        FORMAT_VARIANTS_BUILT.load(std::sync::atomic::Ordering::Relaxed),
+        FORMAT_VARIANTS_FAILED.load(std::sync::atomic::Ordering::Relaxed),
+    )
+}
+
+/// The fragment output class a Metal colour format accepts.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum OutputClass {
+    Float,
+    Unsigned,
+    Signed,
+}
+
+/// The output class of a colour-renderable Metal pixel format, or `None` for a
+/// format that is not an ordinary colour render target here (compressed,
+/// depth/stencil, shared-exponent, YUV, sRGB-only aliases or unknown).
+fn colour_output_class(format: u32) -> Option<OutputClass> {
+    match format {
+        // Unsigned integer colour formats.
+        13 | 23 | 33 | 53 | 63 | 73 | 91 | 103 | 113 | 123 => Some(OutputClass::Unsigned),
+        // Signed integer colour formats.
+        14 | 24 | 34 | 54 | 64 | 74 | 104 | 114 | 124 => Some(OutputClass::Signed),
+        // Normalised and floating-point colour formats, including the packed
+        // 16-bit ones Apple GPUs render to.
+        10 | 11 | 12 | 20 | 22 | 25 | 30 | 31 | 32 | 40 | 41 | 42 | 43 | 55 | 60 | 62 | 65
+        | 70 | 71 | 72 | 80 | 81 | 90 | 92 | 94 | 105 | 110 | 112 | 115 | 125 => {
+            Some(OutputClass::Float)
+        }
+        _ => None,
+    }
+}
+
+/// Whether a pipeline declaring `declared` may be served for a pass binding
+/// `pass` through a colour-format variant: same attachment count, at least one
+/// difference, and every attachment keeps its output class.
+pub(crate) fn format_variant_admissible(declared: &[u32], pass: &[u32]) -> bool {
+    declared.len() == pass.len()
+        && declared != pass
+        && declared.iter().zip(pass).all(|(&from, &to)| {
+            from == to
+                || matches!(
+                    (colour_output_class(from), colour_output_class(to)),
+                    (Some(a), Some(b)) if a == b
+                )
+        })
+}
+
 
 /// A pixel-less PSO's variant for a pass that binds colour attachments.
 ///
@@ -5797,6 +5994,8 @@ fn build_graphics_pso(
     // a state with no fragment stage is depth-only by construction and needs a
     // variant that declares the pass's colour slots without writing them.
     let fragment_missing = state.fragment_entry.as_deref().is_none_or(str::is_empty);
+    // Taken before either variant edits the descriptor.
+    let formats = FormatVariants::new(&descriptor, state, kind, binary_archive::Key::new(key, 6));
     let (depth_only, colour_pass) = if fragment_missing {
         (
             None,
@@ -5823,6 +6022,7 @@ fn build_graphics_pso(
         object,
         depth_only,
         colour_pass,
+        formats,
         raster_sample_count,
     })
 }
@@ -6263,6 +6463,9 @@ fn build_mesh_pso(
     if state.object_entry.as_deref().is_some() {
         check_draw_within_declared(&object, "object", object_threads)?;
     }
+    let formats = FormatVariants::new(
+        &descriptor, state, binary_archive::Kind::Mesh, binary_archive::Key::new(key, 6),
+    );
     let depth_only = depth_only_pipeline(
         descriptor, state, binary_archive::Kind::Mesh, binary_archive::Key::new(key, 1),
     );
@@ -6270,6 +6473,7 @@ fn build_mesh_pso(
         object,
         depth_only,
         colour_pass: None,
+        formats,
         raster_sample_count,
     })
 }

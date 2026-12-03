@@ -18316,6 +18316,45 @@ fn depth_format_number(format: Option<PixelFormat>) -> u32 {
 /// descriptor ([`crate::macos::registry::PipelineEntry::raster_sample_count`]).
 const LEGACY_RASTER_SAMPLE_COUNT: u32 = 1;
 
+/// Serves a colour pipeline through its colour-format variant when the pass's
+/// colour attachments differ from the declared formats only within a shader
+/// output class (Cycle 76).
+///
+/// `c76-armed1` refused one G-buffer pass every world frame: the pipeline
+/// declared `[r32float, rgba8unorm, r8uint]`, the pass bound
+/// `[r32float, abgr4unorm, r8uint]`, and the refusal failed the whole
+/// submission. On D3D12 hardware the render target's format decides how the
+/// exported float is stored; the variant expresses exactly that. When the
+/// sample count or depth format also differ, or a class changes, nothing is
+/// built and `check_pipeline_pass` keeps its exact refusal.
+#[allow(clippy::too_many_arguments)]
+fn colour_format_variant(
+    entry: &crate::macos::registry::PipelineEntry,
+    device: objc::Id,
+    pipeline_id: u64,
+    samples_match: bool,
+    depth_matches: bool,
+    pipeline_colors: &mut Vec<u32>,
+    pass_colors: &[u32],
+) -> Option<objc::Id> {
+    if !samples_match
+        || !depth_matches
+        || !crate::macos::registry::format_variant_admissible(pipeline_colors, pass_colors)
+    {
+        return None;
+    }
+    let raw = entry.colour_formats_raw(device, pipeline_colors, pass_colors)?;
+    static NOTED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if NOTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+        eprintln!(
+            "victory-metal-host: colour_format_variant pipeline={pipeline_id} declared={pipeline_colors:?} pass={pass_colors:?}"
+        );
+    }
+    pipeline_colors.clear();
+    pipeline_colors.extend_from_slice(pass_colors);
+    Some(raw)
+}
+
 /// Records and validates one pipeline selection against its pass.
 ///
 /// `pipeline_colors` and `pass_colors` are stable `MTLPixelFormat` numbers, in
@@ -18568,6 +18607,20 @@ fn build_render_ops(
                                 .map(|format| format.mtl_pixel_format() as u32),
                         );
                     }
+                    let format_variant = if depth_only.is_none() && colour_pass.is_none() {
+                        colour_format_variant(
+                            entry,
+                            transport.device_raw(),
+                            pipeline.pipeline_id,
+                            entry.raster_sample_count() == pass_sample_count,
+                            declared.depth_format.map_or(0, |format| format.mtl_pixel_format() as u32)
+                                == pass_depth_number,
+                            &mut pipeline_color_numbers,
+                            &pass_color_numbers,
+                        )
+                    } else {
+                        None
+                    };
                     check_pipeline_pass(
                         pipeline.pipeline_id,
                         entry.raster_sample_count(),
@@ -18608,6 +18661,7 @@ fn build_render_ops(
                     }
                     state_raw = depth_only
                         .or(colour_pass)
+                        .or(format_variant)
                         .unwrap_or_else(|| entry.raw());
                     // A dynamic slot's stride is proved against the streams
                     // each draw binds, so that layout is retained even when the
@@ -18805,6 +18859,20 @@ fn build_render_ops(
                                 .map(|format| format.mtl_pixel_format() as u32),
                         );
                     }
+                    let format_variant = if depth_only.is_none() && colour_pass.is_none() {
+                        colour_format_variant(
+                            entry,
+                            transport.device_raw(),
+                            pipeline.pipeline_id,
+                            entry.raster_sample_count() == pass_sample_count,
+                            declared.depth_format.map_or(0, |format| format.mtl_pixel_format() as u32)
+                                == pass_depth_number,
+                            &mut pipeline_color_numbers,
+                            &pass_color_numbers,
+                        )
+                    } else {
+                        None
+                    };
                     check_pipeline_pass(
                         pipeline.pipeline_id,
                         entry.raster_sample_count(),
@@ -18845,6 +18913,7 @@ fn build_render_ops(
                     }
                     state_raw = depth_only
                         .or(colour_pass)
+                        .or(format_variant)
                         .unwrap_or_else(|| entry.raw());
                     // A dynamic slot's stride is proved against the streams
                     // each draw binds, so that layout is retained even when the
@@ -18993,6 +19062,20 @@ fn build_render_ops(
                                 .map(|format| format.mtl_pixel_format() as u32),
                         );
                     }
+                    let format_variant = if depth_only.is_none() {
+                        colour_format_variant(
+                            entry,
+                            transport.device_raw(),
+                            pipeline.pipeline_id,
+                            entry.raster_sample_count() == pass_sample_count,
+                            declared.depth_format.map_or(0, |format| format.mtl_pixel_format() as u32)
+                                == pass_depth_number,
+                            &mut pipeline_color_numbers,
+                            &pass_color_numbers,
+                        )
+                    } else {
+                        None
+                    };
                     check_pipeline_pass(
                         pipeline.pipeline_id,
                         entry.raster_sample_count(),
@@ -19014,7 +19097,7 @@ fn build_render_ops(
                     }
                     check_blend_state(current_blend.as_ref(), PipelineBlend::ContentHashed)?;
                     selected_blend = Some(None);
-                    state_raw = depth_only.unwrap_or_else(|| entry.raw());
+                    state_raw = depth_only.or(format_variant).unwrap_or_else(|| entry.raw());
                     // A dynamic slot's stride is proved against the streams
                     // each draw binds, so that layout is retained even when the
                     // probe is off. A fixed layout needs nothing here: its

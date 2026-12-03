@@ -14,9 +14,11 @@
 //!
 //! 1. The exact three-attachment shape with the declared formats renders each
 //!    attachment with its exact expected bytes.
-//! 2. The same pipeline against a `B4G4R4A4_UNORM` slot 1 stays a **named**
-//!    refusal (`pipeline/pass color-format-mismatch`): the host never
-//!    fabricates a matching attachment.
+//! 2. The same pipeline against a slot 1 whose output class differs (an
+//!    unsigned-integer target for a float output) stays a **named** refusal
+//!    (`pipeline/pass color-format-mismatch`). Cycle 76 serves the packed
+//!    `B4G4R4A4_UNORM` slot through a colour-format variant instead
+//!    (`c76_format_variant_gpu`).
 //! 3. A block-compressed (BC1 sRGB, raw `MTLPixelFormat` 131) attachment stays
 //!    the named `render pass attachment texture format is not renderable`
 //!    refusal, with the deciding handle printed.
@@ -442,7 +444,7 @@ fn the_three_attachment_gbuffer_renders_exact_bytes() {
 }
 
 #[test]
-fn the_live_pair_shape_is_refused_by_name() {
+fn a_class_changing_slot_is_refused_by_name() {
     let dir = TempDir::new("c74-packed");
     let Some(library) = compile_metallib(dir.path(), "c74_packed", GBUFFER_MSL) else {
         eprintln!("PARTIAL: Apple Metal toolchain not found; the control did not run");
@@ -451,8 +453,10 @@ fn the_live_pair_shape_is_refused_by_name() {
     let transport = open_transport();
     let mut allocations = HashMap::new();
     let _target0 = target(&transport, TARGET_0, PixelFormat::R32Float, &mut allocations);
-    // The live pair's slot 1 resolved to raw MTL 42 (B4G4R4A4 / ABGR4).
-    let _target1 = target(&transport, TARGET_PACKED, PixelFormat::Abgr4Unorm, &mut allocations);
+    // Cycle 76 serves the live pair (slot 1 = raw MTL 42, ABGR4) through a
+    // colour-format variant (`c76_format_variant_gpu`). A slot whose shader
+    // output class changes (float to unsigned) must still refuse by name.
+    let _target1 = target(&transport, TARGET_PACKED, PixelFormat::R8Uint, &mut allocations);
     let _target2 = target(&transport, TARGET_2, PixelFormat::R8Uint, &mut allocations);
 
     let mut vertices = HostPage::new(PAGE_BYTES);
@@ -486,15 +490,15 @@ fn the_live_pair_shape_is_refused_by_name() {
             ),
             &allocations,
         )
-        .expect_err("a packed slot 1 cannot serve an RGBA8 pipeline and must refuse");
+        .expect_err("an unsigned slot 1 cannot serve a float RGBA8 output and must refuse");
     let text = error.to_string();
     assert!(
         text.contains("pipeline/pass color-format-mismatch"),
         "the live pair keeps its named reason, got: {text}"
     );
     eprintln!(
-        "c74pass verdict: case=live-pair outcome=refused-by-name reason={text} \
-         pipeline_colors=[55,70,13] pass_colors=[55,42,13]"
+        "c74pass verdict: case=class-change outcome=refused-by-name reason={text} \
+         pipeline_colors=[55,70,13] pass_colors=[55,13,13]"
     );
 }
 
