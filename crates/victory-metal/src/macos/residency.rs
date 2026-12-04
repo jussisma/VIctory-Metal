@@ -299,11 +299,24 @@ impl ResidencySet {
             .allocations
             .extract_if(.., |entry| entry.len == 0 && !live.contains(&entry.object.as_raw()))
             .collect();
-        for entry in &removed {
+        self.remove_allocations(&removed);
+    }
+
+    /// Retires a no-copy buffer after its last submission completes, before
+    /// the caller is allowed to unmap the backing store.
+    pub(crate) fn remove_buffer(&mut self, buffer: objc::Id) {
+        if let Some(index) = self.allocations.iter().position(|entry| entry.object.as_raw() == buffer) {
+            let removed = self.allocations.remove(index);
+            self.remove_allocations(std::slice::from_ref(&removed));
+        }
+    }
+
+    fn remove_allocations(&mut self, removed: &[ResidencyAllocation]) {
+        for entry in removed {
             self.allocation_addresses.remove(&(entry.object.as_raw() as usize));
         }
         if let Some(set) = self.native.as_ref() {
-            for entry in &removed {
+            for entry in removed {
                 unsafe {
                     objc::msg_send_void_1(
                         set.as_raw(),

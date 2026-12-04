@@ -24,6 +24,7 @@
 //! later step, so the bitmap is not yet cleared or read back here.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use crate::abi::VmBufferId;
 use crate::macos::device::RegisteredBuffer;
@@ -44,21 +45,17 @@ pub struct TitleRange {
     pub length: u64,
 }
 
-/// The zero buffer a miss reads. A miss's in-buffer offset is the address's
-/// low dword (block 0's start is 0), so the buffer covers the full 32-bit
-/// range when the device allows it; a smaller allocation leaves high miss
-/// addresses uncovered, never a guessed page.
-const NULL_BYTES: usize = 1 << 32;
-
-/// Smallest null buffer the host accepts before it treats title memory as
-/// unsupported (a miss at a higher address would fault).
-const MIN_NULL_BYTES: usize = 1 << 20;
+/// A null descriptor can receive any 32-bit byte offset. Leave room for
+/// a wide load or store starting at the end of that offset range.
+const NULL_BYTES: usize = (1 << 32) + crate::title_map::PAGE_BYTES as usize;
 
 /// Built table, heap and null buffers, plus the map they were built from.
 pub(crate) struct TitleMemory {
     generation: u32,
     ranges: Vec<TitleRange>,
     built: Option<Built>,
+    empty: Option<Built>,
+    null: Option<Arc<NullBuffers>>,
     /// Accepted map applications that changed the range set (ADR-058).
     updates: u64,
     /// Built tables dropped because the map or an allocation changed.
@@ -93,12 +90,17 @@ pub struct Stats {
     pub heap_pairs: u64,
 }
 
+struct NullBuffers {
+    read: ObjcObject,
+    write: ObjcObject,
+}
+
 struct Built {
     table: ObjcObject,
     bitmap: ObjcObject,
     heap: ObjcObject,
-    null: ObjcObject,
-    /// Buffers the table and heap name, retained until the next rebuild.
+    null: Arc<NullBuffers>,
+    /// Buffers named by this immutable page table and heap pair array.
     allocations: Vec<ObjcObject>,
     table_bytes: u64,
     bitmap_bytes: u64,
@@ -120,6 +122,9 @@ pub(crate) struct Binding {
     /// Every resource the argument buffers reference (table, bitmap, heap,
     /// null and the allocations), for `useResource:`/residency.
     pub resources: Vec<Id>,
+    pub pages: u64,
+    pub shares: usize,
+    pub live: bool,
 }
 
 impl TitleMemory {
@@ -129,6 +134,8 @@ impl TitleMemory {
             generation: 0,
             ranges: Vec::new(),
             built: None,
+            empty: None,
+            null: None,
             updates: 0,
             invalidations: 0,
             bindings: 0,
@@ -152,17 +159,26 @@ impl TitleMemory {
         if generation == self.generation && ranges == self.ranges {
             return;
         }
-        if self.built.is_some() {
+        self.invalidate();
+        self.generation = generation;
+        self.ranges = ranges;
+        self.updates = self.updates.saturating_add(1);
+        crate::macos::memory_space_bind::note_map_application(self.ranges.len() as u64);
+    }
+
+    pub fn invalidate_buffer(&mut self, id: VmBufferId) {
+        if self.ranges.iter().any(|range| range.buffer == id) {
+            self.invalidate();
+        }
+    }
+
+    fn invalidate(&mut self) {
+        if self.built.take().is_some() {
             self.invalidations = self.invalidations.saturating_add(1);
             crate::macos::memory_space_bind::note_invalidation();
         }
-        self.generation = generation;
-        self.ranges = ranges;
-        self.built = None;
         self.pages = 0;
         self.heap_pairs = 0;
-        self.updates = self.updates.saturating_add(1);
-        crate::macos::memory_space_bind::note_map_application(self.ranges.len() as u64);
     }
 
     /// Exact counters of this device's live map and built table.
@@ -198,7 +214,18 @@ impl TitleMemory {
             return Ok(None);
         }
         if self.built.is_none() {
-            match build(device, &self.ranges, buffers)? {
+            let resolved = resolve(&self.ranges, |id| {
+                buffers.get(&id).map(|registered| {
+                    let raw = registered.buffer.as_raw();
+                    let metal_len = unsafe { objc::msg_send_usize_0(raw, objc::sel(c"length")) };
+                    (registered.len.min(metal_len), raw)
+                })
+            })?;
+            let built = match resolved {
+                Some(resolved) => build(device, resolved, null_buffers(device, &mut self.null)?)?,
+                None => None,
+            };
+            match built {
                 Some(built) => {
                     self.pages = built.pages;
                     self.heap_pairs = built.heap_pairs;
@@ -223,22 +250,48 @@ impl TitleMemory {
         self.bindings = self.bindings.saturating_add(1);
         crate::macos::memory_space_bind::note_binding(self.pages, self.heap_pairs, true);
         let built = self.built.as_ref().expect("built above");
+        Ok(Some(built.binding(true)))
+    }
+
+    /// The shader walks a full level-1 index and null block even with no map.
+    /// A zero root view sized to its 64-bit pointer cannot serve as that table.
+    pub fn empty_binding(&mut self, device: Id) -> Result<Binding, MetalError> {
+        if self.empty.is_none() {
+            let empty = Resolved {
+                pairs: Vec::new(),
+                targets: Vec::new(),
+            };
+            self.empty = build(device, empty, null_buffers(device, &mut self.null)?)?;
+        }
+        self.empty
+            .as_ref()
+            .map(|built| built.binding(false))
+            .ok_or(MetalError::InvalidArg("invalid empty title-memory table"))
+    }
+}
+
+impl Built {
+    fn binding(&self, live: bool) -> Binding {
         let mut resources = vec![
-            built.table.as_raw(),
-            built.bitmap.as_raw(),
-            built.heap.as_raw(),
-            built.null.as_raw(),
+            self.table.as_raw(),
+            self.bitmap.as_raw(),
+            self.heap.as_raw(),
+            self.null.read.as_raw(),
+            self.null.write.as_raw(),
         ];
-        resources.extend(built.allocations.iter().map(ObjcObject::as_raw));
-        Ok(Some(Binding {
-            table: built.table.as_raw(),
-            bitmap: built.bitmap.as_raw(),
-            heap: built.heap.as_raw(),
-            table_bytes: built.table_bytes,
-            bitmap_bytes: built.bitmap_bytes,
-            heap_bytes: built.heap_bytes,
+        resources.extend(self.allocations.iter().map(ObjcObject::as_raw));
+        Binding {
+            table: self.table.as_raw(),
+            bitmap: self.bitmap.as_raw(),
+            heap: self.heap.as_raw(),
+            table_bytes: self.table_bytes,
+            bitmap_bytes: self.bitmap_bytes,
+            heap_bytes: self.heap_bytes,
             resources,
-        }))
+            pages: self.pages,
+            shares: self.allocations.len(),
+            live,
+        }
     }
 }
 
@@ -269,31 +322,36 @@ fn resolve(
     ranges: &[TitleRange],
     mut registered: impl FnMut(u64) -> Option<(usize, Id)>,
 ) -> Result<Option<Resolved>, MetalError> {
-    let mut pairs: Vec<(u64, u32, Id)> = Vec::new();
+    let mut pairs = Vec::new();
+    let mut indices = HashMap::new();
+    let mut targets = Vec::with_capacity(ranges.len());
     for range in ranges {
-        let Some((len, raw)) = registered(range.buffer.0) else {
-            return Ok(None);
+        let (len, raw, pair) = match indices.entry(range.buffer.0) {
+            std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let Some((len, raw)) = registered(range.buffer.0) else {
+                    return Ok(None);
+                };
+                let pair = pagetable::FIRST_ALLOCATION_HEAP_INDEX + 2 * pairs.len() as u32;
+                pairs.push((range.buffer.0, pair, raw));
+                *entry.insert((len, raw, pair))
+            }
         };
         let end = range
             .byte_offset
             .checked_add(range.length)
             .ok_or(MetalError::InvalidArg("title-memory range overflows"))?;
-        if end > len as u64 {
+        // Offsets are 32-bit in the shader. Together with pagetable::build's
+        // aligned nonempty ranges this checks the full extent of every page.
+        if !range
+            .byte_offset
+            .is_multiple_of(crate::title_map::PAGE_BYTES)
+            || end > len as u64
+            || end > (1u64 << 32)
+        {
             return Ok(None);
         }
-        if !pairs.iter().any(|(buffer, _, _)| *buffer == range.buffer.0) {
-            let index = pagetable::FIRST_ALLOCATION_HEAP_INDEX + 2 * pairs.len() as u32;
-            pairs.push((range.buffer.0, index, raw));
-        }
-    }
-
-    let mut targets = Vec::with_capacity(ranges.len());
-    for range in ranges {
-        let pair = pairs
-            .iter()
-            .find(|(buffer, _, _)| *buffer == range.buffer.0)
-            .map(|(_, pair, _)| *pair)
-            .expect("every range resolved to a pair above");
+        debug_assert!(!raw.is_null());
         targets.push(Target {
             guest_address: range.guest_address,
             length: range.length,
@@ -304,42 +362,21 @@ fn resolve(
     Ok(Some(Resolved { pairs, targets }))
 }
 
-/// Builds the buffers for `ranges`; `None` when an allocation is missing or a
-/// range is out of its buffer.
+/// Builds a fresh table/bitmap/heap without rewriting any older snapshot.
 fn build(
     device: Id,
-    ranges: &[TitleRange],
-    buffers: &HashMap<u64, RegisteredBuffer>,
+    Resolved { pairs, targets }: Resolved,
+    null: &Arc<NullBuffers>,
 ) -> Result<Option<Built>, MetalError> {
-    let Some(Resolved { pairs, targets }) = resolve(ranges, |id| {
-        buffers
-            .get(&id)
-            .map(|registered| (registered.len, registered.buffer.as_raw()))
-    })?
-    else {
-        return Ok(None);
-    };
-
-    let mut null = create_zero_buffer(device, NULL_BYTES)?;
-    if null.is_none() {
-        null = create_zero_buffer(device, MIN_NULL_BYTES)?;
-    }
-    let Some(null) = null else {
-        return Ok(None);
-    };
-    let null_address = gpu_address(null.as_raw());
-
-    // The heap argument buffer: null pair, then one pair per allocation.
     let heap_entries = pagetable::FIRST_ALLOCATION_HEAP_INDEX + 2 * pairs.len() as u32;
     let mut heap = vec![0u8; pagetable::heap_bytes(heap_entries)];
-    pagetable::write_heap_entry(&mut heap, 0, null_address);
-    pagetable::write_heap_entry(&mut heap, 1, null_address);
-    for (buffer, index, raw) in &pairs {
+    pagetable::write_heap_entry(&mut heap, 0, gpu_address(null.read.as_raw()));
+    pagetable::write_heap_entry(&mut heap, 1, gpu_address(null.write.as_raw()));
+    for (_, index, raw) in &pairs {
         // The entry names the allocation's first byte, not the request's.
         let address = gpu_address(*raw);
         pagetable::write_heap_entry(&mut heap, *index, address);
         pagetable::write_heap_entry(&mut heap, *index + 1, address);
-        let _ = buffer;
     }
 
     let table = match pagetable::build(&targets) {
@@ -365,7 +402,7 @@ fn build(
         table: table_buffer,
         bitmap: bitmap_buffer,
         heap: heap_buffer,
-        null,
+        null: Arc::clone(null),
         table_bytes: table.bytes.len() as u64,
         bitmap_bytes: bitmap_bytes as u64,
         heap_bytes: heap.len() as u64,
@@ -381,43 +418,49 @@ pub fn write_bitmap_bytes() -> usize {
     (((pagetable::MAX_BLOCKS + 1) * pagetable::BLOCK_ENTRIES).div_ceil(8)).next_multiple_of(256)
 }
 
-/// A shared `MTLBuffer` holding `bytes`, zero-filling the tail.
+/// Metal initializes new shared storage to zero. A CPU memset would fault in
+/// every page of the two null allocations even when shaders never touch them.
+fn zero_buffer(device: Id, len: usize) -> Result<ObjcObject, MetalError> {
+    let raw = unsafe { objc::msg_send_new_buffer(device, len, 0) };
+    ObjcObject::from_retained(raw).ok_or_else(|| {
+        MetalError::InternalError(format!(
+            "title-memory buffer allocation failed ({len} bytes)"
+        ))
+    })
+}
+
+fn null_buffers(
+    device: Id,
+    cache: &mut Option<Arc<NullBuffers>>,
+) -> Result<&Arc<NullBuffers>, MetalError> {
+    if cache.is_none() {
+        let max_length = unsafe { objc::msg_send_usize_0(device, objc::sel(c"maxBufferLength")) };
+        if max_length < NULL_BYTES {
+            return Err(MetalError::InvalidArg(
+                "device cannot represent a full title-memory null view",
+            ));
+        }
+        // A store to a missing page must never pollute later missing reads.
+        *cache = Some(Arc::new(NullBuffers {
+            read: zero_buffer(device, NULL_BYTES)?,
+            write: zero_buffer(device, NULL_BYTES)?,
+        }));
+    }
+    Ok(cache.as_ref().expect("null buffers initialized"))
+}
+
 fn create_buffer_with(device: Id, bytes: &[u8]) -> Result<ObjcObject, MetalError> {
-    let raw = create_zero_buffer(device, bytes.len())?.ok_or_else(|| {
-        MetalError::InternalError("title-memory buffer allocation returned null".to_string())
-    })?;
+    let raw = zero_buffer(device, bytes.len())?;
     let contents = unsafe { objc::msg_send_ptr_0(raw.as_raw(), objc::sel(c"contents")) };
-    if contents.is_null() && !bytes.is_empty() {
+    if contents.is_null() {
         return Err(MetalError::InternalError(
             "title-memory buffer has no CPU-visible contents".to_string(),
         ));
     }
-    if !bytes.is_empty() {
-        unsafe {
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), contents.cast::<u8>(), bytes.len());
-        }
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), contents.cast::<u8>(), bytes.len());
     }
     Ok(raw)
-}
-
-/// A zero-filled shared `MTLBuffer` of `len` bytes, or `None` if Metal
-/// refuses the length (a 4 GiB null buffer is allowed on Apple Silicon but not
-/// on every device).
-fn create_zero_buffer(device: Id, len: usize) -> Result<Option<ObjcObject>, MetalError> {
-    if len == 0 {
-        return Err(MetalError::InvalidArg(
-            "a title-memory buffer names no bytes",
-        ));
-    }
-    let raw = unsafe { objc::msg_send_new_buffer(device, len, 0) };
-    let Some(buffer) = ObjcObject::from_retained(raw) else {
-        return Ok(None);
-    };
-    let contents = unsafe { objc::msg_send_ptr_0(buffer.as_raw(), objc::sel(c"contents")) };
-    if !contents.is_null() {
-        unsafe { std::ptr::write_bytes(contents.cast::<u8>(), 0, len) };
-    }
-    Ok(Some(buffer))
 }
 
 fn gpu_address(buffer: Id) -> u64 {
@@ -486,6 +529,29 @@ mod tests {
         let raw = 0x1000usize as Id;
         let resolved = resolve(&ranges, |_| Some((PAGE as usize, raw))).expect("resolution");
         assert!(resolved.is_none(), "a range past its buffer is not built");
+    }
+
+    #[test]
+    fn the_last_full_page_fits_without_wrapping_the_32_bit_offset() {
+        let start = (1_u64 << 32) - PAGE;
+        let raw = 0x1000usize as Id;
+        let ranges = [range(0x1_0000, 1, start, PAGE)];
+        assert!(
+            resolve(&ranges, |_| Some(((start + PAGE) as usize, raw)))
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            resolve(&ranges, |_| Some(((start + PAGE - 1) as usize, raw)))
+                .unwrap()
+                .is_none()
+        );
+        let wraps = [range(0x1_0000, 1, start, 2 * PAGE)];
+        assert!(
+            resolve(&wraps, |_| Some(((start + 2 * PAGE) as usize, raw)))
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]

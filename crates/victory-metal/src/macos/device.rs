@@ -6070,6 +6070,7 @@ struct PreparedArgumentBuffer {
     /// table, write bitmap, heap argument buffer and every allocation it
     /// names, retained until any in-flight command buffer is done.
     title: Vec<ObjcObject>,
+    capture: Option<crate::macos::gpu_fault::CapturedAbi>,
     /// Resources the argument buffer references, declared with `useResource:`.
     resources: Vec<objc::Id>,
     /// `MTLTexture` handles this argument buffer binds as a vertex/fragment
@@ -16034,13 +16035,17 @@ fn flush_abi(
     }
 
     // ADR-055: build the live page table once for this flush. A stage that
-    // declares MEMORY_SPACE t0/u0 gets the real buffers; no map (or a map
-    // naming an unregistered allocation) leaves the previous zero fallback.
+    // declares MEMORY_SPACE t0/u0 gets the current snapshot or a complete
+    // null table when the map cannot be resolved.
     let needs_title = stages.iter().any(|(_, layout)| {
-        layout
-            .parameters()
-            .iter()
-            .any(|parameter| parameter.space() == victory_shader::emit::MEMORY_SPACE)
+        layout.parameters().iter().any(|parameter| {
+            parameter.space() == victory_shader::emit::MEMORY_SPACE
+                && parameter.register() == 0
+                && matches!(
+                    parameter.kind(),
+                    RootParameterKind::ShaderResourceView | RootParameterKind::UnorderedAccessView
+                )
+        })
     });
     let title = if needs_title {
         let DeviceState {
@@ -16048,7 +16053,10 @@ fn flush_abi(
             buffers: registered,
             ..
         } = state;
-        title.binding(device, registered)?
+        Some(match title.binding(device, registered)? {
+            Some(binding) => binding,
+            None => title.empty_binding(device)?,
+        })
     } else {
         None
     };
@@ -16793,9 +16801,9 @@ fn flush_abi(
             let binding = title.as_ref().expect("counted title parameters");
             for raw in &binding.resources {
                 resources.push((*raw, MTL_RESOURCE_USAGE_READ | MTL_RESOURCE_USAGE_WRITE));
-                if let Some(object) = retain_object(*raw) {
-                    title_owned.push(object);
-                }
+                title_owned.push(retain_object(*raw).ok_or_else(|| {
+                    MetalError::InternalError("title-memory resource retain returned null".into())
+                })?);
             }
         }
         let uses_title_memory = layout.parameters().iter().any(|parameter| {
@@ -16827,6 +16835,9 @@ fn flush_abi(
         {
             continue;
         }
+        let mut heap_capture = heaps.each_ref().map(|heap| {
+            if heap.is_some() { "bound" } else { "absent" }
+        });
         // C70B: a stage's converter-declared heap argument buffers must always
         // be bound to *something* valid, even when the submission supplied no
         // heap-indexed resource. A missing binding is what Metal validates as
@@ -16854,6 +16865,7 @@ fn flush_abi(
                 let raw = empty_heap_argument_buffer(state, device)?;
                 if let Some(object) = retain_object(raw) {
                     heaps[index] = Some(object);
+                    heap_capture[index] = "empty";
                     resources.push((raw, MTL_RESOURCE_USAGE_READ));
                     // C70D: an empty bind is counted, so a boot can never read
                     // "bound a heap" from an eight-byte placeholder.
@@ -16880,6 +16892,26 @@ fn flush_abi(
             transport.count_abi_refusal();
             return Err(MetalError::InvalidArg(refusal.reason()).into());
         }
+        let capture = crate::macos::gpu_fault::armed().then(|| {
+            let required_heaps = (0..heaps.len()).fold(0, |mask, index| {
+                mask | (u8::from(manifest.declared(index).is_some_and(|entry| entry.required)) << index)
+            });
+            crate::macos::gpu_fault::CapturedAbi {
+                stage: *stage,
+                root_slot: layout.argument_buffer_index(),
+                root_bound: builder.encoded_parameters(),
+                root_declared: layout.parameters().len(),
+                heaps: heap_capture,
+                required_heaps,
+                title: title_heap.map(|binding| crate::macos::gpu_fault::CapturedTitleMemory {
+                    live: binding.live,
+                    table: (buffer_gpu_address(binding.table), binding.table_bytes),
+                    bitmap: (buffer_gpu_address(binding.bitmap), binding.bitmap_bytes),
+                    pages: binding.pages,
+                    shares: binding.shares,
+                }),
+            }
+        });
         let buffer = new_argument_buffer(device, builder.bytes())?;
         buffers.push(PreparedArgumentBuffer {
             stage: *stage,
@@ -16888,6 +16920,7 @@ fn flush_abi(
             heaps,
             tables,
             title: title_owned,
+            capture,
             resources: resources
                 .into_iter()
                 .map(|(resource, _)| resource)
@@ -24262,6 +24295,7 @@ impl DirectMetalTransport {
                                 }
                             }
                             PreparedComputeOp::ArgumentBuffer(argument_buffer) => {
+                                crate::macos::gpu_fault::note_abi(enc, argument_buffer.capture);
                                 // SAFETY: `enc` is a live compute encoder and the
                                 // buffer is owned by this prepared segment.
                                 unsafe {
@@ -24501,6 +24535,7 @@ impl DirectMetalTransport {
                             width,
                             height,
                             attachment_class,
+                            stats.render_encoders as usize,
                         );
                         encoder.set_frame_audit(audit);
                         encoder.ensure_started()?;
@@ -24630,6 +24665,9 @@ impl DirectMetalTransport {
                                     encoder.set_vertex_bytes(bytes, *slot)?;
                                 }
                                 PreparedRenderOp::ArgumentBuffer(argument_buffer) => {
+                                    crate::macos::gpu_fault::note_abi(
+                                        encoder.raw_encoder(), argument_buffer.capture,
+                                    );
                                     // A reflected argument buffer is bound at a
                                     // *vertex buffer index*. If that index is
                                     // also a dynamic vertex slot, the guest's
@@ -26314,6 +26352,7 @@ fn encode_indirect_render_segment(
                 }
             }
             PreparedRenderOp::ArgumentBuffer(argument_buffer) => {
+                crate::macos::gpu_fault::note_abi(enc, argument_buffer.capture);
                 // A vertex-stage argument buffer at an index the pipeline
                 // installs as a dynamic vertex slot is the named collision
                 // class (the argument buffer would be fetched as vertices),
@@ -27295,12 +27334,22 @@ impl MetalTransport for DirectMetalTransport {
     }
 
     fn unregister_buffer(&self, id: VmBufferId) -> Result<(), MetalError> {
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| MetalError::InternalError("Metal state mutex poisoned".to_string()))?;
-        if state.buffers.remove(&id.0).is_none() {
-            return Err(MetalError::NotFound(format!("buffer {}", id.0)));
+        // Holding commit order excludes v3 preparation through commit. The
+        // caller may unmap immediately after success, so a Metal retain alone
+        // cannot protect the caller-owned bytes. Wait without the device lock:
+        // synchronous legacy callers hold that lock through GPU completion.
+        let _order = self.lock_commit_order()?;
+        self.wait_for_gpu()?;
+        let mut state = self.lock_state()?;
+        let buffer = state
+            .buffers
+            .remove(&id.0)
+            .ok_or_else(|| MetalError::NotFound(format!("buffer {}", id.0)))?;
+        state.title.invalidate_buffer(id);
+        state.whole_heaps.invalidate_buffer(buffer.buffer.as_raw());
+        state.residency_buffers.remove(&id.0);
+        if let Some(residency) = &mut state.residency {
+            residency.remove_buffer(buffer.buffer.as_raw());
         }
         Ok(())
     }

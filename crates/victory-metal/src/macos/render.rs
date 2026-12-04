@@ -2350,6 +2350,7 @@ pub struct RenderEncoder<'a> {
     pass: Option<&'a RenderPass>,
     pipeline: Option<&'a GraphicsPipeline>,
     descriptor: Option<objc::Id>,
+    encoder_index: usize,
     command_buffer: Option<objc::Id>,
     extent: (u32, u32),
     pool: Option<AutoreleasePool>,
@@ -2421,6 +2422,7 @@ impl<'a> RenderEncoder<'a> {
             pass: Some(pass),
             pipeline: Some(pipeline),
             descriptor: None,
+            encoder_index: 0,
             command_buffer: None,
             extent: (pass.color.target.width, pass.color.target.height),
             pool: None,
@@ -2460,12 +2462,14 @@ impl<'a> RenderEncoder<'a> {
         width: u32,
         height: u32,
         trace_attachment: &'static str,
+        encoder_index: usize,
     ) -> Self {
         Self {
             transport,
             pass: None,
             pipeline: None,
             descriptor: Some(descriptor),
+            encoder_index,
             command_buffer: Some(command_buffer),
             extent: (width, height),
             pool: None,
@@ -4468,7 +4472,7 @@ impl<'a> RenderEncoder<'a> {
         }
         // SAFETY: `cb` is a live uncommitted command buffer and `descriptor`
         // is a live `MTLRenderPassDescriptor` in this pool.
-        let enc = crate::macos::gpu_fault::begin_render_encoder(cb, descriptor, 0, 0);
+        let enc = crate::macos::gpu_fault::begin_render_encoder(cb, descriptor, self.encoder_index, 0);
         if enc.is_null() {
             return Err(MetalError::InternalError(
                 "MTLCommandBuffer.renderCommandEncoderWithDescriptor returned null".to_string(),

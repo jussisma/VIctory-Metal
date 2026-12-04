@@ -82,6 +82,21 @@ impl WholeHeapCache {
         }
     }
 
+    /// Called after the GPU drain, before a no-copy buffer can be unmapped.
+    /// Dirty slots are rebuilt against the registry before a replica is read.
+    pub(super) fn invalidate_buffer(&mut self, buffer: objc::Id) {
+        for replica in self.heaps.values_mut().flat_map(|heap| &mut heap.replicas) {
+            replica.pins.retain(|slot, pin| {
+                if pin.as_raw() == buffer {
+                    replica.dirty.insert(*slot);
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+    }
+
     pub(super) fn apply(&mut self, update: &DescriptorHeapUpdateV3) -> Result<(), MetalError> {
         let reference = update
             .heap

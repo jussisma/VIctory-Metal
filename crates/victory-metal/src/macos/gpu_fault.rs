@@ -51,13 +51,9 @@ pub const MAX_ENCODER_INFOS: usize = 64;
 pub const MAX_SIGNATURES: usize = 8;
 /// Hard cap on bound buffers reported for the faulted encoder.
 pub const MAX_FAULTED_BUFFERS: usize = 8;
-/// Hard cap on the most recent encoders kept independently of the encode ring.
-///
-/// A long boot overflows the encode ring, but the encoder that faulted is
-/// always among the last few executed. Keeping the most recent encoders in
-/// their own bounded ring means a global trail overflow can never discard the
-/// faulted encoder's pipeline, bindings or draw.
-pub const MAX_RECENT_ENCODERS: usize = 16;
+/// Bounded encoder snapshots shared by the in-flight and recently completed
+/// submissions. The live v3 path allows three submissions in flight.
+pub const MAX_RECENT_ENCODERS: usize = 512;
 /// Hard cap on captured non-argument buffer bindings for one encoder.
 pub const MAX_CAPTURED_BINDINGS: usize = 8;
 /// Hard cap on captured argument-buffer/heap bindings for one encoder.
@@ -286,6 +282,30 @@ pub struct CapturedDraw {
     pub base_instance: usize,
 }
 
+/// Root and implicit heap state observed at an argument-buffer bind.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CapturedAbi {
+    pub(crate) stage: crate::macos::device::ShaderStage,
+    pub(crate) root_slot: usize,
+    pub(crate) root_bound: usize,
+    pub(crate) root_declared: usize,
+    /// Absent, placeholder, or populated in slot order.
+    pub(crate) heaps: [&'static str; 2],
+    pub(crate) required_heaps: u8,
+    /// Live map, or zero table, plus GPU address and byte size for t0 and u0.
+    pub(crate) title: Option<CapturedTitleMemory>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CapturedTitleMemory {
+    pub live: bool,
+    pub table: (u64, u64),
+    pub bitmap: (u64, u64),
+    pub pages: u64,
+    pub shares: usize,
+}
+
 /// Bounded snapshot of one recent encoder, including every resource it bound.
 #[doc(hidden)]
 #[derive(Debug, Clone, Default)]
@@ -306,6 +326,8 @@ pub struct CapturedEncoder {
     pub bindings: Vec<CapturedBinding>,
     /// Up to [`MAX_CAPTURED_ARGUMENTS`] argument-buffer/heap bindings.
     pub arguments: Vec<CapturedBinding>,
+    /// Per-stage root, heap and title-memory bindings.
+    pub abi: Vec<CapturedAbi>,
     /// Up to [`MAX_CAPTURED_DRAWS`] draws.
     pub draws: Vec<CapturedDraw>,
 }
@@ -321,6 +343,7 @@ struct RecentEncoder {
     shader: u64,
     bindings: Vec<CapturedBinding>,
     arguments: Vec<CapturedBinding>,
+    abi: Vec<CapturedAbi>,
     draws: Vec<CapturedDraw>,
 }
 
@@ -335,6 +358,7 @@ impl RecentEncoder {
             shader: self.shader,
             bindings: self.bindings.clone(),
             arguments: self.arguments.clone(),
+            abi: self.abi.clone(),
             draws: self.draws.clone(),
         }
     }
@@ -625,12 +649,9 @@ impl Recorder {
         self.encoders.insert(raw, trail);
     }
 
-    /// Replaces the recent-encoder row for `raw`, keeping the newest at the
-    /// back and the list bounded.
-    ///
-    /// A Metal encoder pointer can be reused after it ends; replacing rather
-    /// than appending prevents stale bindings from a previous pass being read
-    /// as if the new encoder had bound them.
+    /// Appends a bounded snapshot. Encoding updates always target the newest
+    /// occurrence of a raw pointer. Older submissions can still report errors
+    /// after Metal has reused that encoder pointer.
     fn remember_recent(
         &mut self,
         raw: usize,
@@ -641,7 +662,6 @@ impl Recorder {
         pipeline_id: u64,
         shader: u64,
     ) {
-        self.recent.retain(|encoder| encoder.raw != raw);
         self.recent.push_back(RecentEncoder {
             raw,
             sequence,
@@ -652,6 +672,7 @@ impl Recorder {
             shader,
             bindings: Vec::new(),
             arguments: Vec::new(),
+            abi: Vec::new(),
             draws: Vec::new(),
         });
         while self.recent.len() > MAX_RECENT_ENCODERS {
@@ -660,7 +681,10 @@ impl Recorder {
     }
 
     fn recent_mut(&mut self, raw: usize) -> Option<&mut RecentEncoder> {
-        self.recent.iter_mut().find(|encoder| encoder.raw == raw)
+        self.recent
+            .iter_mut()
+            .rev()
+            .find(|encoder| encoder.raw == raw)
     }
 
     fn note_recent_binding(&mut self, raw: usize, binding: CapturedBinding) {
@@ -693,6 +717,9 @@ impl Recorder {
 
     fn update_recent_identity(&mut self, raw: usize, pipeline_id: u64, shader: u64) {
         if let Some(encoder) = self.recent_mut(raw) {
+            if encoder.pipeline_id != pipeline_id {
+                encoder.abi.clear();
+            }
             encoder.pipeline_id = pipeline_id;
             encoder.shader = shader;
         }
@@ -752,6 +779,10 @@ impl Recorder {
             .ring
             .entry(old_op)
             .map(|entry| (entry.kind, entry.index, entry.frame))
+            .or_else(|| {
+                self.recent_mut(raw)
+                    .map(|entry| (entry.kind, entry.index, entry.frame))
+            })
             .unwrap_or((SiteKind::Blit, 0, 0));
         let new_op = if old_pipeline != 0 && new_pipeline != old_pipeline {
             let mut next_op = self.next_op;
@@ -1292,7 +1323,12 @@ unsafe fn collect_fault_facts(
         let recorder = lock_recorder();
         (
             recorder.trail_facts(sequence),
-            recorder.recent_snapshots(),
+            recorder
+                .recent
+                .iter()
+                .filter(|capture| capture.sequence == sequence)
+                .map(RecentEncoder::snapshot)
+                .collect(),
             recorder.ring.overflow,
             recorder.ring.overflow_fact(),
         )
@@ -1488,6 +1524,34 @@ fn append_capture(line: &mut String, capture: &CapturedEncoder) {
         line.push_str(" shader=?");
     } else {
         line.push_str(&format!(" shader={:016x}", capture.shader));
+    }
+    for abi in &capture.abi {
+        use std::fmt::Write as _;
+        let _ = write!(
+            line,
+            " abi={:?}:root{}:{}/{}:heaps={},{}:required={:#x}",
+            abi.stage,
+            abi.root_slot,
+            abi.root_bound,
+            abi.root_declared,
+            abi.heaps[0],
+            abi.heaps[1],
+            abi.required_heaps,
+        );
+        if let Some(CapturedTitleMemory {
+            live,
+            table: (table, table_bytes),
+            bitmap: (bitmap, bitmap_bytes),
+            pages,
+            shares,
+        }) = abi.title
+        {
+            let kind = if live { "live" } else { "null" };
+            let _ = write!(
+                line,
+                " memory_space={kind}:t0=0x{table:x}@{table_bytes}:u0=0x{bitmap:x}@{bitmap_bytes}:pages={pages}:shares={shares}",
+            );
+        }
     }
     append_bindings(line, "bufs", &capture.bindings);
     append_bindings(line, "argbuf", &capture.arguments);
@@ -1906,6 +1970,23 @@ pub fn note_argument_buffer_binding(encoder: objc::Id, buffer: objc::Id, offset:
     note_buffer_binding_at(encoder, buffer, offset, true);
 }
 
+/// Records the last root/heap binding per stage for this encoder.
+pub(crate) fn note_abi(encoder: objc::Id, abi: Option<CapturedAbi>) {
+    if let Some(abi) = abi
+        && let Some(capture) = lock_recorder().recent_mut(encoder as usize)
+    {
+        if let Some(previous) = capture
+            .abi
+            .iter_mut()
+            .find(|previous| previous.stage == abi.stage)
+        {
+            *previous = abi;
+        } else {
+            capture.abi.push(abi);
+        }
+    }
+}
+
 /// Records the draw ranges and primitive of the active encoder.
 ///
 /// Called from the draw encode sites; a no-op while disarmed. The recorder
@@ -2081,6 +2162,49 @@ pub fn trail_labels_for_tests() -> Vec<String> {
             )
         })
         .collect()
+}
+
+/// Enqueues a GPU wait ahead of subsequent work. Dropping the returned guard
+/// signals the event even when a test panics.
+#[doc(hidden)]
+pub fn hold_queue_for_tests(
+    transport: &crate::macos::device::DirectMetalTransport,
+) -> Result<impl Drop, crate::transport::MetalError> {
+    use crate::transport::MetalError;
+    struct SignalOnDrop(objc::ObjcObject);
+    impl Drop for SignalOnDrop {
+        fn drop(&mut self) {
+            unsafe {
+                objc::msg_send_void_usize(self.0.as_raw(), objc::sel(c"setSignaledValue:"), 1);
+            }
+        }
+    }
+
+    let _pool = objc::AutoreleasePool::new();
+    let raw = unsafe { objc::msg_send_id_0(transport.device_raw(), objc::sel(c"newSharedEvent")) };
+    let event = SignalOnDrop(
+        objc::ObjcObject::from_retained(raw)
+            .ok_or_else(|| MetalError::InternalError("test shared event unavailable".into()))?,
+    );
+    let command =
+        unsafe { objc::msg_send_id_0(transport.queue_raw(), objc::sel(c"commandBuffer")) };
+    if command.is_null() {
+        return Err(MetalError::InternalError(
+            "test gate command buffer unavailable".into(),
+        ));
+    }
+    unsafe {
+        type EncodeWait = unsafe extern "C" fn(objc::Id, objc::Sel, objc::Id, u64);
+        let encode_wait: EncodeWait = std::mem::transmute(objc::msg_send_entry());
+        encode_wait(
+            command,
+            objc::sel(c"encodeWaitForEvent:value:"),
+            event.0.as_raw(),
+            1,
+        );
+        objc::msg_send_void_0(command, objc::sel(c"commit"));
+    }
+    Ok(event)
 }
 
 /// Test-only: the bounded most-recent encoder captures, oldest first.
@@ -3159,6 +3283,21 @@ mod tests {
                 argument: false,
                 over_range: false,
             }],
+            abi: vec![CapturedAbi {
+                stage: crate::macos::device::ShaderStage::Fragment,
+                root_slot: 2,
+                root_bound: 2,
+                root_declared: 2,
+                heaps: ["bound", "empty"],
+                required_heaps: 1,
+                title: Some(CapturedTitleMemory {
+                    live: true,
+                    table: (0x3000, 0x80000),
+                    bitmap: (0x90000, 0x2000),
+                    pages: 6,
+                    shares: 1,
+                }),
+            }],
             arguments: vec![CapturedBinding {
                 gpu_address: 0x2000,
                 length: 192,
@@ -3198,6 +3337,10 @@ mod tests {
             overflow: None,
         };
         let line = first_line(&facts);
+        assert!(line.contains("abi=Fragment:root2:2/2:heaps=bound,empty:required=0x1"));
+        assert!(
+            line.contains("memory_space=live:t0=0x3000@524288:u0=0x90000@8192:pages=6:shares=1")
+        );
         assert!(line.contains("pipe=4242 shader=0000000000000abc"), "{line}");
         assert!(line.contains("bufs=0x1000@64"), "{line}");
         assert!(line.contains("argbuf=0x2000@192"), "{line}");
