@@ -46,6 +46,7 @@ Every engineering cycle follows an evidence-driven loop:
 | Cycle 80 | `9e8e1276`, `2928d809`, `a90a49fc` | Per-page guest-VA ownership index with an armable physical/section/share fault dump; format-aware rect-list fourth corner and a 2 KiB live glyph capture | `c80-world1` binary-identical to `902e6101`, consent crossed at f1800, 2,175 presents, `0` GPU faults, `0` failed samples, `0` refused submissions, `gpu_time slow=0`; the guest still faults at `+0x4e9b54a` | `0` | 13,998 / 13,998 encoded, 0 refused | `0` indexed | The GPU hang is gone. The crash is intermittent and now shows three corruption signatures (null object, garbage object, garbage `next`); the rect-list defect is fixed and proven, the live 14 bands are localised to the indexed text pipeline's projection reach. Lit-world gate open. |
 | Cycle 81 | `797c7f4e`, `6d5c4463`, `741a66f8`, `7b39a629`, `beba2ddf`, `0d93b9d9`, `20a24270` | Root-view `vVIE` record resolution; deferred signals, monotonic completion and ordered waits/page mappings; staged bottom-of-pipe writes and session fence rebase; bounded placed-heap tail watch; per-stage descriptor-table ownership | `c81-final` binary-identical, consent f1200, 1,902 presents, `0` GPU faults, `0` failed samples, `0` refusals, `gpu_time slow=0`; `+0x4e9b54a` persists and the tail watch names the title as the 64 KiB block reuser | `0` | 201,487 encoded, 0 refused, ~21,400 placeholders | `0` | 65/65 validation steps; legal-page thin text streaks unchanged (13); world gate open at 4 scene passes |
 | Cycle 82 | `4f0b256e`, `3e8dbea4`, `a74a6770` (reverted at `25a01603`) | Opt-in placed-heap tail write trap (`PAGE_READONLY` + VEH, Rosetta poll re-arm) naming 8,287 guest write RIPs; fault-recorder recent-encoder binding/draw attribution and `offset > length` refusal; per-stage translated-heap plane proven then reverted | `c82-final2` binary-identical, consent f1200, 1,831 presents | 0 | 0 (17,562 encoded) | 0 | 71/71 validation steps on `25a01603`; `gpu_time slow=0`, `errors=0`, legal-page streaks unchanged (13); still crashes at `+0x4e9b54a`; one control f1800 frame enumerated 34 passes but no lit world |
+| Cycle 83 | `46e5a1dd` | Record-time versus execute-time descriptor audit (0 changed slots in 540 s); the text constant block's `+0x160` is an embedded view descriptor, not a projection; the shader-visible descriptor heap is the title's 128 KiB-page frame arena whose trailer reuse is gated by fence completion | `c83-late1` binary-identical, consent f1200, 2,007 presents, survived `+0x4e9b54a` for 540 s, `gpu_time slow=0`, but `gpu_fault_summary errors=14,187` (render pipeline 17501) | `0` | 0 refused | `0` | 71/71 validation steps; streaks unchanged (13); world gate open at 4 scene passes; neither Cycle 83 defect fixed |
 
 ---
 
@@ -1250,3 +1251,135 @@ metal/gpu/hle/loader, and `git diff --check`, with every Metal target under
    captured.
 3. The post-consent GPU address fault: attribution now possible; not fixed.
 4. `compute_dispatch_placeholder` remains ~21,000/boot.
+
+### Cycle 83 — The streak premise was wrong, the descriptor heap is a frame arena, and the survived guest fault becomes a GPU fault
+
+Cycle 83 set out to remove the 13 legal-page text streaks and the `+0x4e9b54a`
+placed-heap lifetime crash, then reach a lit 3D world. **Neither defect is
+fixed and the strict world gate is not met.** The cycle instead overturned the
+premise the previous three cycles used for the streaks, established what the
+crashing memory actually is and which emulator contract gates its reuse, and
+shipped one diagnostic. One 540 s boot survived the guest fault for its whole
+window and exposed the post-consent GPU address fault on a named pipeline.
+
+#### Architecture decisions and integration commits
+
+- **ADR-C83-1 — `+0x160` in the text constant block is an embedded view
+  descriptor, not a projection.** Decoding the captured 512-byte constant block
+  of the 870-vertex paragraph (`table-ff00-entry-0`) dword by dword shows
+  32-byte `vVIE` records at `+0x60`, `+0x140`, `+0x160`, `+0x180` and `+0x1a0`
+  — the title copies its descriptors into constant memory and the shader loads
+  them from there — while the position transform is a 2 × 4 at `+0x40/+0x50`
+  (`x' = 2.536e-5·x + 0.0344`, `y' = −4.508e-5·y + 0.2376`). The
+  `root=1 index=3` resolutions that Cycles 81–82 read as the "projection reach"
+  are `stage_mask=0x10` (compute) requests whose raw slot decodes to a block
+  `0xa0` bytes past the table; that block holds title objects (image-relative
+  pointers, list links), not constants.
+- **ADR-C83-2 — The captured text draw is not the streaked draw.** The host
+  capture reads all 580 referenced vertices (stride 20, `float2` position at
+  `+12`) from the Metal buffer the GPU binds; every line is monotone in x up to
+  ~35,700 units and wraps to 56.25 on the next line, with no runaway value. The
+  live streak geometry is different from a bad projection: each affected line
+  renders normally up to one glyph, that glyph stretches to the right edge,
+  every later glyph on the same line is absent, and the next line starts
+  cleanly (one list line is complete). The defect is a per-line horizontal
+  runaway in another draw. The deterministic rows (`18/14/14/13`, identical
+  rows since Cycle 79) argue against a recycle race.
+- **ADR-C83-3 — Eager descriptor resolution is not the cause (`46e5a1dd`).**
+  D3D12 descriptor tables are volatile until execution, and the producer
+  resolves raw slot bytes at bind/draw time. `VICTORY_LATE_DESCRIPTOR_AUDIT=1`
+  (diagnostics builds) snapshots the first eight slots of every table bind and
+  every translated-table request per list, and re-reads them at
+  `ExecuteCommandLists`. The 540 s boot `c83-late1` printed **0 changed
+  slots** (512 translated-entry resolutions audited: 511 `Cbv`, 1 texture
+  `Uav`). Disarmed cost is one cached boolean. Negative result, kept as an
+  instrument.
+- **ADR-C83-4 — The 38 MiB shader-visible descriptor heap is the title's
+  frame arena, and page reuse is gated by fence completion.** The
+  1,245,184-descriptor CBV/SRV/UAV heap is placed in title memory (`source=2`,
+  the same range the ledger names `gpu.heap.placed`). The title carves it into
+  128 KiB pages: per-draw descriptor tables, constants and title objects live in
+  a page, and the last `0x18` bytes hold a trailer node `{next, tracker,
+  value}`. On reacquire the title walks the trailer and waits until the
+  tracker's `ID3D12Fence::GetCompletedValue` reaches `value`; a pooled page is
+  reused only when its 56-bit retire token (queue index in the top byte) is
+  reached. Every corrupted tail in Cycles 81–82 ends on a 128 KiB boundary, and
+  `+0x4e9b54a` is that walk dereferencing an overwritten tracker. The contracts
+  that could recycle a page early or write into an idle one were audited by
+  reading and excluded: guest fence publication (`fetch_max`, only from the
+  shared completion page), host completion (only from the completed handler for
+  the asynchronous transport; the IPC-side publish is guarded), one device
+  command queue, bottom-of-pipe writes (staged, applied once at proven
+  completion), rect-list rewrites (host-owned buffers only), and no queue-wait
+  or async-bind timeouts recorded. The Cycle 82 corruption pattern
+  (`ffff007e 00000000 ffff007e ffff007e ffff007e 0f000000`) reads as repeated
+  RGBA8 texels, consistent with a GPU or texel write that the CPU write trap
+  cannot observe. Not root-caused.
+
+#### Live measurements
+
+| boot | source | window | presents | consent | GPU errors | failed samples | refusals | `slow`/max ms | streaks | outcome |
+|---|---|---:|---:|---|---:|---:|---:|---|---|---|
+| `c82-final2` (before) | `25a01603` | 540 s | 1,831 | f1200 | 0 | 0 | 0 | 0 / 51 | 13 | `+0x4e9b54a` |
+| `c83-armed1`² | `7f9dd7a2` | 540 s | n/a | f1800 | n/a | n/a | n/a | n/a | 15 | `+0x23cf683` |
+| `c83-late1` | `46e5a1dd`¹ | 540 s | 2,007 | f1200 | **14,187** | 0 | 0 | 0 / 12 | 13 | survived; post-consent GPU address fault |
+
+¹ Built from the working tree later committed as `46e5a1dd`, before a
+whitespace-only `rustfmt` of the new module; `sha256.before == .after` for all
+three binaries.
+² Launched by an earlier, aborted session of this cycle on the unmodified
+tree; the guest crashed before the host wrote its end-of-boot summaries, so
+only the crash site, the consent frame and the `shot-0060` census (taken at a
+different trajectory point: `18/15/18/15`) are available.
+
+`c83-late1` ran with the heap and late-descriptor audits armed:
+`status=PASS boot_class=presenting-timeout`, `gpu_time buffers=16942
+total_ms=2428 max_ms=12 slow=0`, `pass_sample_failures=0`,
+`host_refused_submissions=0`, `d3dmetal_loaded=False`, `0` survivors. It is
+the first 540 s boot since `c81-tail2` to survive `+0x4e9b54a` (the fault is
+intermittent; `c83-armed1` on the unmodified tree crashed at the other known
+site `+0x23cf683`). Surviving it exposes the post-consent GPU address fault:
+`gpu_fault_summary errors=14187 first_seq=4351 signatures=2`, first fault a
+page fault in render pipeline `17501` (shader `dd5883c2b7346e64`) followed by
+Metal's ignored-submission cascade. Framegraph: f600 `scene_passes=4
+scene_nonzero_pixels=16384`, f1200 `4` passes / 46 draws, f1800 `2` passes /
+5 draws — no lit world. Legal page `shot-0060`: `stretched_rows=18 bands=14
+streak_rows=14 streak_bands=13`, unchanged.
+
+#### Hardware observations
+
+The serialized matrix (`.swarm/bin/c83-validate.sh`, the Cycle 82 matrix
+unchanged because Cycle 83 adds no GPU target) passed **71 of 71 steps** on the
+tree committed as `46e5a1dd`: both optimized `--profile diag` builds,
+`victory-metal` lib 957 passed / 11 ignored, `victory-shader` 460 / 5 ignored,
+`victory-gpu` lib 742 / 1 ignored, `victory-hle` lib 89, every checked-in Metal
+`*_gpu` target for Cycles 66–82 under `MTL_DEBUG_LAYER=1`, one at a time inside
+the GPU lock, the mesh and xmem targets, the ARM64 and Windows `--all-targets`
+checks and `git diff --check`. The new audit is compiled only for the Windows
+diagnostics guest, so no ARM64 test exercises it; its live evidence is the
+`c83-late1` boot. Hardware: Apple M4 Max (16 CPU cores, 64 GiB), macOS 27.0.
+
+#### Negative results
+
+* The `+0x160` projection premise of Cycles 81–82 is false; the per-stage
+  table and heap-plane work targeted a projection that is not there.
+* Record-time versus execute-time descriptor bytes: 0 changes in 540 s.
+* No early-completion or host-write path into title pages was found in the
+  fence, completion-page, bottom-of-pipe, rect-list, queue-wait or async-bind
+  contracts.
+
+#### Open gates
+
+0. Strict world gate: not met (`errors=14,187` when the guest survives; 4
+   scene passes peak; no lit world frame).
+1. Text streaks: 13, unchanged. Next: capture the streaked draws (not the
+   870-vertex paragraph) and compare per-glyph x on the GPU output.
+2. `+0x4e9b54a`: mechanism known (128 KiB arena page trailer overwritten while
+   pooled), writer unknown. Next: a host-side check that no GPU write range
+   (UAV, copy destination, texel copy) covers a live page trailer.
+3. Post-consent GPU address fault: named to render pipeline `17501`
+   (`dd5883c2b7346e64`) at `seq=4351`; not fixed.
+4. `compute_dispatch_placeholder` remains ~21,000/boot.
+
+Evidence: `.swarm/logs/c83-{armed1,late1}/`, `.swarm/logs/c83-validation-*`,
+`.swarm/reports/c83-codex-world.md`.
