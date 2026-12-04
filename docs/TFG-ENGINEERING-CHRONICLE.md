@@ -51,6 +51,7 @@ Every engineering cycle follows an evidence-driven loop:
 | Cycle 85 | `37c24bc0`, `1008b558` | Fence-retained `TitleMemory` share-buffer retirement + translated-binding fault capture; descriptor rebasing for share allocations above 4 GiB | `c85-armed1/2` crossed consent at f1800 (`2,084` / `2,056` presents), **`0` GPU faults**, `gpu_time max_ms=53 / 30 slow=0`, `0` refusals, `0` failed samples; both ended on `+0x4e9b54a` (`read 0xc`); `c85-armed3` (uncrossed) 15,738 presents, `host p99 = 0.758 ms`, `0` errors | `0` | 0 refused | `0` | `c85_title_memory_lifetime_gpu` PASS under `MTL_DEBUG_LAYER=1`; `victory-metal` 958 passed, `victory-gpu` 744 passed, all-targets clean; world gate open pending `+0x4e9b54a` |
 | Cycle 86 | `724257ea`, `e7b450bc` | Guard resolved and translated UAV binds against placed-heap trailer overlaps (`resolve_descriptor` + `guard_uav_range`), `u64` range-end overflow checks, and synthetic streak/overlap/UAV GPU proofs | `c86-final-retry` (`724257ea`, f1800): `2,072` presents, **`0` GPU faults**, `max_ms=15 slow=0`, ended on `+0x4e9b54a`; `c86-final-translated-uav` (`e7b450bc`, f1800): **clean 540 s survival** (`2,188` presents, `0` crashes, `0` refusals, `max_ms=66 slow=0`, `host p99=6.154 ms`), but `gpu_fault_summary errors=10,726` starting at `sub=4513` (`pass=6 render pipe=13104 shader=e52fc000212c4ac4`) | `0` | 0 refused | `0` | 16/16 `c86-continuation-validation.sh` steps PASS (`MTL_DEBUG_LAYER=1`); first live post-consent world lights observed on screen; world gate open pending `pipe=13104` page fault & UI streaks |
 | Cycle 87 | `4c688720`, `6d1fd6a7`, `ce1da3fc`, `9f5ee712` | **UI text streaks eliminated (`13 → 0` bands):** extrapolate all floating-point attributes (`p0 + p2 - p1`, including UVs) on the 4th synthesized corner of direct CPU-expanded rect lists; per-encoder fault argument/buffer detail capture + compute `Affected` encoder bindings | `c87-final2-rectuv` (`9f5ee712`, f1800): **`shot-0060.png` `streak_bands=0`, `stretched_rows=0`**, `2,036` presents, **`0` GPU faults**, `gpu_time max_ms=42 slow=0`, `0` refusals, `host p50/p95/p99 = 0.004 / 2.030 / 4.190 ms`; exited at 177 s on `+0x4e9b54a` (`read 0xc`) | `0` | 0 refused | `0` | **17/17** `c87-validation-rectuv` steps PASS (`MTL_DEBUG_LAYER=1`, incl. `c73_ui_streak_gpu`); UI streak gate **CLOSED**; world gate open pending `+0x4e9b54a` & post-consent world fault |
+| Cycle 88 | `ca5a6e43`, `5c749da7`, `502ae99f` | Order native fence publication after guest writebacks; preserve existing reservations on `XMem` sub-commit; bind full-size zero `empty_view_metadata` fallback + declare cached whole-heap targets resident | `c88-final` (`502ae99f`, f1800): `2,025` presents, **`0` GPU faults**, `0` refusals, `0` failed samples, `shot-0060.png` 392 KiB clean UI; **perf regression from `502ae99f` per-draw `useResource(READ\|WRITE)`** (`encode 624→36,757 ms`, `host p99 4.19→105.8 ms`, `gpu_time slow=1 max=1,057 ms`); exited on `+0x4e9b54a` | `0` | 0 refused | `0` | **19/19** `c88-validation-final` steps PASS; `main` held at `cycle-87` until Cycle 89 moves whole-heap residency to `MTLResidencySet` to remove the 59× encode regression |
 
 ---
 
@@ -1615,3 +1616,27 @@ Evidence: `.swarm/logs/c86-{final-retry,final-translated-uav}/`, `.swarm/logs/c8
 2. **`+0x4e9b54a` (`read 0xc`) & post-consent world faults (`pipe=13104` / `pipe=14310`):** sole remaining focus for Cycle 88.
 
 Evidence: `.swarm/logs/c87-{probe,final,final2-rectuv}/`, `.swarm/logs/c87-final2-rectuv.streak.log`, `.swarm/logs/c87-validation-rectuv-runner.log`, `.swarm/reports/c87-codex-summary.md`.
+
+### Cycle 88 — Fence/Writeback Ordering, `XMem` Sub-Commit Preservation, and Whole-Heap Residency Regression Audit
+
+**Commits (`integrate/metal-arm64`).**
+- `ca5a6e43` — **Order native fence publication after guest writebacks.** Ensures guest-visible native fence completion is published only after staged bottom-of-pipe writebacks complete (`crates/victory-gpu/src/native_metal/queue.rs`, `telemetry.rs`).
+- `5c749da7` — **Preserve existing reservations on `XMem` sub-commit.** Prevents `XMem` sub-commits from clobbering existing virtual/share reservations (`crates/victory-hle/src/modules/xmem.rs`, `xmem/share.rs`).
+- `502ae99f` — **Bind safe view metadata and declare cached heap targets.** Allocates a full `HEAP_VIEWS * 16` zero-initialized `empty_view_metadata` fallback buffer when `VIEW_ADDRESSES` / `VIEW_STRIDES` tables are absent (replacing an 8-byte placeholder), and emits `useResource(READ | WRITE)` for cached whole-heap targets in `flush_abi` (`crates/victory-metal/src/macos/device.rs`, `whole_heap_cache.rs`, `c70d_whole_heap_gpu.rs`, `c84_memory_space_mesh_gpu.rs`).
+
+**Validation.** `c88-validation-final.sh`: **19/19 passed, 0 failed** (all 17 Cycle 87 steps plus `c70d_whole_heap_gpu` and `c88-whole-heap-residency-list`).
+
+**Live measurement (`c88-final`, `502ae99f`, M4 Max, `--profile diag`, 1280×720, f1800 consent, 540 s window).**
+- `presenting_frames = 2,025`, `gpu_fault_summary errors = 0`, `host_refused_submissions = 0`, `sample_failures = 0`, `survivors = 0`, exited on `+0x4e9b54a` (`exit 5`).
+- **Critical performance regression caught by Architect audit:** Pushing all `whole_heap_cache` targets into `resources` with `MTL_RESOURCE_USAGE_READ | MTL_RESOURCE_USAGE_WRITE` on **every** `flush_abi` call caused:
+  - `encode`: `624 ms (max 3 ms)` → **`36,757 ms (max 1,769 ms)`** (**59× slower**)
+  - `submit_hold`: `4,808 ms (max 29 ms)` → **`113,872 ms (max 5,441 ms)`** (**24× slower**)
+  - `gpu_time`: `3,117 ms (max 42 ms, slow=0)` → **`22,728 ms (max 1,057 ms, slow=1)`** (**7.3× slower**, due to `READ | WRITE` hazard serialization)
+  - `host p99`: `4.190 ms` → **`105.832 ms`** (**25× slower**)
+- Because of this regression, **`main` is held at `cycle-87` (`2ea32c50`)** while `integrate/metal-arm64` is pushed for Cycle 89 to move whole-heap residency into the persistent `MTLResidencySet` (or deduplicated once-per-encoder batching without spurious `WRITE` hazards) before fast-forwarding `main`.
+
+**Open gates.**
+0. **Perf regression in `502ae99f` (`device.rs:16358`):** P0 first fix for Cycle 89 — restore `encode < 1 s`, `host p99 < 5 ms`, and `gpu_time slow == 0`.
+1. **`+0x4e9b54a` (`read 0xc`) & strict lit-world gate:** primary Cycle 89 target after fixing `502ae99f` residency overhead.
+
+Evidence: `.swarm/logs/c88-final/`, `.swarm/logs/c88-final.runner.log`, `.swarm/logs/c88-validation-final*.log`.
