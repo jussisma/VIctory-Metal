@@ -1471,7 +1471,7 @@ fn submit_native_segment(segment: producer::NativeSegment) {
         return;
     }
     #[cfg(windows)]
-    let (heap_order, heap_changes) = {
+    let (_heap_order, heap_changes) = {
         use crate::descriptor::native_heap;
         let started = Instant::now();
         let mut execution = native_heap::ExecuteCapture::default();
@@ -1503,17 +1503,16 @@ fn submit_native_segment(segment: producer::NativeSegment) {
                 plans.splice(0..0, std::iter::repeat_with(Vec::new).take(count));
             }
         }
-        (Some(guard), heap_changes)
+        (guard, heap_changes)
     };
     #[cfg(not(windows))]
-    let (heap_order, heap_changes): (Option<()>, bool) = (None, false);
+    let heap_changes = false;
 
     let plan_slices: Vec<&[bindings::RootArgument]> = plans.iter().map(Vec::as_slice).collect();
     let submit_started = Instant::now();
     let submitted =
         submit_list_batch_with_root_arguments_and_writes(&submissions, &plan_slices, writes, 0);
     EXEC_SUBMIT_US.fetch_add(micros(submit_started.elapsed()), Ordering::Relaxed);
-    let _ = heap_order;
     match submitted {
         Ok(None) => {}
         Ok(Some(NativeDispatch::Native {
@@ -1658,6 +1657,9 @@ pub(crate) fn enqueue_native_segments(
         if segment.waits.is_empty() && !state.is_busy(queue_id) {
             drop(state);
             submit_native_segment(segment);
+            // Its completion can unblock another queue. The segment has
+            // released the descriptor heap guard before we submit that work.
+            pump_native_held_if_free();
             continue;
         }
         NATIVE_HELD_SEGMENTS.fetch_add(1, Ordering::Relaxed);
@@ -4510,11 +4512,20 @@ pub fn submit_recorded_batch_with_root_arguments(
     plans: &[&[bindings::RootArgument]],
     record_us: u64,
 ) -> Result<NativeDispatch, NativeQueueError> {
-    submit_recorded_batch_with_root_arguments_and_writes(submissions, plans, Vec::new(), record_us)
+    let result = submit_recorded_batch_with_root_arguments_and_writes(
+        submissions,
+        plans,
+        Vec::new(),
+        record_us,
+    );
+    if result.is_ok() {
+        pump_native_held_if_free();
+    }
+    result
 }
 
 #[cfg(any(windows, test, target_os = "macos"))]
-pub(crate) fn submit_recorded_batch_with_root_arguments_and_writes(
+fn submit_recorded_batch_with_root_arguments_and_writes(
     submissions: &[SubmissionV3],
     plans: &[&[bindings::RootArgument]],
     writes: Vec<BottomOfPipeWrite>,
@@ -4604,13 +4615,11 @@ pub(crate) fn submit_recorded_batch_with_root_arguments_and_writes(
         Ok((dispatch, timing)) => {
             // A carried batch ends any no-client deferral streak.
             deferred_batches_reset();
-            // Retire anything the GPU finished while this batch was in flight.
-            // The queue lock is released above, so this is one atomic load on
-            // the caller's thread, never a wait: a title that waits on the
-            // previous frame's fence sees it move on the next submission even
-            // if it never calls GetCompletedValue.
+            // Publish completed writes and fences here. A list submitter can
+            // still hold the descriptor heap guard. Pumping a newly ready
+            // segment here would acquire that guard again on this thread.
             POST_SUBMIT_POLLS.fetch_add(1, Ordering::Relaxed);
-            poll_native_fence();
+            poll_native_fence_inner();
             if let Some(timing) = timing {
                 // `gpu_us` is 0: the kind 5 reply carries a status only. The
                 // host's completion still advances the shared fence page
@@ -4833,7 +4842,12 @@ pub(crate) fn submit_list_batch_with_root_arguments(
     plans: &[&[bindings::RootArgument]],
     record_us: u64,
 ) -> Result<Option<NativeDispatch>, NativeQueueError> {
-    submit_list_batch_with_root_arguments_and_writes(submissions, plans, Vec::new(), record_us)
+    let result =
+        submit_list_batch_with_root_arguments_and_writes(submissions, plans, Vec::new(), record_us);
+    if matches!(result, Ok(Some(_))) {
+        pump_native_held_if_free();
+    }
+    result
 }
 
 #[cfg(any(windows, test, target_os = "macos"))]
@@ -9629,6 +9643,84 @@ mod tests {
         handle.join().expect("server thread finished");
         let _ = std::fs::remove_file(&path);
         crate::fence::let_go(fence);
+    }
+
+    #[test]
+    fn c94_post_submit_retires_writes_without_pumping_another_queue() {
+        let _serial = serialized();
+        native_queue_reset();
+        reset_sequences(1);
+
+        let path = test_page("c94-post-submit");
+        let (ready, ready_rx) = mpsc::channel();
+        let (sent, sent_rx) = mpsc::channel();
+        let host_path = path.clone();
+        let (endpoint, host) = page_host(ready, move |stream| {
+            let page = crate::native_metal::fence_page_guest::GuestFencePage::open(&host_path)
+                .expect("host completion page");
+            for expected in [1, 2] {
+                let (kind, payload) = read_frame(stream);
+                assert_eq!(kind, KIND_SUBMISSION_V3);
+                let sequence = u32::from_le_bytes(payload[6..10].try_into().unwrap());
+                assert_eq!(sequence, expected);
+                page.publish(u64::from(sequence));
+                let reply = victory_metal::wire::encode_reply(&victory_metal::wire::Reply {
+                    sequence,
+                    status: ReplyStatus::Ok,
+                })
+                .expect("encode reply");
+                sent.send(sequence).expect("record sequence");
+                write_frame(stream, KIND_SUBMISSION_V3, &reply);
+            }
+        });
+        native_queue_install_client(
+            WireV3Client::connect_with_fence_page(&endpoint, &SECRET, TEST_TIMEOUT, Some(path.clone()))
+                .expect("connect client"),
+        );
+        ready_rx.recv_timeout(TEST_TIMEOUT).expect("page registered");
+
+        let mut gate = 0u32;
+        let address = (&mut gate as *mut u32) as u64;
+        let mut waiting = MetalList::new(0xC94_B1).expect("waiting list");
+        waiting
+            .defer_wait(crate::hold::ValueWait {
+                address,
+                bytes: 4,
+                comparison: 3,
+                reference: 42,
+                mask: u64::MAX,
+            })
+            .expect("record Wait32");
+        waiting.producer_mut().present(2, 0).expect("waiting present");
+        waiting.close().expect("close waiting list");
+        enqueue_native_segments(0x200, waiting.take_segments());
+        assert!(sent_rx.try_recv().is_err(), "Wait32 starts unsatisfied");
+
+        let writes = vec![BottomOfPipeWrite {
+            address,
+            what: crate::queue::Written::Value(42),
+            bytes: 4,
+        }];
+        // This is the submit path used while the Windows descriptor heap
+        // guard is held. Completing A may satisfy B without submitting B here.
+        submit_list_batch_with_root_arguments_and_writes(
+            &[submission(producer::UNASSIGNED_SEQUENCE, 0xC94_A1, 1)],
+            &[],
+            writes,
+            0,
+        )
+        .expect("signal submission")
+        .expect("a frame was submitted");
+        assert_eq!(sent_rx.recv_timeout(TEST_TIMEOUT).unwrap(), 1);
+        assert_eq!(gate, 42, "post-submit polling still retires writes");
+        assert!(sent_rx.try_recv().is_err(), "queue B waits for the outer pump");
+
+        pump_native_held_if_free();
+        assert_eq!(sent_rx.recv_timeout(TEST_TIMEOUT).unwrap(), 2);
+        assert!(native_held_is_empty());
+        native_queue_reset();
+        host.join().expect("host completed both submissions");
+        std::fs::remove_file(path).expect("remove test completion page");
     }
 
     #[test]
