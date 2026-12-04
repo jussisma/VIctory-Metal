@@ -2,7 +2,7 @@
 //! to begin. Ours is a clock started by the first interval set, ticking
 //! once per interval; the token is the frame number. Each event kind
 //! (origin, vblank, flip) happens once per tick, so two waits for the same
-//! kind never end on the same tick: Grand Theft Auto VI polls the origin
+//! kind never end on the same tick: the guest polls the origin
 //! with "token on time-out" (starting its next frame at once) and is paced
 //! by a blocking wait for the flip before each present.
 //!
@@ -126,7 +126,11 @@ fn next_tick(kind: u32, limit: Duration) -> (u64, Duration) {
         interval: SIXTIETH,
         first: 0,
     });
-    let elapsed = c.start.elapsed().as_nanos();
+    #[cfg(not(test))]
+    let elapsed = c.start.elapsed();
+    #[cfg(test)]
+    let elapsed = tests::elapsed(c.start);
+    let elapsed = elapsed.as_nanos();
     let interval = c.interval.as_nanos().max(1);
     let tick = (c.first + (elapsed / interval) as u64).max(last(kind).load(Ordering::Relaxed) + 1);
     let at = u128::from(tick - c.first) * interval;
@@ -154,13 +158,11 @@ pub(crate) extern "system" fn wait(
     // The tick is only logged (diagnostics); taking it is what counts.
     #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
     let (tick, wait) = next_tick(kind, limit);
-    let hr = if wait > limit {
-        std::thread::sleep(limit);
-        TIMEOUT
-    } else {
-        std::thread::sleep(wait);
-        S_OK
-    };
+    #[cfg(not(test))]
+    std::thread::sleep(wait.min(limit));
+    #[cfg(test)]
+    tests::sleep(wait.min(limit));
+    let hr = if wait > limit { TIMEOUT } else { S_OK };
     #[cfg(feature = "diagnostics")]
     {
         WAITS[0].fetch_add(1, Ordering::Relaxed);
@@ -232,6 +234,28 @@ pub(crate) extern "system" fn statistics(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
+
+    static TEST_CLOCK: Mutex<()> = Mutex::new(());
+    thread_local! {
+        static ELAPSED: Cell<Option<Duration>> = const { Cell::new(None) };
+    }
+
+    pub(super) fn elapsed(start: Instant) -> Duration {
+        ELAPSED.get().unwrap_or_else(|| start.elapsed())
+    }
+
+    pub(super) fn sleep(duration: Duration) {
+        if let Some(elapsed) = ELAPSED.get() {
+            ELAPSED.set(Some(elapsed + duration));
+        } else {
+            std::thread::sleep(duration);
+        }
+    }
+
+    fn reset_elapsed() {
+        ELAPSED.set(Some(Duration::ZERO));
+    }
 
     #[test]
     fn a_test_frame_rate_changes_the_interval_only_when_valid() {
@@ -246,21 +270,23 @@ mod tests {
     }
 
     #[test]
-    fn waits_end_on_ticks_and_count_frames() {
+    fn c93_waits_end_on_ticks_and_count_frames() {
+        let _guard = TEST_CLOCK.lock().unwrap();
         let null = std::ptr::null();
-        // 50 ms ticks: with 2 ms ticks a thread woken a few ms late finds the
-        // next tick ready, and a wait with no time-out does not time out.
+        // Drive virtual time so scheduler oversleep cannot turn the following
+        // zero-timeout poll into a successful wait on an already-passed tick.
         assert_eq!(set_interval(null, null, 50_000, 1, 0), S_OK);
+        reset_elapsed();
         let mut first = 0;
         assert_eq!(wait(null, 0, 1_000, std::ptr::null(), 0, &mut first), S_OK);
-        let before = Instant::now();
+        let before = elapsed(Instant::now());
         let mut second = 0;
         assert_eq!(wait(null, 0, 1_000, std::ptr::null(), 0, &mut second), S_OK);
         assert!(second > first);
-        // A wait that ended on its tick, not on its 1 s time-out. The
-        // bound is wide because a busy CI host can wake a thread late.
-        assert!(before.elapsed() < Duration::from_millis(500), "{:?}", before.elapsed());
+        assert_eq!(elapsed(Instant::now()) - before, Duration::from_millis(50));
+        let previous = second;
         assert_eq!(wait(null, 0, 0, std::ptr::null(), 0, &mut second), TIMEOUT);
+        assert_eq!(second, previous);
         // Tokens count frames, a frame started early on a time-out too.
         let mut early = 0;
         let flags = TOKEN_ON_TIMEOUT;
@@ -277,9 +303,8 @@ mod tests {
         // origin poll that times out (and starts the frame), then a
         // blocking flip wait. Each flip takes its own tick.
         const FLIP: u32 = 2;
-        // 50 ms ticks: a thread woken 15-30 ms late on a busy host (seen with
-        // 5 ms ticks) still makes its tick.
         assert_eq!(set_interval(null, null, 50_000, 3, 0), S_OK);
+        reset_elapsed();
         let mut token = 0;
         let flips: Vec<u64> = (0..4)
             .map(|_| {
@@ -297,15 +322,15 @@ mod tests {
         assert!(tick > flips[3]);
         // A flip wait begun after its tick passed (two ticks missed) ends at
         // once, on the latest tick passed; the next one waits for the next.
-        std::thread::sleep(Duration::from_millis(110));
-        let before = Instant::now();
+        sleep(Duration::from_millis(110));
+        let before = elapsed(Instant::now());
         assert_eq!(wait(null, FLIP, u32::MAX, std::ptr::null(), 0, &mut token), S_OK);
-        // The next tick is about 40 ms away, so 30 ms still tells "at once" from "waited".
-        assert!(before.elapsed() < Duration::from_millis(30), "{:?}", before.elapsed());
+        assert_eq!(elapsed(Instant::now()), before);
         let late = LAST[2].load(Ordering::Relaxed);
-        assert!(late >= flips[3] + 2, "{late} after {}", flips[3]);
+        assert_eq!(late, flips[3] + 2);
         assert_eq!(wait(null, FLIP, u32::MAX, std::ptr::null(), 0, &mut token), S_OK);
         assert_eq!(LAST[2].load(Ordering::Relaxed), late + 1);
+        assert_eq!(elapsed(Instant::now()) - before, Duration::from_millis(40));
     }
 
     /// Two waits for one kind that begin together (two threads) take two
@@ -313,6 +338,10 @@ mod tests {
     /// none. The old code marked the tick after the sleep, so both got it.
     #[test]
     fn waits_begun_together_take_different_ticks() {
+        let _guard = TEST_CLOCK.lock().unwrap();
+        let null = std::ptr::null();
+        assert_eq!(set_interval(null, null, 50_000, 1, 0), S_OK);
+        reset_elapsed();
         const VBLANK: u32 = 1;
         let long = Duration::from_secs(1);
         let (first, _) = next_tick(VBLANK, long);
