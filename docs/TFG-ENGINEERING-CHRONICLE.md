@@ -48,6 +48,7 @@ Every engineering cycle follows an evidence-driven loop:
 | Cycle 82 | `4f0b256e`, `3e8dbea4`, `a74a6770` (reverted at `25a01603`) | Opt-in placed-heap tail write trap (`PAGE_READONLY` + VEH, Rosetta poll re-arm) naming 8,287 guest write RIPs; fault-recorder recent-encoder binding/draw attribution and `offset > length` refusal; per-stage translated-heap plane proven then reverted | `c82-final2` binary-identical, consent f1200, 1,831 presents | 0 | 0 (17,562 encoded) | 0 | 71/71 validation steps on `25a01603`; `gpu_time slow=0`, `errors=0`, legal-page streaks unchanged (13); still crashes at `+0x4e9b54a`; one control f1800 frame enumerated 34 passes but no lit world |
 | Cycle 83 | `46e5a1dd` | Record-time versus execute-time descriptor audit (0 changed slots in 540 s); the text constant block's `+0x160` is an embedded view descriptor, not a projection; the shader-visible descriptor heap is the title's 128 KiB-page frame arena whose trailer reuse is gated by fence completion | `c83-late1` binary-identical, consent f1200, 2,007 presents, survived `+0x4e9b54a` for 540 s, `gpu_time slow=0`, but `gpu_fault_summary errors=14,187` (render pipeline 17501) | `0` | 0 refused | `0` | 71/71 validation steps; streaks unchanged (13); world gate open at 4 scene passes; neither Cycle 83 defect fixed |
 | Cycle 84 | `c590b2d6`, `c4c5f5ac`, `791b1cee`, `d21a5780`, `c30637f9` | Live daemon now forwards the title-memory map (the `MEMORY_SPACE` page table was never bound: `no_map 456,803 → 0`), contiguous title views coalesced before the 65,536-range cap (pages 107,120 → 310,496), opt-in GPU-write overlap watch with a separate placed-heap budget, mesh-stage `MEMORY_SPACE` GPU proof | `c84-final` binary-identical, consent f1200, 1,999 presents, survived 540 s, `gpu_time slow=0`, but `gpu_fault_summary errors=9,168` (`532abaa4a35ce207`, `dd5883c2b7346e64`); `c84-armed1/2` 0 GPU errors until `+0x4e9b54a` | `0` | 0 refused | `0` | 74/74 validation steps; 0 placed-heap GPU-write overlaps; world gate open at 4 scene passes |
+| Cycle 85 | `37c24bc0`, `1008b558` | Fence-retained `TitleMemory` share-buffer retirement + translated-binding fault capture; descriptor rebasing for share allocations above 4 GiB | `c85-armed1/2` crossed consent at f1800 (`2,084` / `2,056` presents), **`0` GPU faults**, `gpu_time max_ms=53 / 30 slow=0`, `0` refusals, `0` failed samples; both ended on `+0x4e9b54a` (`read 0xc`); `c85-armed3` (uncrossed) 15,738 presents, `host p99 = 0.758 ms`, `0` errors | `0` | 0 refused | `0` | `c85_title_memory_lifetime_gpu` PASS under `MTL_DEBUG_LAYER=1`; `victory-metal` 958 passed, `victory-gpu` 744 passed, all-targets clean; world gate open pending `+0x4e9b54a` |
 
 ---
 
@@ -1530,3 +1531,30 @@ Hardware: Apple M4 Max (16 CPU cores, 64 GiB), macOS 27.0.
 Evidence: `.swarm/logs/c84-{probe1,armed1,armed2,final}/`,
 `.swarm/logs/c84-validation-*`,
 `.swarm/reports/c84-opus-memory-space-and-world.md`.
+
+### Cycle 85 — Fence-Safe `TitleMemory` Retirement and >4 GiB Share Descriptor Rebasing
+
+**Hypothesis.** The residual post-consent GPU page faults in `c84-final` (`532abaa4a35ce207`, `dd5883c2b7346e64`, `errors=9,168` during 6,028 `TitleMemory` updates) were caused by either (a) releasing or unmapping share-backed `MTLBuffer`s referenced by an in-flight `TitleMemory` page table before GPU completion, or (b) 32-bit byte-offset overflow when a `TitleMemory` descriptor addressed a share allocation larger than 4 GiB.
+
+**Commits (`integrate/metal-arm64`).**
+- `37c24bc0` — **Fence-retained `TitleMemory` share retirement & translated-binding capture.** Retains share-backed `MTLBuffer`s referenced by published `TitleMemory` page tables until the GPU completion fence retires the submissions that bound them, keeps residency consistent across updates, and extends `gpu_fault.rs` to capture translated bindings on faulted encoders. Adds `c85_title_memory_lifetime_gpu` (`MTL_DEBUG_LAYER=1`).
+- `1008b558` — **Rebase `TitleMemory` descriptors for shares above 4 GiB.** Rebases descriptor base GPU addresses and offsets when a share-backed mapping exceeds the 32-bit offset window so `TitleMemory` entries never wrap or point out of bounds.
+
+**Live measurements (Apple M4 Max, `--profile diag`, 1280×720, 540 s window, fault recorder armed, framegraph `every:600`).**
+
+| boot | source | consent | presents | GPU errors | `slow` / max ms | failed samples | refused | host p50/p95/p99 (ms) | outcome |
+|---|---|---|---:|---:|---|---:|---:|---|---|
+| `c85-armed1` | `37c24bc0` | f1800 | 2,084 | **0** | 0 / 53 | 0 | 0 | 0.005 / 2.163 / 4.193 | `+0x4e9b54a` (`read 0xc`) |
+| `c85-armed2` | `1008b558` | f1800 | 2,056 | **0** | 0 / 30 | 0 | 0 | 0.005 / 1.751 / 3.486 | `+0x4e9b54a` (`read 0xc`) |
+| `c85-armed3` | `1008b558` | uncrossed (driver stopped) | 15,738 | **0** | 0 / 4 | 0 | 0 | 0.003 / 0.719 / 0.758 | clean 540 s UI timeout |
+
+**Validation.** `c85_title_memory_lifetime_gpu` and `c84_memory_space_mesh_gpu` passed under `MTL_DEBUG_LAYER=1` inside `gpu-lock` (alongside steps 1–48 of the Cycle 85 matrix); `victory-metal --lib` (958 passed, 11 ignored), `victory-gpu --lib`, ARM64 + Windows `--all-targets` checks, and `git diff --check` all passed.
+
+**Negative results & operational note.** Both post-consent boots (`c85-armed1`, `c85-armed2`) recorded `0` GPU faults and `gpu_time slow=0`, but both terminated on the intermittent `+0x4e9b54a` (`read 0xc`) crash before surviving a full 540 s post-consent world window, so a 540 s post-consent survival run without `+0x4e9b54a` is still required to confirm the `c84-final` fault class (`errors=9,168`) is fully closed. The UI text-streak family (`9518..9535`) was not modified this cycle.
+
+**Open gates.**
+0. **Strict world gate:** not met (`c85-armed1/2` hit `0` GPU errors and `max_ms=30–53`, but exited on `+0x4e9b54a` at ~2,060 presents before 20+ lit world passes).
+1. **`+0x4e9b54a` (`read 0xc`):** remains the primary obstacle to surviving into the 3D world; shader UAV stores and host-side share writes remain the unexcluded channels.
+2. **UI text streaks (`9518..9535`, `slot 3`, stride 16, `±32765` / `+32764` corners):** next UI target.
+
+Evidence: `.swarm/logs/c85-{armed1,armed2,armed3}/`, `.swarm/logs/c85-validation-*`.
