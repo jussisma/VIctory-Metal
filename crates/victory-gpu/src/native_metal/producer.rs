@@ -1890,6 +1890,7 @@ struct ComputeState {
     /// [`GraphicsState::emitted_user_data_dwords`]).
     emitted_user_data_dwords: u32,
     views: BTreeMap<u16, RootBufferView>,
+    unavailable_views: BTreeMap<u16, ProducerError>,
     tables: BTreeMap<(u16, u16), DescriptorTableV3>,
     /// Descriptor-table binds owned by the stage that reads the root slot (see
     /// [`GraphicsState::stage_tables`]).
@@ -4806,9 +4807,40 @@ impl MetalProducer {
                 OP_SET_ROOT_BUFFER_VIEW,
             ));
         }
+        self.record_root_argument(RootArgument::root_view(view.slot, space, view.length as u32))?;
+        self.compute.unavailable_views.remove(&view.slot);
         self.compute.views.insert(view.slot, view);
         self.note_bound_root_view(RootSignatureStage::Compute, &view, view.length as u32);
-        self.record_root_argument(RootArgument::root_view(view.slot, space, view.length as u32))
+        Ok(())
+    }
+
+    /// Records a failed void root-view setter. A dispatch that consumes this
+    /// slot must fail, even if an earlier setter left a valid view there.
+    #[cfg(any(windows, test))]
+    pub(crate) fn set_unavailable_compute_view(&mut self, slot: u16, error: ProducerError) {
+        self.compute.views.remove(&slot);
+        self.compute.user_data_roots.remove(&slot);
+        self.compute.stage_roots.remove(&slot);
+        if self.compute.constants.remove(&slot).is_some() {
+            self.invalidate_packed_constants(RootSignatureStage::Compute);
+        }
+        self.compute.unavailable_views.insert(slot, error);
+    }
+
+    fn validate_compute_views(&self) -> Result<(), ProducerError> {
+        let stages = self.compute.stage_user_data.as_deref();
+        for (&slot, error) in &self.compute.unavailable_views {
+            if stages.is_none_or(|stages| {
+                stages.iter().any(|stage| {
+                    stage.entries.iter().any(|entry| {
+                        entry.root == RootType::Descriptor && u16::from(entry.slot) == slot
+                    })
+                })
+            }) {
+                return Err(error.clone());
+            }
+        }
+        Ok(())
     }
 
     /// A compute descriptor table (already resolved to buffer ranges).
@@ -6773,6 +6805,7 @@ impl MetalProducer {
     /// dispatch had it. The caller then pushes the dispatch command itself,
     /// which fits in the one slot this reservation leaves free.
     fn begin_compute_dispatch(&mut self, pipeline_id: u64) -> Result<(), ProducerError> {
+        self.validate_compute_views()?;
         if self.pass_open {
             // Unreachable: every compute entry point closes the pass first.
             // A compute bind inside a render pass would be encoded by the
@@ -10220,6 +10253,48 @@ mod tests {
             .set_compute_threadgroup_size([64, 1, 1])
             .expect("threadgroup size");
         producer
+    }
+
+    #[test]
+    fn c95_unavailable_compute_view_fails_only_a_dispatch_that_may_read_it() {
+        let mut list = MetalList::new(0xC95).expect("list");
+        let producer = list.producer_mut();
+        producer.set_compute_pipeline(1).expect("pipeline");
+        producer.set_compute_threadgroup_size([1, 1, 1]).expect("threadgroup");
+        let view = RootBufferView {
+            slot: 2,
+            allocation_id: 1,
+            generation: 1,
+            offset: 0,
+            length: 64,
+        };
+        producer.set_compute_root_buffer_view(view).expect("first binding");
+        let error = ProducerError::unresolved("test compute root view");
+        producer.set_unavailable_compute_view(view.slot, error.clone());
+        assert_eq!(producer.dispatch(1, 1, 1), Err(error.clone()));
+        assert!(producer.commands().is_empty(), "the old view must not dispatch");
+
+        producer.bind_stage_user_data(RootSignatureStage::Compute, Arc::from([]));
+        producer.dispatch(1, 1, 1).expect("layout has no root views");
+        producer.bind_stage_user_data(
+            RootSignatureStage::Compute,
+            Arc::from([StageUserData {
+                stage: UserDataStage::Compute,
+                dwords: 1,
+                entries: vec![victory_shader::emit::UserData {
+                    index: 0,
+                    slot: 2,
+                    root: RootType::Descriptor,
+                    dword: 0,
+                }],
+                title_memory: false,
+                tables: Vec::new(),
+            }]),
+        );
+        assert_eq!(producer.dispatch(1, 1, 1), Err(error));
+        producer.set_compute_root_buffer_view(view).expect("replacement");
+        producer.dispatch(1, 1, 1).expect("the replacement can dispatch");
+        list.close().expect("the list itself has no failed dispatch");
     }
 
     /// A compute root UAV reaches the dispatch as exactly one binding, with

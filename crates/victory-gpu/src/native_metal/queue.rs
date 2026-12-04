@@ -9646,6 +9646,93 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_os = "macos")]
+    #[ignore = "requires an exclusive Metal device"]
+    fn c95_unused_compute_view_preserves_wait64_writer_on_gpu() {
+        use victory_metal::MetalTransport;
+        use victory_metal::fence_page::FencePageMapping;
+        use victory_metal::macos::device::DirectMetalTransport;
+        use victory_metal::wire_v3::RootBufferView;
+
+        struct MetalSink {
+            transport: DirectMetalTransport,
+            buffer: victory_metal::VmBufferId,
+            sequence: Option<u32>,
+        }
+
+        impl V3Sink for MetalSink {
+            fn send(&mut self, bytes: &[u8]) -> Result<ReplyStatus, NativeQueueError> {
+                let frame = decode_submission_v3(bytes).expect("encoded frame");
+                let allocations = std::collections::HashMap::from([((1, 1), self.buffer)]);
+                let reply = self.transport.submit_v3(&frame, &allocations).expect("Metal submit");
+                self.sequence = Some(frame.sequence);
+                Ok(reply.status)
+            }
+
+            fn last_wire_sequence(&self) -> Option<u32> {
+                self.sequence
+            }
+        }
+
+        #[repr(align(16384))]
+        struct Output([u32; 4096]);
+
+        let _serial = serialized();
+        native_queue_reset();
+        reset_sequences(1);
+        let path = test_page("c95-wait64-metal");
+        let page = Arc::new(FencePageMapping::open_or_create(&path).expect("completion page"));
+        let mut output = Box::new(Output([0; 4096]));
+        let transport = DirectMetalTransport::new().expect("Metal device");
+        transport.attach_shared_fence_page(Arc::clone(&page)).expect("attach page");
+        // SAFETY: output is page-aligned and outlives the transport and GPU work.
+        let buffer = unsafe { transport.register_zerocopy(output.0.as_mut_ptr().cast(), 16384) }
+            .expect("register output");
+        let pipeline = transport.compile_msl(
+            "kernel void store_value(device uint *out [[buffer(0)]]) { out[0] = 95; }",
+            "store_value",
+        ).expect("compile kernel");
+        let mut queue = NativeQueue::new(MetalSink { transport, buffer, sequence: None });
+
+        let mut cell = 0u64;
+        let address = (&mut cell as *mut u64) as u64;
+        let wait = crate::hold::ValueWait {
+            address, bytes: 8, comparison: 7, reference: 1 << 32, mask: u64::MAX,
+        };
+        let mut writer = MetalList::new(0xC95_01).expect("writer list");
+        let producer = writer.producer_mut();
+        producer.set_compute_pipeline(pipeline.0).expect("pipeline");
+        producer.set_compute_threadgroup_size([1, 1, 1]).expect("threadgroup");
+        producer.bind_stage_user_data(producer::RootSignatureStage::Compute, Arc::from([]));
+        producer.set_unavailable_compute_view(5, ProducerError::unresolved("unused root view"));
+        producer.set_compute_root_buffer_view(RootBufferView {
+            slot: 0, allocation_id: 1, generation: 1, offset: 0, length: 4,
+        }).expect("bind output");
+        producer.dispatch(1, 1, 1).expect("record dispatch");
+        assert!(writer.defer_write(address, crate::queue::Written::Value(wait.reference), 8));
+        writer.close().expect("the unused setter cannot reject the writer");
+        let mut segment = writer.take_segments().pop().expect("writer segment");
+        let recorded = segment.submissions.pop().expect("writer commands");
+        queue.enqueue_with_root_arguments_and_writes(
+            &[recorded.submission], &[&recorded.root_arguments], segment.writes,
+        ).expect("enqueue");
+        assert_eq!(queue.flush().expect("submit writer"), [ReplyStatus::Ok]);
+        let read = |address, bytes| read_native_value(address, bytes);
+        assert_eq!(wait.holds(&read), Some(false), "store still needs retirement");
+
+        let deadline = Instant::now() + TEST_TIMEOUT;
+        while page.page().completed() < 1 {
+            assert!(Instant::now() < deadline, "Metal did not complete");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        apply_native_writes(page.page().completed());
+        assert_eq!(wait.holds(&read), Some(true));
+        drop(queue);
+        assert_eq!(output.0[0], 95, "the writer's GPU work ran");
+        std::fs::remove_file(path).expect("remove completion page");
+    }
+
+    #[test]
     fn c94_post_submit_retires_writes_without_pumping_another_queue() {
         let _serial = serialized();
         native_queue_reset();

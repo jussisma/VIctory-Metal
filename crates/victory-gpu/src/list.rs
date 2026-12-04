@@ -1909,9 +1909,8 @@ fn resolve_compute_root_view(
 /// Resolves and records a compute root CBV/SRV/UAV as a Wire v3 root buffer
 /// view, pinning its guest backing until the queue retires the list.
 ///
-/// This is the compute mirror of [`bind_graphics_root_view`]: an unresolved
-/// range or an allocation the host has not registered is `E_FAIL` with a named
-/// reason, and an empty range is refused by the producer with its opcode.
+/// A failed void setter marks the slot unavailable. A dispatch that uses it
+/// reports the failure, while a list that never consumes the slot can close.
 #[cfg(windows)]
 fn bind_compute_root_view(this: This, slot: u32, address: u64, uav: bool) {
     use crate::native_metal::{bindings, queue};
@@ -1925,11 +1924,15 @@ fn bind_compute_root_view(this: This, slot: u32, address: u64, uav: bool) {
         return;
     };
     let Some(resolver) = bindings::resolver() else {
-        refuse_unresolved(
-            this,
-            "a compute root view needs the guest range resolver",
-            "VICTORY_BACKEND=metal without the xmem share resolver",
-        );
+        with_metal(this, |producer| {
+            producer.set_unavailable_compute_view(
+                slot,
+                crate::native_metal::producer::ProducerError::unresolved(
+                    "a compute root view needs the guest range resolver",
+                ),
+            );
+            Ok(())
+        });
         return;
     };
     let resolved = match resolve_root_view_address(
@@ -1952,8 +1955,12 @@ fn bind_compute_root_view(this: This, slot: u32, address: u64, uav: bool) {
                 "a compute root view could not be resolved"
             );
             let refusal = ComputeBindingRefusal::Unresolved(error);
-            with_metal(this, |_| {
-                Err(refusal.producer_error("a compute root view could not be resolved"))
+            with_metal(this, |producer| {
+                producer.set_unavailable_compute_view(
+                    slot,
+                    refusal.producer_error("a compute root view could not be resolved"),
+                );
+                Ok(())
             });
             return;
         }
@@ -1966,10 +1973,14 @@ fn bind_compute_root_view(this: This, slot: u32, address: u64, uav: bool) {
         );
         crate::native_metal::telemetry::note_registration_failure();
         let refusal = ComputeBindingRefusal::Unregistered(error.to_string());
-        with_metal(this, |_| {
-            Err(refusal.producer_error(
-                "a compute root view's allocation is not registered with the host",
-            ))
+        with_metal(this, |producer| {
+            producer.set_unavailable_compute_view(
+                slot,
+                refusal.producer_error(
+                    "a compute root view's allocation is not registered with the host",
+                ),
+            );
+            Ok(())
         });
         return;
     }
