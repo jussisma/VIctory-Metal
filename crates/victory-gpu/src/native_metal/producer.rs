@@ -6009,6 +6009,9 @@ impl MetalProducer {
             return Err(ProducerError::TooManyBarriers(entries.len()));
         }
         for entry in entries {
+            if *entry == victory_metal::wire_v3::GLOBAL_UAV_BARRIER {
+                continue;
+            }
             ResourceId::new(entry.allocation_id, entry.generation)?;
             if entry.length == 0 || entry.offset.checked_add(entry.length).is_none() {
                 return Err(ProducerError::unsupported_opcode(

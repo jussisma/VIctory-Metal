@@ -6119,6 +6119,18 @@ pub fn plan_encoder_segments(commands: &[CommandV3]) -> Result<Vec<Segment>, Met
                             continue;
                         }
                     }
+                    if barrier.entries.as_slice() == [crate::wire_v3::GLOBAL_UAV_BARRIER] {
+                        // A global barrier between encoders needs no resource
+                        // lookup. A boundary orders the preceding blit; render
+                        // passes already end their encoder here.
+                        if let Some((WorkKind::Blit, segment_index)) = current {
+                            if let SegmentKind::Blit(indexes) = &mut segments[segment_index].kind {
+                                indexes.push(index);
+                            }
+                            current = None;
+                        }
+                        continue;
+                    }
                     if matches!(current, Some((WorkKind::Blit, _))) {
                         // A blit encoder has no `memoryBarrier`; the encoder
                         // boundary after the barrier provides the fence, so the

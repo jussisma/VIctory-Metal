@@ -614,8 +614,12 @@ fn resolve_barrier_entries(
     state: &DeviceState,
     allocations: &HashMap<(u64, u32), VmBufferId>,
     entries: &[wire::BarrierEntry],
+    allow_global: bool,
 ) -> Option<()> {
     for entry in entries {
+        if allow_global && *entry == crate::wire_v3::GLOBAL_UAV_BARRIER {
+            continue;
+        }
         if entry.allocation_id == 0
             || entry.generation == 0
             || entry.length == 0
@@ -4317,7 +4321,7 @@ impl DirectMetalTransport {
                         }));
                 }
                 Command::ResourceBarrier(barrier) => {
-                    if resolve_barrier_entries(&state, allocations, &barrier.entries).is_none() {
+                    if resolve_barrier_entries(&state, allocations, &barrier.entries, false).is_none() {
                         return Ok(reply(ReplyStatus::UnknownHandle));
                     }
                     // The barrier ends the current encoder. The next command
@@ -6322,7 +6326,7 @@ enum PreparedRenderOp {
         slot: usize,
         bytes: Vec<u8>,
     },
-    Barrier,
+    Barrier(usize),
     Draw {
         primitive: PrimitiveType,
         vertex_start: usize,
@@ -18443,7 +18447,7 @@ fn prepare_compute_segment(
                 pending.set_descriptor_heaps(*heaps);
             }
             CommandV3::ResourceBarrier(barrier) => {
-                if resolve_barrier_entries(state, allocations, &barrier.entries).is_none() {
+                if resolve_barrier_entries(state, allocations, &barrier.entries, true).is_none() {
                     return Err(PrepareAbort::UnknownHandle);
                 }
                 ops.push(PreparedComputeOp::Barrier);
@@ -20598,10 +20602,16 @@ fn build_render_ops(
                 }
             }
             CommandV3::ResourceBarrier(barrier) => {
-                if resolve_barrier_entries(state, allocations, &barrier.entries).is_none() {
+                if resolve_barrier_entries(state, allocations, &barrier.entries, true).is_none() {
                     return Err(PrepareAbort::UnknownHandle);
                 }
-                ops.push(PreparedRenderOp::Barrier);
+                let global = barrier.entries.contains(&crate::wire_v3::GLOBAL_UAV_BARRIER);
+                let scope = if global {
+                    MTL_BARRIER_SCOPE_BUFFERS | MTL_BARRIER_SCOPE_TEXTURES
+                } else {
+                    MTL_BARRIER_SCOPE_BUFFERS
+                };
+                ops.push(PreparedRenderOp::Barrier(scope));
             }
             CommandV3::DispatchMesh(dispatch) => {
                 let mesh = resolve_mesh_pipeline(state, dispatch.pipeline_id)?;
@@ -22522,7 +22532,7 @@ fn prepare_blit_segment(
                 });
             }
             CommandV3::ResourceBarrier(barrier) => {
-                if resolve_barrier_entries(state, allocations, &barrier.entries).is_none() {
+                if resolve_barrier_entries(state, allocations, &barrier.entries, true).is_none() {
                     return Err(PrepareAbort::UnknownHandle);
                 }
                 ops.push(PreparedBlitOp::Barrier);
@@ -24936,8 +24946,8 @@ impl DirectMetalTransport {
                                 PreparedRenderOp::StageBytes { stage, slot, bytes } => {
                                     encoder.set_stage_bytes(*stage, bytes, *slot)?;
                                 }
-                                PreparedRenderOp::Barrier => {
-                                    encoder.memory_barrier(MTL_BARRIER_SCOPE_BUFFERS)?;
+                                PreparedRenderOp::Barrier(scope) => {
+                                    encoder.memory_barrier(*scope)?;
                                     stats.barriers += 1;
                                 }
                                 PreparedRenderOp::Draw {
@@ -26621,7 +26631,7 @@ fn encode_indirect_render_segment(
                     msg_send_set_stage_bytes(enc, *stage, bytes.as_ptr(), bytes.len(), *slot);
                 }
             }
-            PreparedRenderOp::Barrier => {
+            PreparedRenderOp::Barrier(_) => {
                 // SAFETY: `enc` is live; the scope is a documented mask.
                 unsafe {
                     msg_send_memory_barrier(
@@ -30277,6 +30287,10 @@ fragment float4 vm_host_fragment(VOut in [[stage_in]]) {
                 length: V3_PAGE_BYTES as u64,
             }],
         }));
+        let global_barrier = || CommandV3::ResourceBarrier(wire::ResourceBarrier {
+            entries: vec![crate::wire_v3::GLOBAL_UAV_BARRIER],
+        });
+        commands.push(global_barrier());
         commands.push(CommandV3::BeginRenderPass(BeginRenderPass {
             colors: vec![
                 v3_color_attachment(1, LoadOp::Clear),
@@ -30417,6 +30431,7 @@ fragment float4 vm_host_fragment(VOut in [[stage_in]]) {
                 },
             ],
         }));
+        commands.push(global_barrier());
         commands.push(CommandV3::Present(Present {
             surface_id: u64::from(image1.surface_id()),
             sync_interval: 1,
@@ -30458,7 +30473,7 @@ fragment float4 vm_host_fragment(VOut in [[stage_in]]) {
                 compute_encoders: 2,
                 render_encoders: 2,
                 blit_encoders: 1,
-                barriers: 1,
+                barriers: 3,
             },
             "ADR-006 segmentation must be observable"
         );

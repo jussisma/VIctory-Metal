@@ -4088,12 +4088,13 @@ impl<E: BatchExecutor> IpcHost<E> {
                 view.length,
             ),
             CommandV3::ResourceBarrier(barrier) => barrier.entries.iter().all(|entry| {
-                self.range_valid(
-                    entry.allocation_id,
-                    entry.generation,
-                    entry.offset,
-                    entry.length,
-                )
+                *entry == crate::wire_v3::GLOBAL_UAV_BARRIER
+                    || self.range_valid(
+                        entry.allocation_id,
+                        entry.generation,
+                        entry.offset,
+                        entry.length,
+                    )
             }),
             CommandV3::CopyBuffer(copy) => {
                 self.range_valid(

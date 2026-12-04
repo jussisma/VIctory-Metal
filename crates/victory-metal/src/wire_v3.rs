@@ -143,7 +143,8 @@
 //!
 //! Each barrier entry is `allocation_id: u64`, `generation: u32`, reserved
 //! `u32`, `offset: u64`, `length: u64`, `before_state: u32`, `after_state:
-//! u32`. States are carried verbatim as D3D12 transition words.
+//! u32`. States are carried verbatim as D3D12 transition words. A global UAV
+//! barrier uses zero id, generation, offset and length and UAV for both states.
 //!
 //! Opcode 7 is the legacy pipeline selector:
 //!
@@ -1800,6 +1801,16 @@ impl CommandV3 {
     }
 }
 
+/// V3 sentinel for a D3D12 UAV barrier that names every resource.
+pub const GLOBAL_UAV_BARRIER: BarrierEntry = BarrierEntry {
+    allocation_id: 0,
+    generation: 0,
+    offset: 0,
+    length: 0,
+    before_state: 0x8,
+    after_state: 0x8,
+};
+
 /// Re-exported barrier entry so producers do not import two modules.
 pub type Barrier = BarrierEntry;
 
@@ -2575,15 +2586,16 @@ fn read_barrier(reader: &mut ReaderV3<'_>, barrier: &mut ResourceBarrier) -> Res
         let length = reader.u64()?;
         let before_state = reader.u32()?;
         let after_state = reader.u32()?;
-        validate_range(allocation_id, generation, offset, length)?;
-        barrier.entries.push(BarrierEntry {
+        let entry = BarrierEntry {
             allocation_id,
             generation,
             offset,
             length,
             before_state,
             after_state,
-        });
+        };
+        validate_v3_barrier(&entry)?;
+        barrier.entries.push(entry);
     }
     Ok(())
 }
@@ -3692,6 +3704,13 @@ fn dispatch_mesh_encoded_len(dispatch: &DispatchMesh) -> Result<usize, WireError
     sized_with_bindings(DISPATCH_MESH_LEN, &dispatch.bindings)
 }
 
+fn validate_v3_barrier(entry: &BarrierEntry) -> Result<(), WireError> {
+    if *entry == GLOBAL_UAV_BARRIER {
+        return Ok(());
+    }
+    validate_range(entry.allocation_id, entry.generation, entry.offset, entry.length)
+}
+
 fn barrier_encoded_len(barrier: &ResourceBarrier) -> Result<usize, WireError> {
     if barrier.entries.is_empty() {
         return Err(WireError::ZeroBarrierCount);
@@ -3700,12 +3719,7 @@ fn barrier_encoded_len(barrier: &ResourceBarrier) -> Result<usize, WireError> {
         return Err(WireError::TooManyBarriersV3(barrier.entries.len()));
     }
     for entry in &barrier.entries {
-        validate_range(
-            entry.allocation_id,
-            entry.generation,
-            entry.offset,
-            entry.length,
-        )?;
+        validate_v3_barrier(entry)?;
     }
     barrier
         .entries
@@ -6620,6 +6634,11 @@ mod tests {
             WireError::ZeroRootConstants,
         );
 
+        assert_roundtrip(&submission_with(vec![CommandV3::ResourceBarrier(
+            ResourceBarrier {
+                entries: vec![GLOBAL_UAV_BARRIER, barrier_entry()],
+            },
+        )]));
         // 32 barrier entries are accepted; 32 is the maximum.
         assert_roundtrip(&submission_with(vec![CommandV3::ResourceBarrier(
             ResourceBarrier {

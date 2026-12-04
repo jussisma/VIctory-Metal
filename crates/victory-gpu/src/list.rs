@@ -4770,10 +4770,8 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
                             Some(victory_metal::wire_v3::OP_RESOURCE_BARRIER),
                         ),
                         2 if barrier.first.is_null() => {
-                            return producer.refuse(
-                                "ResourceBarrier: global UAV barrier",
-                                Some(victory_metal::wire_v3::OP_RESOURCE_BARRIER),
-                            );
+                            entries.push(victory_metal::wire_v3::GLOBAL_UAV_BARRIER);
+                            continue;
                         }
                         2 => (barrier.first, UNORDERED_ACCESS, UNORDERED_ACCESS),
                         _ => return producer.refuse(
