@@ -4830,18 +4830,27 @@ pub(crate) struct PendingTextureUploadBatch {
 /// Distinct texture subresources whose CPU-written range is waiting for a
 /// bind.
 ///
-/// One entry per texture subresource — the texture's guest handle, its mip and
-/// its array slice — because each subresource is a separate wire copy: a title
-/// that writes mip 0 and then mip 1 before the first bind needs both carried,
-/// not just the newest. A second write to the *same* subresource supersedes the
+/// One entry per wire copy — the texture's guest handle, its mip, array slice
+/// and depth plane. Writes to separate mips or planes before the first bind
+/// need both carried, not just the newest. A second write to the same plane supersedes the
 /// earlier range (the newest bytes are what guest memory holds) and is counted
 /// as dropped. Bounded, so a title cannot grow it without limit.
 #[cfg(any(windows, test, target_os = "macos"))]
 const MAX_PENDING_TEXTURE_UPLOADS: usize = 1024;
 
-/// The subresource a pending upload writes: guest handle, mip, array slice.
+/// The plane a pending upload writes: guest handle, mip, array slice, z.
 #[cfg(any(windows, test, target_os = "macos"))]
-type UploadKey = (u64, u16, u16);
+type UploadKey = (u64, u16, u16, u32);
+
+#[cfg(any(windows, test, target_os = "macos"))]
+fn upload_key(upload: &PendingTextureUpload) -> UploadKey {
+    (
+        upload.handle,
+        upload.mip_level,
+        upload.slice,
+        upload.origin[2],
+    )
+}
 
 #[cfg(any(windows, test, target_os = "macos"))]
 static PENDING_TEXTURE_UPLOADS: std::sync::Mutex<
@@ -4868,16 +4877,23 @@ fn pending_texture_uploads() -> std::sync::MutexGuard<
 /// *different* subresource of the same texture is a separate copy command and
 /// is kept.
 #[cfg(any(windows, test, target_os = "macos"))]
-fn note_pending_texture_upload(upload: PendingTextureUpload) -> bool {
-    let key = (upload.handle, upload.mip_level, upload.slice);
+fn note_pending_texture_uploads(uploads: &[PendingTextureUpload]) -> bool {
     let mut map = pending_texture_uploads();
     let map = map.get_or_insert_with(std::collections::BTreeMap::new);
-    if !map.contains_key(&key) && map.len() >= MAX_PENDING_TEXTURE_UPLOADS {
-        crate::list::census::note_texture_upload_dropped(1);
+    // A validated box supplies each plane exactly once. Admit all of its new
+    // planes together, so capacity exhaustion cannot partially queue a box.
+    let new_planes = uploads
+        .iter()
+        .filter(|u| !map.contains_key(&upload_key(u)))
+        .count();
+    if new_planes > MAX_PENDING_TEXTURE_UPLOADS - map.len() {
+        crate::list::census::note_texture_upload_dropped(uploads.len() as u64);
         return false;
     }
-    if map.insert(key, upload).is_some() {
-        crate::list::census::note_texture_upload_dropped(1);
+    for upload in uploads {
+        if map.insert(upload_key(upload), upload.clone()).is_some() {
+            crate::list::census::note_texture_upload_dropped(1);
+        }
     }
     true
 }
@@ -4908,7 +4924,7 @@ pub(crate) fn take_dirty_texture_uploads(
     let keys: Vec<UploadKey> = map
         .keys()
         .copied()
-        .filter(|(handle, _, _)| handles.contains(handle))
+        .filter(|(handle, _, _, _)| handles.contains(handle))
         .collect();
     for key in keys {
         if batch.uploads.len() >= limit {
@@ -4930,7 +4946,7 @@ pub(crate) fn take_dirty_texture_uploads(
 #[cfg(any(windows, test, target_os = "macos"))]
 #[allow(dead_code)] // used by the Windows list bind path only
 pub(crate) fn restore_dirty_texture_upload(upload: PendingTextureUpload) {
-    let key = (upload.handle, upload.mip_level, upload.slice);
+    let key = upload_key(&upload);
     let mut map = pending_texture_uploads();
     let map = map.get_or_insert_with(std::collections::BTreeMap::new);
     if map.len() < MAX_PENDING_TEXTURE_UPLOADS {
@@ -4944,7 +4960,7 @@ pub(crate) fn restore_dirty_texture_upload(upload: PendingTextureUpload) {
 #[allow(dead_code)] // `Resource::drop` is the Windows object path
 fn forget_dirty_texture_upload(handle: u64) {
     if let Some(map) = pending_texture_uploads().as_mut() {
-        map.retain(|&(pending, _, _), _| pending != handle);
+        map.retain(|&(pending, _, _, _), _| pending != handle);
     }
 }
 
@@ -4970,7 +4986,7 @@ pub(crate) fn reset_dirty_texture_uploads() {
 /// Inserts a synthetic pending upload (tests).
 #[cfg(all(test, any(windows, test, target_os = "macos")))]
 pub(crate) fn note_pending_texture_upload_for_test(handle: u64) {
-    let _ = note_pending_texture_upload(PendingTextureUpload {
+    let _ = note_pending_texture_uploads(&[PendingTextureUpload {
         handle,
         guest_address: handle.saturating_add(64),
         guest_len: 4,
@@ -4979,7 +4995,7 @@ pub(crate) fn note_pending_texture_upload_for_test(handle: u64) {
         origin: [0, 0, 0],
         mip_level: 0,
         slice: 0,
-    });
+    }]);
 }
 
 /// The formats the xmem -> host texture seam can carry (ADR-069): every
@@ -5093,9 +5109,8 @@ fn refuse_texture_write(refusal: TextureWriteRefusal) {
 ///
 /// The destination is the console layout the texture was created with, so a
 /// swizzled texture gets its texels at the addresses its GPU expects. The host
-/// seam carries one pitched range of linear rows, so a non-linear console
-/// layout and a box deeper than one slice are named refusals: the bytes still
-/// land in guest memory, but no linear copy can reach the host texture.
+/// seam carries one pitched range of linear rows per depth plane. A non-linear
+/// console layout still reaches guest memory but is refused for host upload.
 #[cfg(any(windows, test, target_os = "macos"))]
 fn write_texture_subresource(
     this: This,
@@ -5233,19 +5248,59 @@ fn write_texture_subresource(
         ));
     }
 
-    let mut upload = plan_subresource_upload(
+    note_subresource_uploads(
+        this,
         handle,
         &desc,
         &texture,
         mip,
         slice,
         [left, top, front, right, bottom, back],
-    )?;
-    #[cfg(any(windows, test))]
-    if let Some(native_handle) = native_texture_handle(this) {
-        upload.handle = native_handle;
+    )
+}
+
+#[cfg(any(windows, test, target_os = "macos"))]
+fn note_subresource_uploads(
+    this: This,
+    handle: u64,
+    desc: &ResourceDesc,
+    texture: &texture::Texture,
+    mip: u16,
+    slice: u16,
+    [left, top, front, right, bottom, back]: [u32; 6],
+) -> Result<(), TextureWriteRefusal> {
+    let depth = back - front;
+    if depth as usize > MAX_PENDING_TEXTURE_UPLOADS {
+        return Err(TextureWriteRefusal::Named(
+            "the pending upload registry is full",
+        ));
     }
-    if !note_pending_texture_upload(upload) {
+    #[cfg(any(windows, test))]
+    let native_handle = native_texture_handle(this).unwrap_or(handle);
+    #[cfg(not(any(windows, test)))]
+    let native_handle = {
+        let _ = this;
+        handle
+    };
+    let plan = |z| {
+        let mut upload = plan_subresource_upload(
+            handle,
+            desc,
+            texture,
+            mip,
+            slice,
+            [left, top, z, right, bottom, z + 1],
+        )?;
+        upload.handle = native_handle;
+        Ok(upload)
+    };
+    let recorded = if depth == 1 {
+        note_pending_texture_uploads(&[plan(front)?])
+    } else {
+        let uploads = (front..back).map(plan).collect::<Result<Vec<_>, _>>()?;
+        note_pending_texture_uploads(&uploads)
+    };
+    if !recorded {
         return Err(TextureWriteRefusal::Named(
             "the pending upload registry is full",
         ));
@@ -5355,9 +5410,8 @@ fn plan_subresource_upload(
 ///
 /// The whole subresource the call names is recorded — a byte range inside a
 /// console layout is not texel-addressable — so a linear texture becomes one
-/// pitched copy at the next bind, and a swizzled one, an unknown format or
-/// more than one depth slice is the same named, counted refusal
-/// `WriteToSubresource` makes. Nothing is copied: the title's own bytes are
+/// pitched copy per depth plane. Nonlinear layouts and unsupported formats
+/// are counted refusals, as in `WriteToSubresource`. Nothing is copied: the title's own bytes are
 /// already the guest range the host reads.
 ///
 /// A readback texture is the one heap this seam must not touch: there the
@@ -5402,19 +5456,8 @@ fn note_mapped_texture_write(this: This, subresource: u32, written: *const c_voi
         return;
     };
     let whole = [0, 0, 0, extent[0], extent[1], extent[2]];
-    match plan_subresource_upload(handle, &desc, &texture, mip, slice, whole) {
-        Ok(mut upload) => {
-            #[cfg(any(windows, test))]
-            if let Some(native_handle) = native_texture_handle(this) {
-                upload.handle = native_handle;
-            }
-            if !note_pending_texture_upload(upload) {
-                refuse_texture_write(TextureWriteRefusal::Named(
-                    "the pending upload registry is full",
-                ));
-            }
-        }
-        Err(refusal) => refuse_texture_write(refusal),
+    if let Err(refusal) = note_subresource_uploads(this, handle, &desc, &texture, mip, slice, whole) {
+        refuse_texture_write(refusal);
     }
 }
 
@@ -7341,6 +7384,52 @@ mod texture_upload_tests {
 
     fn release(this: This) {
         resource_release(this);
+    }
+
+    #[test]
+    fn c93_volume_cpu_write_preserves_both_boxed_depth_planes() {
+        reset_dirty_texture_uploads();
+        let mut desc = linear_rgba8(8, 8);
+        desc.dimension = TEXTURE_3D;
+        desc.depth_or_array_size = 4;
+        let (memory, allocation) = guest_memory(PAGE as usize);
+        let address = memory as u64;
+        let resource = test_texture_at_address(desc, address);
+        let box6 = [1u32, 1, 1, 3, 3, 3];
+        let mut source = [0u8; 64];
+        source[0..8].fill(0x11);
+        source[12..20].fill(0x12);
+        source[32..40].fill(0x21);
+        source[44..52].fill(0x22);
+        assert!(
+            write_texture_subresource(resource, 0, box6.as_ptr().cast(), source.as_ptr(), 12, 32)
+                .is_ok(),
+            "a linear volume box can be uploaded plane by plane"
+        );
+        let batch = take_dirty_texture_uploads(&[address], 64);
+        assert_eq!(batch.uploads.len(), 2);
+        for (i, upload) in batch.uploads.iter().enumerate() {
+            assert_eq!(upload.extent, [2, 2, 1]);
+            assert_eq!(upload.origin, [1, 1, i as u32 + 1]);
+            assert_eq!(upload.slice, 0);
+            assert_eq!(upload.guest_len, u64::from(upload.bytes_per_row) + 8);
+            let offset = (upload.guest_address - address) as usize;
+            for row in 0..2 {
+                let offset = offset + row * upload.bytes_per_row as usize;
+                assert!(offset + 8 <= allocation.size());
+                let stored = unsafe { std::slice::from_raw_parts(memory.add(offset), 8) };
+                let start = i * 32 + row * 12;
+                assert_eq!(stored, &source[start..start + 8]);
+            }
+        }
+        assert_ne!(
+            batch.uploads[0].guest_address,
+            batch.uploads[1].guest_address
+        );
+        assert_eq!(pending_texture_upload_count(), 0);
+        release(resource);
+        unsafe { std::alloc::dealloc(memory, allocation) };
+        reset_dirty_texture_uploads();
     }
 
     /// A 2x2 box at (1, 1) of an 8x8 linear RGBA8 texture: the first bind

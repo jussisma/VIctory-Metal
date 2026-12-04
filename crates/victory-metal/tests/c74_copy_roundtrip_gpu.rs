@@ -171,6 +171,81 @@ fn submit(
 }
 
 #[test]
+fn c93_two_volume_planes_round_trip_at_distinct_z_origins() {
+    const PITCH: u32 = 256;
+    const PLANE_STRIDE: u64 = 1024;
+    let transport = DirectMetalTransport::new().expect("Metal device for volume upload");
+    let mut upload = HostPage::zeroed(PAGE);
+    let mut destination = HostPage::zeroed(PAGE);
+    let patterns = [[0x11; 4], [0x12; 4], [0x21; 4], [0x22; 4]];
+    for (i, pattern) in patterns.iter().enumerate() {
+        upload.write(
+            i / 2 * PLANE_STRIDE as usize + i % 2 * PITCH as usize,
+            pattern,
+        );
+    }
+    // Both pages outlive GPU completion below.
+    let upload_id = unsafe { transport.register_zerocopy(upload.raw(), PAGE) }.unwrap();
+    let destination_id = unsafe { transport.register_zerocopy(destination.raw(), PAGE) }.unwrap();
+    let mut desc = r16(4, 4);
+    desc.depth = 4;
+    desc.dimension = TextureDimension::D3;
+    transport
+        .register_registry_texture(TEXTURE_HANDLE, desc)
+        .unwrap();
+    let mut commands = Vec::new();
+    for z in [1u32, 2] {
+        let offset = u64::from(z - 1) * PLANE_STRIDE;
+        commands.push(CommandV3::CopyBufferToTexture(CopyBufferToTexture {
+            allocation_id: UPLOAD_SOURCE,
+            generation: GENERATION,
+            destination_allocation_id: TEXTURE_HANDLE,
+            destination_generation: GENERATION,
+            offset,
+            bytes_per_row: PITCH,
+            bytes_per_image: 0,
+            extent: [2, 2, 1],
+            mip_level: 0,
+            slice: 0,
+            origin: [1, 1, z],
+        }));
+    }
+    for z in [1u32, 2] {
+        commands.push(CommandV3::CopyTextureToBuffer(CopyTextureToBuffer {
+            source_allocation_id: TEXTURE_HANDLE,
+            source_generation: GENERATION,
+            destination_allocation_id: DESTINATION_HANDLE,
+            destination_generation: GENERATION,
+            offset: u64::from(z - 1) * PLANE_STRIDE,
+            bytes_per_row: PITCH,
+            bytes_per_image: 0,
+            extent: [2, 2, 1],
+            mip_level: 0,
+            slice: 0,
+            origin: [1, 1, z],
+        }));
+    }
+    assert_eq!(
+        submit(
+            &transport,
+            1,
+            commands,
+            &[(UPLOAD_SOURCE, upload_id), (DESTINATION_HANDLE, destination_id)],
+            &[(TEXTURE_HANDLE, VmBufferId(TEXTURE_HANDLE))],
+        ),
+        ReplyStatus::Ok
+    );
+    wait(&transport);
+    for (i, pattern) in patterns.iter().enumerate() {
+        let offset = i / 2 * PLANE_STRIDE as usize + i % 2 * PITCH as usize;
+        assert_eq!(
+            &destination.bytes()[offset..offset + pattern.len()],
+            pattern
+        );
+    }
+}
+
+#[test]
 fn a_non_share_upload_source_round_trips_through_a_readback() {
     const WIDTH: u32 = 8;
     const HEIGHT: u32 = 4;
