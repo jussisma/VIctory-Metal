@@ -52,6 +52,7 @@ Every engineering cycle follows an evidence-driven loop:
 | Cycle 86 | `724257ea`, `e7b450bc` | Guard resolved and translated UAV binds against placed-heap trailer overlaps (`resolve_descriptor` + `guard_uav_range`), `u64` range-end overflow checks, and synthetic streak/overlap/UAV GPU proofs | `c86-final-retry` (`724257ea`, f1800): `2,072` presents, **`0` GPU faults**, `max_ms=15 slow=0`, ended on `+0x4e9b54a`; `c86-final-translated-uav` (`e7b450bc`, f1800): **clean 540 s survival** (`2,188` presents, `0` crashes, `0` refusals, `max_ms=66 slow=0`, `host p99=6.154 ms`), but `gpu_fault_summary errors=10,726` starting at `sub=4513` (`pass=6 render pipe=13104 shader=e52fc000212c4ac4`) | `0` | 0 refused | `0` | 16/16 `c86-continuation-validation.sh` steps PASS (`MTL_DEBUG_LAYER=1`); first live post-consent world lights observed on screen; world gate open pending `pipe=13104` page fault & UI streaks |
 | Cycle 87 | `4c688720`, `6d1fd6a7`, `ce1da3fc`, `9f5ee712` | **UI text streaks eliminated (`13 → 0` bands):** extrapolate all floating-point attributes (`p0 + p2 - p1`, including UVs) on the 4th synthesized corner of direct CPU-expanded rect lists; per-encoder fault argument/buffer detail capture + compute `Affected` encoder bindings | `c87-final2-rectuv` (`9f5ee712`, f1800): **`shot-0060.png` `streak_bands=0`, `stretched_rows=0`**, `2,036` presents, **`0` GPU faults**, `gpu_time max_ms=42 slow=0`, `0` refusals, `host p50/p95/p99 = 0.004 / 2.030 / 4.190 ms`; exited at 177 s on `+0x4e9b54a` (`read 0xc`) | `0` | 0 refused | `0` | **17/17** `c87-validation-rectuv` steps PASS (`MTL_DEBUG_LAYER=1`, incl. `c73_ui_streak_gpu`); UI streak gate **CLOSED**; world gate open pending `+0x4e9b54a` & post-consent world fault |
 | Cycle 88 | `ca5a6e43`, `5c749da7`, `502ae99f` | Order native fence publication after guest writebacks; preserve existing reservations on `XMem` sub-commit; bind full-size zero `empty_view_metadata` fallback + declare cached whole-heap targets resident | `c88-final` (`502ae99f`, f1800): `2,025` presents, **`0` GPU faults**, `0` refusals, `0` failed samples, `shot-0060.png` 392 KiB clean UI; **perf regression from `502ae99f` per-draw `useResource(READ\|WRITE)`** (`encode 624→36,757 ms`, `host p99 4.19→105.8 ms`, `gpu_time slow=1 max=1,057 ms`); exited on `+0x4e9b54a` | `0` | 0 refused | `0` | **19/19** `c88-validation-final` steps PASS; `main` held at `cycle-87` until Cycle 89 moves whole-heap residency to `MTLResidencySet` to remove the 59× encode regression |
+| Cycle 89 | `8a48fe91`, `1f725115`, `ff2694fc` | **Perf restored (`encode` 46× faster, `host p99` 22.5× faster):** move cached whole-heap targets into persistent queue `MTLResidencySet`; validate committed `XMem` ranges at host commit/protection boundaries; forward global D3D12 UAV barriers through wire v3 to Metal ordering | `c89-final` (`ff2694fc`, f1800): `2,033` presents, **`encode=794 ms`**, **`host p99=4.696 ms`**, **`gpu_time max_ms=46 slow=0`**, `shot-0060.png` `streak_bands=0`, `0` refusals, `0` failed samples, `1` GPU fault (`sub=5053 compute pipe=9203`); exited on `+0x4e9b54a` | `0` | 0 refused | `0` | **21/21** `c89-validation-final` steps PASS (`MTL_DEBUG_LAYER=1`, incl. `c89-global-uav-barrier`, 49 XMem + 20 DStorage Wine tests); **`main` unblocked & fast-forwarded**; world gate open (unregistered readbacks / unresolved compute root views) |
 
 ---
 
@@ -1640,3 +1641,28 @@ Evidence: `.swarm/logs/c87-{probe,final,final2-rectuv}/`, `.swarm/logs/c87-final
 1. **`+0x4e9b54a` (`read 0xc`) & strict lit-world gate:** primary Cycle 89 target after fixing `502ae99f` residency overhead.
 
 Evidence: `.swarm/logs/c88-final/`, `.swarm/logs/c88-final.runner.log`, `.swarm/logs/c88-validation-final*.log`.
+
+### Cycle 89 — Queue `MTLResidencySet` Whole-Heap Residency (46× Encode Recovery), `XMem` Boundary Validation, and Global UAV Barriers
+
+**Commits (`integrate/metal-arm64`).**
+- `8a48fe91` — **Keep cached heap targets in queue residency.** Registers cached whole-heap targets and the null fallback in the queue's persistent `MTLResidencySet` instead of emitting per-draw `useResource(READ | WRITE)` in `flush_abi`, preserving the `HEAP_VIEWS * 16` zero `empty_view_metadata` fallback. Clean replica binds reach `p95 = 250 ns` across 32 iterations (`c70d_whole_heap_gpu` 3/3 PASS, including exact readback at descriptor index `1,245,183`).
+- `1f725115` — **Validate committed `XMem` ranges at host commit/protection boundaries.** Fixes `XMem` refusal classification at host boundaries inside 64 KiB pages (49 `xmem::share` + 20 `dstorage` Wine tests PASS).
+- `ff2694fc` — **Translate global D3D12 UAV barriers to Metal ordering.** Forwards `resource == NULL` global UAV barriers across wire v3 to Metal encoder ordering (`c89-global-uav-barrier` PASS under `MTL_DEBUG_LAYER=1`).
+
+**Performance recovery (`c87` vs `c88` vs `c89`, M4 Max, `--profile diag`, 1280×720, f1800 consent).**
+
+| Metric | `c87-final2-rectuv` | `c88-final` (`502ae99f`) | `c89-final` (`ff2694fc`) |
+|---|---:|---:|---:|
+| Total `encode` | 624 ms | 36,757 ms | **794 ms** (46× faster) |
+| Total `submit_hold` | 4,808 ms | 113,872 ms | **5,982 ms** (19× faster) |
+| `host p99` | 4.190 ms | 105.832 ms | **4.696 ms** (22.5× faster) |
+| `gpu_time` total / `slow` | 3,117 ms / 0 | 22,728 ms / 1 | **3,299 ms / 0** (`max_ms=46`) |
+| `shot-0060.png` `streak_bands` | 0 | 0 | **0** |
+
+**Validation.** `c89-validation-final.log`: **21/21 passed, 0 failed** (all 19 Cycle 88 steps plus `c89-global-uav-barrier` and `committed-diff-check`). Because performance is fully restored and `slow == 0`, **`main` is fast-forwarded to `cycle-89`**.
+
+**Transition census & Cycle 90 leads.**
+- `c89-final` presented `2,033` frames (`0` host refusals, `0` sample failures, `1` GPU fault at `sub=5053 compute pipe=9203 shader=3bffbb585430215c`) before exiting on `+0x4e9b54a` (`exit 5`). A 240 s diagnostic retry (`c89-fault-detail`) exited at `2,037` presents with a different compute hang (`sub=5453 pipe=19478 shader=ced00d64ee07ebb6`).
+- Transition census in `c89-final` pinpoints three concrete unbacked-memory channels still firing right before the crash: **two GPU→CPU readback destinations without registered share backing**, **unresolved compute root views**, and **`16,384` `sub-commit` / `4,096` `outside-xmem` lookups** (plus placed textures without device memory). Establishing allocation provenance and fence-ordered writeback / share backing for those private ranges is the primary Cycle 90 target.
+
+Evidence: `.swarm/logs/c89-{final,fault-detail}/`, `.swarm/logs/c89-validation-final.log`, `.swarm/reports/c89-codex-summary.md`.
