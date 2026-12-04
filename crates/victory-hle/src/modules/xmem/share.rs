@@ -1166,7 +1166,11 @@ pub(crate) fn commit_outcome_counts() -> [u64; CommitOutcome::NAMES.len()] {
 /// This is additive: it never reinterprets `MEM_RESERVE`/`MEM_COMMIT` or the
 /// placeholder flags, and it runs only after the caller's own host allocation
 /// has already succeeded.
-pub(crate) fn back_committed_region(at: usize, size: usize) -> CommittedBacking {
+pub(crate) fn back_committed_region(
+    at: usize,
+    size: usize,
+    created_reservation: bool,
+) -> CommittedBacking {
     install_if_metal();
     if at == 0 || size == 0 || !at.is_multiple_of(PAGE) || directory().is_none() {
         note_commit_outcome(CommitOutcome::Provider);
@@ -1183,9 +1187,10 @@ pub(crate) fn back_committed_region(at: usize, size: usize) -> CommittedBacking 
         note_commit_outcome(CommitOutcome::Provider);
         return CommittedBacking::Unchanged;
     };
-    // Releasing a sub-range of a larger reservation would destroy the rest of
-    // it; only a whole host allocation is safe to swap for a share view.
-    if !own_commit(at, size, map_size) {
+    // At the base of an existing reservation VirtualQuery can describe just
+    // the newly committed prefix. Releasing it would also free the reserved
+    // suffix. Only this call's own fresh reservation can be exchanged.
+    if !created_reservation || !own_commit(at, size, map_size) {
         note_commit_outcome(CommitOutcome::NotOwnCommit);
         return CommittedBacking::Unchanged;
     }
@@ -4998,6 +5003,37 @@ mod tests {
         );
         // SAFETY: the reservation this test made, and the commit inside it.
         unsafe { super::VirtualFree(reservation, 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn c88_commit_at_reservation_base_preserves_the_reserved_suffix() {
+        let _serial = serial();
+        let directory = tempfile::tempdir().expect("a temporary directory");
+        let _share = ShareDirectory::configured(directory.path());
+        let reservation = unsafe {
+            VirtualAlloc2(
+                GetCurrentProcess(),
+                std::ptr::null(),
+                4 * PAGE,
+                MEM_RESERVE,
+                PAGE_NOACCESS,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        assert!(!reservation.is_null());
+        let committed = crate::modules::xmem::XMemVirtualAlloc(
+            reservation,
+            19_680,
+            MEM_COMMIT,
+            0,
+            PAGE_READWRITE,
+        );
+        assert_eq!(committed, reservation);
+        let suffix = query(reservation as usize + 3 * PAGE).expect("reserved suffix");
+        assert_eq!(suffix.State, MEM_RESERVE);
+        assert_eq!(suffix.AllocationBase, reservation);
+        unsafe { VirtualFree(reservation, 0, MEM_RELEASE) };
     }
 
     /// A whole commit the provider can serve records the `shared` outcome and

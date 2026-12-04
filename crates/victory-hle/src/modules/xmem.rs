@@ -217,7 +217,8 @@ pub extern "system" fn XMemVirtualAlloc(
     // page-multiple rule.
     let page_aligned_commit = committable && size >= PAGE && size.is_multiple_of(PAGE);
     if committable && share::configured() {
-        let backing = share::back_committed_region(at as usize, size);
+        let created_reservation = kind & MEM_RESERVE != 0;
+        let backing = share::back_committed_region(at as usize, size, created_reservation);
         let registered = backing == share::CommittedBacking::Shared;
         tracing::debug!(
             size,
