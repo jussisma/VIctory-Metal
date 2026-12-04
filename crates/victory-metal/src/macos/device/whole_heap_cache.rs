@@ -35,6 +35,9 @@ pub(super) struct BoundHeap {
     pub(super) buffer: ObjcObject,
     pub(super) strides: Option<ObjcObject>,
     pub(super) null: Option<objc::Id>,
+    /// Live resources referenced indirectly by this resource heap replica.
+    /// Sampler pins have no MTLResource residency declaration.
+    pub(super) resources: Vec<objc::Id>,
 }
 
 impl Replica {
@@ -46,6 +49,15 @@ impl Replica {
                 .as_ref()
                 .and_then(|strides| retain_object(strides.as_raw())),
             null,
+            resources: if null.is_some() {
+                let mut unique = std::collections::HashSet::new();
+                self.pins.values()
+                    .map(ObjcObject::as_raw)
+                    .filter(|raw| unique.insert(*raw))
+                    .collect()
+            } else {
+                Vec::new()
+            },
         })
     }
 }
@@ -382,11 +394,12 @@ mod tests {
                     }),
                 }],
             };
-            let bind = |state: &mut DeviceState| {
-                WholeHeapCache::bind(state, &transport, &allocations, reference)
+            let bind = |state: &mut DeviceState, expected_resources: &[objc::Id]| {
+                let bound = WholeHeapCache::bind(state, &transport, &allocations, reference)
                     .unwrap()
-                    .unwrap()
-                    .buffer
+                    .unwrap();
+                assert_eq!(bound.resources, expected_resources);
+                bound.buffer
             };
             let word = |buffer: &ObjcObject| {
                 // SAFETY: this is the live, in-range GPU address field in the synthetic buffer.
@@ -401,21 +414,21 @@ mod tests {
             state.whole_heaps.begin();
             let start = Instant::now();
             state.whole_heaps.apply(&update(0, 1, Some(0))).unwrap();
-            let first = bind(&mut state);
+            let first = bind(&mut state, &[source.as_raw()]);
             cold.push(start.elapsed());
             assert_eq!(word(&first), address);
             state.whole_heaps.commit(1);
 
             state.whole_heaps.begin();
             let start = Instant::now();
-            let unchanged = bind(&mut state);
+            let unchanged = bind(&mut state, &[source.as_raw()]);
             clean.push(start.elapsed());
             assert_eq!(first.as_raw(), unchanged.as_raw());
             state.whole_heaps.commit(2);
 
             state.whole_heaps.begin();
             state.whole_heaps.apply(&update(1, 2, Some(4))).unwrap();
-            let second = bind(&mut state);
+            let second = bind(&mut state, &[source.as_raw()]);
             assert_ne!(first.as_raw(), second.as_raw());
             assert_eq!(word(&first), address);
             assert_eq!(word(&second), address + 4);
@@ -425,7 +438,7 @@ mod tests {
             state.whole_heaps.begin();
             let start = Instant::now();
             state.whole_heaps.apply(&update(2, 3, None)).unwrap();
-            let cleared = bind(&mut state);
+            let cleared = bind(&mut state, &[]);
             dirty.push(start.elapsed());
             assert_eq!(second.as_raw(), cleared.as_raw());
             assert_eq!(word(&cleared), 0);

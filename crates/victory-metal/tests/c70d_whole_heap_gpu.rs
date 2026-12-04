@@ -287,7 +287,7 @@ fn a_compute_shader_reads_through_the_whole_recorded_heap() {
 
 #[test]
 #[ignore = "hardware: needs the Metal toolchain and the GPU lock"]
-fn cached_full_size_heap_reads_a_high_slot_before_and_after_a_dirty_update() {
+fn c88_cached_full_size_heap_declares_indirect_targets_resident() {
     use victory_metal::wire::BufferBinding;
     use victory_metal::wire_v3::{
         DescriptorHeapSlotV3, DescriptorHeapUpdateV3, DescriptorTableEntryV3,
@@ -344,12 +344,20 @@ fn cached_full_size_heap_reads_a_high_slot_before_and_after_a_dirty_update() {
             .expect("pipeline registration");
     }
 
-    let mut page = HostPage::new();
-    page.bytes()[16..20].copy_from_slice(&WRITTEN.to_le_bytes());
-    page.bytes()[20..24].copy_from_slice(&CHANGED.to_le_bytes());
+    let page = HostPage::new();
+    // Keep the indirect source out of all direct bindings. Reusing the
+    // output allocation would make the source incidentally resident.
+    let mut source_page = HostPage::new();
+    source_page.bytes()[16..20].copy_from_slice(&WRITTEN.to_le_bytes());
+    source_page.bytes()[20..24].copy_from_slice(&CHANGED.to_le_bytes());
     // SAFETY: this page is aligned and retained until GPU completion.
     let page_id = unsafe { transport.register_zerocopy(page.raw(), PAGE_BYTES) }.expect("page");
-    let allocations = HashMap::from([((ALLOC_OUT, GENERATION), page_id)]);
+    let source_id = unsafe { transport.register_zerocopy(source_page.raw(), PAGE_BYTES) }
+        .expect("indirect source page");
+    let allocations = HashMap::from([
+        ((ALLOC_OUT, GENERATION), page_id),
+        ((ALLOC_HEAP, GENERATION), source_id),
+    ]);
     let reference = DescriptorHeapRefV3 {
         allocation_id: ALLOC_HEAP,
         generation: GENERATION,
@@ -373,7 +381,7 @@ fn cached_full_size_heap_reads_a_high_slot_before_and_after_a_dirty_update() {
                         index: INDEX,
                         view_stride: 4,
                         descriptor: Some(DescriptorTableEntryV3::Buffer(BufferBinding {
-                            allocation_id: ALLOC_OUT,
+                            allocation_id: ALLOC_HEAP,
                             generation: GENERATION,
                             offset,
                             length: 4,
@@ -418,6 +426,103 @@ fn cached_full_size_heap_reads_a_high_slot_before_and_after_a_dirty_update() {
     assert_eq!(page.word(8), CHANGED);
     assert_eq!(transport.async_submit_stats().failed, 0);
     eprintln!("whole heap GPU readback index={INDEX} first={WRITTEN:#x} dirty={CHANGED:#x}");
-    transport.unregister_buffer(page_id).expect("unregister");
+    transport.unregister_buffer(page_id).expect("unregister output");
+    transport.unregister_buffer(source_id).expect("unregister source");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+#[ignore = "hardware: needs the Metal toolchain and the GPU lock"]
+fn c88_unbound_view_metadata_is_zero_at_the_highest_heap_index() {
+    let dir = scratch_dir("unbound-view-metadata");
+    let source = format!(
+        r#"
+#include <metal_stdlib>
+using namespace metal;
+struct Abi {{
+    device uint *out;
+    device const uint4 *addresses;
+    device const uint *strides;
+}};
+kernel void metadata(constant Abi &abi [[buffer(2)]]) {{
+    abi.out[0] = abi.addresses[{index}].w;
+    abi.out[1] = abi.strides[{index}];
+}}
+"#,
+        index = victory_shader::emit::HEAP_VIEWS - 1,
+    );
+    let library = compile_metallib(&dir, "metadata", &source);
+    let transport = DirectMetalTransport::new().expect("Metal device");
+    let layout = RootSignatureLayout::from_parameters(
+        ReflectedStage::Compute,
+        &[
+            RootParameterSpec {
+                kind: RootParameterKind::UnorderedAccessView,
+                size: 8,
+                register: 0,
+                space: 0,
+            },
+            RootParameterSpec {
+                kind: RootParameterKind::ShaderResourceView,
+                size: 8,
+                register: 1,
+                space: victory_shader::emit::MEMORY_SPACE,
+            },
+            RootParameterSpec {
+                kind: RootParameterKind::ShaderResourceView,
+                size: 8,
+                register: u32::from(victory_shader::emit::VIEW_STRIDES),
+                space: victory_shader::emit::ROOT_CBV_SPACE,
+            },
+        ],
+    )
+    .expect("metadata layout");
+    transport
+        .register_content_hashed_compute_pipeline(
+            HEAP_HANDLE, &library, "metadata", b"", PipelineAbi::compute(layout),
+        )
+        .expect("pipeline registration");
+    let mut output = HostPage::new();
+    output.bytes()[..8].fill(0xff);
+    // SAFETY: the aligned output page outlives the GPU work.
+    let output_id = unsafe { transport.register_zerocopy(output.raw(), PAGE_BYTES) }
+        .expect("output page");
+    let allocations = HashMap::from([((ALLOC_OUT, GENERATION), output_id)]);
+    let (bindings_before, bytes_before) = transport.memory_space_counters();
+    let submission = SubmissionV3 {
+        sequence: 1,
+        list: None,
+        commands: vec![
+            CommandV3::SetComputePipeline(PipelineRef { pipeline_id: HEAP_HANDLE }),
+            CommandV3::SetRootBufferView(RootBufferView {
+                slot: 0,
+                allocation_id: ALLOC_OUT,
+                generation: GENERATION,
+                offset: 0,
+                length: 8,
+            }),
+            CommandV3::Dispatch3d(Dispatch3d {
+                pipeline_id: HEAP_HANDLE,
+                group_counts: [1, 1, 1],
+                threads_per_group: [1, 1, 1],
+                bindings: Vec::new(),
+            }),
+        ],
+    };
+    assert_eq!(
+        transport.submit_v3(&submission, &allocations).expect("dispatch").status,
+        ReplyStatus::Ok,
+    );
+    transport.wait_for_gpu().expect("metadata read completes");
+    assert_eq!([output.word(0), output.word(4)], [0, 0]);
+    let (bindings_after, bytes_after) = transport.memory_space_counters();
+    let bindings = bindings_after - bindings_before;
+    assert!(bindings > 0);
+    assert_eq!(
+        bytes_after - bytes_before,
+        bindings * u64::from(victory_shader::emit::HEAP_VIEWS) * 16,
+    );
+    assert_eq!(transport.async_submit_stats().failed, 0);
+    transport.unregister_buffer(output_id).expect("unregister output");
     let _ = fs::remove_dir_all(&dir);
 }

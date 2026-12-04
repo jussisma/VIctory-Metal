@@ -304,6 +304,8 @@ pub(crate) struct DeviceState {
     static_sampler_tables: HashMap<Vec<[u32; 10]>, StaticSamplerTable>,
     /// Native shaders share the view-tracking bitmap and texture atomic locks.
     view_tracking: Option<ViewTrackingBuffers>,
+    /// Immutable fallback for indexable view metadata whose table is absent.
+    empty_view_metadata: Option<ObjcObject>,
     /// Lazily created host registries and the persistent residency set.
     texture_registry: Option<TextureRegistry>,
     pipeline_registry: Option<PipelineRegistry>,
@@ -1863,6 +1865,7 @@ impl DirectMetalTransport {
                 abis: HashMap::new(),
                 static_sampler_tables: HashMap::new(),
                 view_tracking: None,
+                empty_view_metadata: None,
                 texture_registry: None,
                 pipeline_registry: None,
                 residency: None,
@@ -16350,6 +16353,11 @@ fn flush_abi(
                 {
                     crate::macos::bindings::note_heap_whole_bound(kind, u64::from(heap.count));
                     manifest.require(role, index);
+                    // Replica pins keep the targets alive. Every encoder that
+                    // reads their indirect addresses must also make them resident.
+                    resources.extend(buffer.resources.into_iter().map(|raw| {
+                        (raw, MTL_RESOURCE_USAGE_READ | MTL_RESOURCE_USAGE_WRITE)
+                    }));
                     if let Some(null) = buffer.null {
                         resources.push((null, MTL_RESOURCE_USAGE_READ));
                     }
@@ -16557,7 +16565,42 @@ fn flush_abi(
         let mut title_parameters = 0u64;
         let mut title_bytes = 0u64;
         for (index, parameter) in layout.parameters().iter().enumerate() {
-            if parameter.space() != victory_shader::emit::MEMORY_SPACE || bound[index] {
+            if bound[index] {
+                continue;
+            }
+            let memory_space = parameter.space() == victory_shader::emit::MEMORY_SPACE;
+            let srv = parameter.kind() == RootParameterKind::ShaderResourceView;
+            let view_addresses = memory_space && parameter.register() == 1;
+            let view_strides = parameter.space() == victory_shader::emit::ROOT_CBV_SPACE
+                && parameter.register() == u32::from(victory_shader::emit::VIEW_STRIDES);
+            if srv && (view_addresses || view_strides) {
+                // Reflection describes the pointer in the root, not the
+                // array it addresses. Both shader loads can reach HEAP_VIEWS
+                // entries, so an eight-byte placeholder is out of bounds.
+                let bytes = victory_shader::emit::HEAP_VIEWS as usize * 16;
+                if state.empty_view_metadata.is_none() {
+                    // SAFETY: this is a live device and a nonzero shared
+                    // allocation. Metal zero-initializes fresh buffers.
+                    let raw = unsafe { objc::msg_send_new_buffer(device, bytes, 0) };
+                    state.empty_view_metadata = Some(
+                        ObjcObject::from_retained(raw).ok_or_else(|| {
+                            MetalError::InternalError("view metadata allocation failed".into())
+                        })?,
+                    );
+                }
+                let buffer = state.empty_view_metadata.as_ref().expect("view metadata");
+                let raw = buffer.as_raw();
+                builder.set_buffer_address(index, buffer_gpu_address(raw))?;
+                resources.push((raw, MTL_RESOURCE_USAGE_READ));
+                tables.push(retain_object(raw).ok_or_else(|| {
+                    MetalError::InternalError("view metadata retain returned null".into())
+                })?);
+                if view_addresses {
+                    transport.count_memory_space(1, bytes as u64);
+                }
+                continue;
+            }
+            if !memory_space {
                 continue;
             }
             if let Some(binding) = &title {

@@ -22,11 +22,11 @@
 //!
 //! # What is asserted
 //!
-//! * mapped VA: every pixel is exactly `[255, 255, 255, 255]`;
-//! * a VA outside the map (same pipeline, same submission shape) draws
-//!   nothing: the result depends on the mapped bytes, not on the program;
-//! * `memory_space` telemetry: one map application, no misses, the table was
-//!   bound for the mesh flush, and no flush was a `no_map` request;
+//! * three render encoders in one submission use the same mesh pipeline;
+//! * the first and last targets are white for a mapped VA, and the middle
+//!   target is black for an unmapped VA;
+//! * `memory_space` telemetry records one map application, no misses, and
+//!   the live table bound for the mesh flushes;
 //! * no command buffer failed (`async_submit_stats().failed` unchanged).
 //!
 //! Run serialised, with the debug layer:
@@ -53,6 +53,7 @@ use victory_metal::ipc_host::BatchExecutor;
 use victory_metal::macos::memory_space_bind;
 use victory_metal::macos::title_memory::TitleRange;
 use victory_metal::wire::ReplyStatus;
+use victory_metal::wire_v3::CommandV3;
 
 #[test]
 fn translated_mesh_stage_reads_a_title_va_through_the_live_memory_space_table() {
@@ -63,7 +64,18 @@ fn translated_mesh_stage_reads_a_title_va_through_the_live_memory_space_table() 
             return;
         }
     };
-    let (target, allocations) = mesh_target(&transport);
+    let (target, mut allocations) = mesh_target(&transport);
+    let (&(base_id, generation), _) = allocations.iter().next().expect("target binding");
+    let (unmapped_target, unmapped_allocation) = mesh_target(&transport);
+    let (last_target, last_allocation) = mesh_target(&transport);
+    allocations.insert(
+        (base_id + 1, generation),
+        unmapped_allocation[&(base_id, generation)],
+    );
+    allocations.insert(
+        (base_id + 2, generation),
+        last_allocation[&(base_id, generation)],
+    );
     // The guest page: 1.0f at offset 0, mapped at GUEST_ADDRESS.
     let mut guest_page = HostPage::new(PAGE_BYTES);
     guest_page.write(0, &1.0f32.to_le_bytes());
@@ -85,43 +97,36 @@ fn translated_mesh_stage_reads_a_title_va_through_the_live_memory_space_table() 
     )
     .expect("map installs");
 
-    // 1. The mapped address: the mesh stage fetches 1.0f, the triangle covers
-    //    the target and every pixel is white.
-    let (reply, stats) = transport
-        .submit_v3_with_stats(&mesh_pass(1, GUEST_ADDRESS), &allocations)
-        .expect("the mapped mesh pass executes");
-    assert_eq!(reply.status, ReplyStatus::Ok);
-    assert_eq!(stats.render_encoders, 1);
-    transport.wait_for_gpu().expect("GPU completion");
-    let mapped = transport
-        .read_render_target_rgba8(&target)
-        .expect("colour readback");
-    assert_eq!(mapped.len(), (EDGE * EDGE) as usize);
-    for (index, pixel) in mapped.iter().enumerate() {
-        assert_eq!(
-            *pixel,
-            [255, 255, 255, 255],
-            "pixel {index}: the mesh stage read w = 1.0f from the mapped title page"
-        );
+    // Bind the same translated pipeline in three separate render encoders
+    // of one command buffer. Read each target independently after completion.
+    let mut submission = mesh_pass(1, GUEST_ADDRESS);
+    for (allocation_id, address) in [(base_id + 1, UNMAPPED_ADDRESS), (base_id + 2, GUEST_ADDRESS)] {
+        let mut pass = mesh_pass(1, address);
+        let CommandV3::BeginRenderPass(begin) = &mut pass.commands[0] else {
+            panic!("mesh fixture starts with a render pass");
+        };
+        begin.colors[0].allocation_id = allocation_id;
+        submission.commands.extend(pass.commands);
     }
-    let after_mapped = memory_space_bind::telemetry();
-
-    // 2. The same pass at an address the map does not name: the table's miss
-    //    path yields w = 0, every vertex is clipped, the target stays black.
-    let (reply, _) = transport
-        .submit_v3_with_stats(&mesh_pass(2, UNMAPPED_ADDRESS), &allocations)
-        .expect("the unmapped mesh pass executes");
+    let (reply, stats) = transport
+        .submit_v3_with_stats(&submission, &allocations)
+        .expect("all mesh passes execute");
     assert_eq!(reply.status, ReplyStatus::Ok);
+    assert_eq!(stats.render_encoders, 3);
     transport.wait_for_gpu().expect("GPU completion");
-    let unmapped = transport
-        .read_render_target_rgba8(&target)
-        .expect("colour readback");
-    for (index, pixel) in unmapped.iter().enumerate() {
-        assert_eq!(
-            *pixel,
-            [0, 0, 0, 255],
-            "pixel {index}: an unmapped title VA reads zero, so nothing is drawn"
-        );
+    for (pass, (target, expected)) in [
+        (&target, [255, 255, 255, 255]),
+        (&unmapped_target, [0, 0, 0, 255]),
+        (&last_target, [255, 255, 255, 255]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let pixels = transport
+            .read_render_target_rgba8(target)
+            .expect("colour readback");
+        assert_eq!(pixels.len(), (EDGE * EDGE) as usize);
+        assert!(pixels.iter().all(|pixel| *pixel == expected), "pass {pass}");
     }
 
     let after = memory_space_bind::telemetry();
@@ -129,18 +134,8 @@ fn translated_mesh_stage_reads_a_title_va_through_the_live_memory_space_table() 
     assert_eq!(after.ranges, 1, "one range installed");
     assert_eq!(after.pages, 1, "one 64 KiB page mapped");
     assert_eq!(after.misses, before.misses, "no flush missed the table");
-    assert_eq!(
-        after.no_map, before.no_map,
-        "no MEMORY_SPACE request lacked a map"
-    );
-    assert!(
-        after_mapped.bindings > before.bindings,
-        "the mesh flush bound the live table"
-    );
-    assert!(
-        after.bindings >= before.bindings + 2,
-        "both passes bound it"
-    );
+    assert_eq!(after.no_map, before.no_map, "every encoder used the live map");
+    assert!(after.bindings - before.bindings >= 3, "one or more bindings per encoder");
     assert_eq!(
         transport.async_submit_stats().failed,
         failed_before,
@@ -151,9 +146,9 @@ fn translated_mesh_stage_reads_a_title_va_through_the_live_memory_space_table() 
         .unregister_buffer(guest_id)
         .expect("unregister guest page");
     eprintln!(
-        "C84 mesh MEMORY_SPACE proof: {} white pixels mapped, 0 unmapped; updates={} \
+        "mesh MEMORY_SPACE proof: {} pixels per pass, white/black/white; updates={} \
          bindings={} misses={} no_map={}",
-        mapped.len(),
+        EDGE * EDGE,
         after.updates - before.updates,
         after.bindings - before.bindings,
         after.misses - before.misses,
