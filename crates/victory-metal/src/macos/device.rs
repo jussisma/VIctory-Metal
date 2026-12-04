@@ -10569,10 +10569,7 @@ enum PendingAbiBinding {
 
 struct PendingHeapSlice {
     slot: u8,
-    /// Absolute first heap cell: `plane * MAX_DESCRIPTOR_BINDINGS_V3 + entry`.
     first_entry: u16,
-    /// The stage plane this slice owns, decoded from its stage mask.
-    plane: u32,
     reset: bool,
     stages: u16,
     sampler: bool,
@@ -10593,30 +10590,22 @@ impl PendingHeapSlice {
         active_stages: u16,
     ) -> Result<Self, PrepareAbort> {
         let (stages, first_entry) = crate::wire_v3::translated_heap_placement(table.base_register);
-        if stages == 0 || stages & !active_stages != 0 {
-            return Err(
-                MetalError::InvalidArg("translated heap slice has an invalid stage mask").into(),
-            );
-        }
-        // The cell is absolute: a single-stage mask owns the plane at its own
-        // bit, a shared multi-stage group stays in plane 0. Two distinct tables
-        // at the same `(slot, entry)` therefore land in different bytes.
-        let plane = crate::wire_v3::translated_heap_plane(stages);
-        let max_bindings = crate::wire_v3::MAX_DESCRIPTOR_BINDINGS_V3;
-        let plane_cells = max_bindings * crate::wire_v3::TRANSLATED_HEAP_PLANES as usize;
-        if plane as usize >= crate::wire_v3::TRANSLATED_HEAP_PLANES as usize
-            || usize::from(first_entry) + table.bindings.len() > plane_cells
-            || usize::from(first_entry) / max_bindings != plane as usize
+        if usize::from(first_entry) + table.bindings.len()
+            > crate::wire_v3::MAX_DESCRIPTOR_BINDINGS_V3
         {
             return Err(
                 MetalError::InvalidArg("translated heap slice exceeds its reserved range").into(),
+            );
+        }
+        if stages == 0 || stages & !active_stages != 0 {
+            return Err(
+                MetalError::InvalidArg("translated heap slice has an invalid stage mask").into(),
             );
         }
         let sampler = table.kind == DescriptorKind::Sampler;
         let mut slice = Self {
             slot: (table.set - crate::wire_v3::TRANSLATED_HEAP_SET) as u8,
             first_entry,
-            plane,
             reset: table.base_register & crate::wire_v3::TRANSLATED_HEAP_RESET != 0,
             stages,
             sampler,
@@ -11140,7 +11129,6 @@ impl PendingHeapSlice {
             Self {
                 slot: 0,
                 first_entry: 0,
-                plane: 0,
                 reset: false,
                 stages: stage.user_data_mask(),
                 sampler,
@@ -11362,12 +11350,8 @@ impl AbiPending {
     }
 
     fn set_heap_slice(&mut self, slice: PendingHeapSlice) {
-        // A reset clears only the same root slot *and plane*: a fragment or
-        // compute table must not erase the vertex table's plane.
         self.heap_slices.retain(|old| {
-            old.slot != slice.slot
-                || old.plane != slice.plane
-                || (!slice.reset && old.first_entry != slice.first_entry)
+            old.slot != slice.slot || (!slice.reset && old.first_entry != slice.first_entry)
         });
         self.heap_slices.push(slice);
     }
@@ -31627,7 +31611,6 @@ mod whole_heap_tests {
         let table_slice = PendingHeapSlice {
             slot: 0,
             first_entry: 0,
-            plane: 0,
             reset: false,
             stages: 1,
             sampler: false,
@@ -31639,7 +31622,6 @@ mod whole_heap_tests {
         let whole = PendingHeapSlice {
             slot: 0,
             first_entry: 0,
-            plane: 0,
             reset: false,
             stages: 1,
             sampler: false,

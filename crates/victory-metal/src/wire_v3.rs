@@ -982,59 +982,26 @@ impl DescriptorTableEntryV3 {
 /// Wire V3 table sets at or above this value publish a translated heap slice.
 pub const TRANSLATED_HEAP_SET: u16 = 0xff00;
 
-/// Clears earlier slices for the same root slot and plane before writing the
-/// first run.
+/// Clears earlier slices for the same root slot before writing the first run.
 pub const TRANSLATED_HEAP_RESET: u16 = 0x8000;
 
-/// One translated-heap plane per D3D stage bit ([`UserDataStage`]).
-///
-/// Two distinct tables bound to the same root slot and first entry still need
-/// distinct heap cells: the root slot alone is not the identity of a table.
-/// Each single-stage read set gets its own plane, so a fragment or compute
-/// table can never overwrite the vertex table's cells.
-pub const TRANSLATED_HEAP_PLANES: u32 = 5;
-
-/// The plane a stage mask reads its translated tables from.
-///
-/// A single-bit mask names exactly one stage, so it maps to that stage's own
-/// plane. A shared multi-bit group names the same table for several stages;
-/// those groups stay in plane 0, byte-identical to the pre-Cycle-82 shared
-/// slice.
-pub const fn translated_heap_plane(stages: u16) -> u32 {
-    if stages.count_ones() == 1 {
-        stages.trailing_zeros()
-    } else {
-        0
-    }
-}
-
-/// Encodes the stages and first descriptor cell within a translated heap slice.
-///
-/// `first_entry` is the absolute cell, `plane * MAX_DESCRIPTOR_BINDINGS_V3 +
-/// entry`, so the stage bits and the plane cannot be confused.
+/// Encodes the stages and first descriptor index within a translated heap slice.
 pub const fn translated_heap_register(stages: u16, first_entry: u16) -> u16 {
     (first_entry << 5) | stages
 }
 
-/// Decodes the stages and absolute first descriptor cell within a translated
-/// heap slice.
+/// Decodes the stages and first descriptor index within a translated heap slice.
 pub(crate) const fn translated_heap_placement(register: u16) -> (u16, u16) {
     (register & 0x1f, (register & !TRANSLATED_HEAP_RESET) >> 5)
 }
 
 /// First resource or sampler heap index assigned to a title root slot.
 /// Resource heap indices below this slice stay available to the title-memory map.
-///
-/// A root slot reserves one whole plane run per stage bit after its plane 0,
-/// so two stage groups at the same `(slot, entry)` land in different cells.
-/// Plane 0 keeps the pre-Cycle-82 index (`MAX_DESCRIPTOR_BINDINGS_V3` for root
-/// slot 0), so a single-stage or shared-group table is byte-identical.
 pub const fn translated_heap_index(slot: u8, title_memory: bool) -> u32 {
     // The page table can reference one pair per range with a two-entry null
     // prefix. Keep these indices intact if a stage uses both mechanisms.
     let reserved = if title_memory { 2 + 2 * (1 << 16) } else { 0 };
-    let plane_cells = MAX_DESCRIPTOR_BINDINGS_V3 as u32 * TRANSLATED_HEAP_PLANES;
-    reserved + MAX_DESCRIPTOR_BINDINGS_V3 as u32 + (slot as u32) * plane_cells
+    reserved + (slot as u32 + 1) * MAX_DESCRIPTOR_BINDINGS_V3 as u32
 }
 
 /// A descriptor table binding.

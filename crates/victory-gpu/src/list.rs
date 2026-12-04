@@ -3539,8 +3539,7 @@ pub(crate) fn publish_translated_tables_locked(
             };
             if fresh {
                 let mut line = format!(
-                    "c39b1024 resolve root={root} index={index} handle={handle:#x} \
-                     stage_mask={stage_mask:#x} slot={token}"
+                    "c39b1024 resolve root={root} index={index} handle={handle:#x} slot={token}"
                 );
                 if let DescriptorSlot::Live(_, view) = &slot {
                     // The view's own range, as the reference path's
