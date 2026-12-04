@@ -1807,3 +1807,54 @@ lit-world gates still block release.
 
 Evidence: `.swarm/logs/c93-post-reboot-validation{,-retry,-final}.log` and
 `.swarm/logs/c93-final/` with its sibling runner, driver, and shot-loop logs.
+
+**December 4 `c93-final-unlocked` (`36bdc4ce`, 540 s configured).** The driver
+confirmed consent departure (last probe f1200). The run ended early with
+1,869 presents, guest exit 5, host exit 0, and a null write at `+0x23cf683`
+on frame 1870. The structured guest scan found zero `WriteToSubresource`
+refusals and one startup no-present sentinel at f67, none after consent.
+Frame 1870 logged 1,726 first-bind stage records across 3.008 s; the 285-pipeline
+line is a per-thread cumulative threshold (1.001 s, 12 ms max), not the
+duration of the transition. The host logged 9,408 frames, zero refused
+submissions, `gpu_fault_summary errors=0`, and `gpu_time` of 1,961 buffers,
+2,085 ms total, 11 ms max, and `slow=0`. Encode totaled 350 ms; host frame
+p50/p95/p99 was 0.003/1.032/1.828 ms. There were 21,400 pipeline requests
+(702 ms max). The f1800 probe was a uniform clear. `shot-0062.png`
+(401,957 B) had `streak_bands=0` but was the consent page, not world
+rendering. The driver's departure capture (36,772 B) also had no streak
+bands and showed a clear surface, not a 3D scene.
+
+**Transition investigation.** Both final traces show a cached refusal of
+compute shader `cabb87599722e59a` and substitution of the counted no-op PSO
+before the exit. A single-container run of the existing two-slot census
+reproduced the refusal with three `read-form-unproven` sites. Offline
+inspection found three indexed formatted-buffer loads, two image stores,
+and `ds_swizzle_b32`, which is independently refused by the two-slot gate.
+The buffer format and the image bindings do not by themselves prove that
+memory cannot alias or that slot ordering is unobservable. The existing
+placeholder-dispatch unit test passed: a placeholder dispatch is counted
+but not encoded. This does not show that the transition consumed a missing
+result. The Cycle 93 window also contains 209 null-CBV warnings and sampled
+XMem and root-view refusals; the exact unregistered texture-table warning
+seen in Cycle 92 did not recur before this exit. The last logged mesh
+output-budget warning was before f1812. None of these warnings was tied to
+the terminating predicate.
+
+Static control-flow inspection found a candidate watchdog edge at
+`+0x2215bdc`: a branch on a scaled counter age at or above `300.0` leads to
+the block calling the callback immediately before the fallback null store
+at `+0x2215c35`. This agrees with the reported caller, but does not identify
+which entry aged out or prove that this branch was taken in the live run.
+Two diagnostic boots armed the branch but did not cross consent: one hit
+the outer guard after rebuilding, and the second timed out at 4,439
+presents with no recorded edge. The current diagnostic recognizes the
+branch but reports `compare="none"` for the preceding AVX compare.
+
+No transition fix or `c93-final2` acceptance result was established. The
+22/22 post-reboot validation still applies to the tested baseline; the
+survival and lit-world gates remain open. No fast-forward, tag, or push
+was performed. No guest, Metal host, or Wine server remained, and the GPU
+lock was free.
+
+Evidence: `.swarm/logs/c93-final-unlocked/`,
+`.swarm/logs/c93-watchdog-predicate/`, and `.swarm/logs/c93-watchdog-edge/`.
