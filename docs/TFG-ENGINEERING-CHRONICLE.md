@@ -50,6 +50,7 @@ Every engineering cycle follows an evidence-driven loop:
 | Cycle 84 | `c590b2d6`, `c4c5f5ac`, `791b1cee`, `d21a5780`, `c30637f9` | Live daemon now forwards the title-memory map (the `MEMORY_SPACE` page table was never bound: `no_map 456,803 → 0`), contiguous title views coalesced before the 65,536-range cap (pages 107,120 → 310,496), opt-in GPU-write overlap watch with a separate placed-heap budget, mesh-stage `MEMORY_SPACE` GPU proof | `c84-final` binary-identical, consent f1200, 1,999 presents, survived 540 s, `gpu_time slow=0`, but `gpu_fault_summary errors=9,168` (`532abaa4a35ce207`, `dd5883c2b7346e64`); `c84-armed1/2` 0 GPU errors until `+0x4e9b54a` | `0` | 0 refused | `0` | 74/74 validation steps; 0 placed-heap GPU-write overlaps; world gate open at 4 scene passes |
 | Cycle 85 | `37c24bc0`, `1008b558` | Fence-retained `TitleMemory` share-buffer retirement + translated-binding fault capture; descriptor rebasing for share allocations above 4 GiB | `c85-armed1/2` crossed consent at f1800 (`2,084` / `2,056` presents), **`0` GPU faults**, `gpu_time max_ms=53 / 30 slow=0`, `0` refusals, `0` failed samples; both ended on `+0x4e9b54a` (`read 0xc`); `c85-armed3` (uncrossed) 15,738 presents, `host p99 = 0.758 ms`, `0` errors | `0` | 0 refused | `0` | `c85_title_memory_lifetime_gpu` PASS under `MTL_DEBUG_LAYER=1`; `victory-metal` 958 passed, `victory-gpu` 744 passed, all-targets clean; world gate open pending `+0x4e9b54a` |
 | Cycle 86 | `724257ea`, `e7b450bc` | Guard resolved and translated UAV binds against placed-heap trailer overlaps (`resolve_descriptor` + `guard_uav_range`), `u64` range-end overflow checks, and synthetic streak/overlap/UAV GPU proofs | `c86-final-retry` (`724257ea`, f1800): `2,072` presents, **`0` GPU faults**, `max_ms=15 slow=0`, ended on `+0x4e9b54a`; `c86-final-translated-uav` (`e7b450bc`, f1800): **clean 540 s survival** (`2,188` presents, `0` crashes, `0` refusals, `max_ms=66 slow=0`, `host p99=6.154 ms`), but `gpu_fault_summary errors=10,726` starting at `sub=4513` (`pass=6 render pipe=13104 shader=e52fc000212c4ac4`) | `0` | 0 refused | `0` | 16/16 `c86-continuation-validation.sh` steps PASS (`MTL_DEBUG_LAYER=1`); first live post-consent world lights observed on screen; world gate open pending `pipe=13104` page fault & UI streaks |
+| Cycle 87 | `4c688720`, `6d1fd6a7`, `ce1da3fc`, `9f5ee712` | **UI text streaks eliminated (`13 → 0` bands):** extrapolate all floating-point attributes (`p0 + p2 - p1`, including UVs) on the 4th synthesized corner of direct CPU-expanded rect lists; per-encoder fault argument/buffer detail capture + compute `Affected` encoder bindings | `c87-final2-rectuv` (`9f5ee712`, f1800): **`shot-0060.png` `streak_bands=0`, `stretched_rows=0`**, `2,036` presents, **`0` GPU faults**, `gpu_time max_ms=42 slow=0`, `0` refusals, `host p50/p95/p99 = 0.004 / 2.030 / 4.190 ms`; exited at 177 s on `+0x4e9b54a` (`read 0xc`) | `0` | 0 refused | `0` | **17/17** `c87-validation-rectuv` steps PASS (`MTL_DEBUG_LAYER=1`, incl. `c73_ui_streak_gpu`); UI streak gate **CLOSED**; world gate open pending `+0x4e9b54a` & post-consent world fault |
 
 ---
 
@@ -1587,3 +1588,30 @@ Evidence: `.swarm/logs/c85-{armed1,armed2,armed3}/`, `.swarm/logs/c85-validation
 2. **UI text streaks (`9518..9535`, `slot 3`, stride 16, `±32765` / `+32764` corners):** secondary Cycle 87 target (`streak_bands == 0`).
 
 Evidence: `.swarm/logs/c86-{final-retry,final-translated-uav}/`, `.swarm/logs/c86-continuation-*.log`.
+
+### Cycle 87 — Direct Rect-List Affine Attribute Extrapolation (`streak_bands: 13 → 0`) and Per-Encoder Fault Attribution
+
+**Root cause of the 13 UI text streaks (Cycles 73–87).** Frame-level auditing of `shot-0060.png` and the raw 3840×2160 swapchain drawable proved that all 13 horizontal streak bands started on the exact viewport diagonal—even on rows without text—because the fullscreen composition `RectList` draw supplied three corners `(0, 0)`, `(0, 2160)`, `(3840, 2160)`, and the host's direct CPU rect-list expander synthesized the fourth corner's *position* as `p0 + p2 - p1 = (3840, 0)` while **copying all non-position attributes (including UVs) verbatim from vertex 0 `(0, 0)`**, collapsing horizontal texture sampling onto the diagonal across the right triangle.
+
+**Commits (`integrate/metal-arm64`).**
+- `4c688720` — **Per-encoder GPU fault argument & buffer detail capture.** Captures root argument buffers, descriptor heaps, and bound resource details per encoder in `device.rs` and `gpu_fault.rs` so faulted passes print exact binding details without losing priority to completed peers.
+- `6d1fd6a7` — **Compute `Affected` encoder bindings & multi-shader fault filters.** Extends fault detail capture to compute encoders marked `Affected` during hangs and supports multiple shader-fingerprint filters.
+- `ce1da3fc` — **Indexed glyph offset GPU test.** Exercises slot-3 dynamic stride-16 indexed glyph draws with nonzero vertex-buffer offsets and nonzero `first_index` on Metal hardware (`c80_glyph_streaks_gpu`).
+- `9f5ee712` — **Preserve affine attributes across direct rect-list corners.** Extrapolates all declared floating-point vertex attributes as `p0 + p2 - p1` in their declared formats when expanding direct `RectList` vertices (`crates/victory-metal/src/macos/render.rs`, `device.rs`), closing the diagonal UV collapse. Proven on Metal hardware in `c73_ui_streak_gpu` (failed at `(8, 8)` before patch; passed all 320 rectangle pixels with 0 stray pixels after patch).
+
+**Live measurements (Apple M4 Max, `--profile diag`, 1280×720, 540 s window, fault recorder armed, framegraph `every:600`).**
+
+| boot | source | consent | presents | `streak_bands` (`shot-0060`) | GPU errors | `slow` / max ms | refused | host p50/p95/p99 (ms) | outcome |
+|---|---|---|---:|---:|---:|---|---:|---|---|
+| `c87-probe` | `4c688720` (WIP) | f1800 | 1,889 | 13 | **0** | 0 / 58 | 0 | — / — / 4.427 | `+0x4e9b54a` (`exit 5`) |
+| `c87-final` | `4c688720` (WIP) | f1800 | 1,886 | 13 | 1 (`code=2` hang `pipe=14310`) | 0 / 172 | 0 | — / — / 4.772 | `+0x4e9b54a` (`exit 5`) |
+| `c87-final2-rectuv` | `9f5ee712` | f1800 | 2,036 | **0** (`stretched_rows=0`) | **0** | 0 / 42 | 0 | 0.004 / 2.030 / 4.190 | `+0x4e9b54a` (`exit 5`, 177 s) |
+
+**Validation.** `c87-validation-rectuv`: **17/17 passed, 0 failed** (`build-windows-guest`, `build-arm64-host`, `c73_ui_streak_gpu`, `c74_buffer_index_gpu`, `c80_glyph_streaks_gpu`, `c37_pipeline6_gpu`, `c84_memory_space_mesh_gpu`, `c85_title_memory_lifetime_gpu`, `c84_gpu_write_overlap`, `test-metal-lib`, `test-shader`, `test-gpu-lib`, `test-hle-lib`, `test-host-bin`, `check-arm64-all-targets`, `check-windows-all-targets`, `diff-check`).
+
+**Open gates.**
+0. **Strict world gate:** not met (`c87-final2-rectuv` reached `0` GPU errors, `0` UI streak bands, and `max_ms=42 slow=0`, but exited at 177 s / 2,036 presents on `+0x4e9b54a` before rendering 20+ lit world passes).
+1. **UI text streaks (`shot-0060.png`):** **CLOSED** (`13 → 0` bands, `0` stretched rows, all 10 sampled diagonal-right rows vary across RGB channels).
+2. **`+0x4e9b54a` (`read 0xc`) & post-consent world faults (`pipe=13104` / `pipe=14310`):** sole remaining focus for Cycle 88.
+
+Evidence: `.swarm/logs/c87-{probe,final,final2-rectuv}/`, `.swarm/logs/c87-final2-rectuv.streak.log`, `.swarm/logs/c87-validation-rectuv-runner.log`, `.swarm/reports/c87-codex-summary.md`.
