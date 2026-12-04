@@ -47,6 +47,7 @@ Every engineering cycle follows an evidence-driven loop:
 | Cycle 81 | `797c7f4e`, `6d5c4463`, `741a66f8`, `7b39a629`, `beba2ddf`, `0d93b9d9`, `20a24270` | Root-view `vVIE` record resolution; deferred signals, monotonic completion and ordered waits/page mappings; staged bottom-of-pipe writes and session fence rebase; bounded placed-heap tail watch; per-stage descriptor-table ownership | `c81-final` binary-identical, consent f1200, 1,902 presents, `0` GPU faults, `0` failed samples, `0` refusals, `gpu_time slow=0`; `+0x4e9b54a` persists and the tail watch names the title as the 64 KiB block reuser | `0` | 201,487 encoded, 0 refused, ~21,400 placeholders | `0` | 65/65 validation steps; legal-page thin text streaks unchanged (13); world gate open at 4 scene passes |
 | Cycle 82 | `4f0b256e`, `3e8dbea4`, `a74a6770` (reverted at `25a01603`) | Opt-in placed-heap tail write trap (`PAGE_READONLY` + VEH, Rosetta poll re-arm) naming 8,287 guest write RIPs; fault-recorder recent-encoder binding/draw attribution and `offset > length` refusal; per-stage translated-heap plane proven then reverted | `c82-final2` binary-identical, consent f1200, 1,831 presents | 0 | 0 (17,562 encoded) | 0 | 71/71 validation steps on `25a01603`; `gpu_time slow=0`, `errors=0`, legal-page streaks unchanged (13); still crashes at `+0x4e9b54a`; one control f1800 frame enumerated 34 passes but no lit world |
 | Cycle 83 | `46e5a1dd` | Record-time versus execute-time descriptor audit (0 changed slots in 540 s); the text constant block's `+0x160` is an embedded view descriptor, not a projection; the shader-visible descriptor heap is the title's 128 KiB-page frame arena whose trailer reuse is gated by fence completion | `c83-late1` binary-identical, consent f1200, 2,007 presents, survived `+0x4e9b54a` for 540 s, `gpu_time slow=0`, but `gpu_fault_summary errors=14,187` (render pipeline 17501) | `0` | 0 refused | `0` | 71/71 validation steps; streaks unchanged (13); world gate open at 4 scene passes; neither Cycle 83 defect fixed |
+| Cycle 84 | `c590b2d6`, `c4c5f5ac`, `791b1cee`, `d21a5780`, `c30637f9` | Live daemon now forwards the title-memory map (the `MEMORY_SPACE` page table was never bound: `no_map 456,803 → 0`), contiguous title views coalesced before the 65,536-range cap (pages 107,120 → 310,496), opt-in GPU-write overlap watch with a separate placed-heap budget, mesh-stage `MEMORY_SPACE` GPU proof | `c84-final` binary-identical, consent f1200, 1,999 presents, survived 540 s, `gpu_time slow=0`, but `gpu_fault_summary errors=9,168` (`532abaa4a35ce207`, `dd5883c2b7346e64`); `c84-armed1/2` 0 GPU errors until `+0x4e9b54a` | `0` | 0 refused | `0` | 74/74 validation steps; 0 placed-heap GPU-write overlaps; world gate open at 4 scene passes |
 
 ---
 
@@ -1383,3 +1384,149 @@ diagnostics guest, so no ARM64 test exercises it; its live evidence is the
 
 Evidence: `.swarm/logs/c83-{armed1,late1}/`, `.swarm/logs/c83-validation-*`,
 `.swarm/reports/c83-codex-world.md`.
+
+### Cycle 84 — The page table was never bound: a missing daemon delegation
+
+Cycle 84 set out to stop the post-consent GPU page faults that Cycle 83 named
+to the mesh library `dd5883c2b7346e64`. That library declares a three-entry
+top-level argument buffer (a 64-byte constant, an SRV and a UAV in space 2,
+`MEMORY_SPACE`). Live telemetry showed why reads through space 2 could not
+work: `c83-late1` recorded `requests=456,803 no_map=456,803 bindings=0
+updates=0 ranges=0`. Every flush that wanted the title page table found no
+map, so every translated stage that dereferenced a title address read the
+zero fallback.
+
+**The page table is now bound live, but the strict world gate is not met.**
+One 540 s boot that survived the guest fault still recorded 9,168 GPU errors,
+and no lit 3D world was captured.
+
+#### Architecture decisions and integration commits
+
+- **ADR-084-1 — Forward the title-memory map through the live daemon
+  (`c590b2d6`).**
+  - *Cause.* The guest sent the map (wire kind 11) and `IpcHost` accepted
+    it. `BatchExecutor::set_title_memory_map` has a no-op default.
+    `DirectMetalTransport` overrides it, but `DaemonExecutor`, the executor
+    that `victory_metal_host` actually runs, did not delegate it. Every
+    accepted map was therefore dropped one call before the transport.
+    `apply_descriptor_heap_updates` was undelegated in the same way, but the
+    submit path re-applies heap updates, which masked it. This is the defect
+    class of the Cycle 05/07 missing delegations.
+  - *Fix.* Both methods now forward to the transport. The host publishes
+    `title_map_{received,applied,updates,refusals,published,published_ranges,missing,ranges}`.
+  - *Test.* A bin test proves the map reaches `TitleMemory` through the
+    daemon. It fails when the forwarder is stubbed.
+- **ADR-084-2 — Coalesce contiguous title views before the range cap
+  (`c30637f9`).**
+  - *Cause.* The first live boot with the fix delivered exactly 65,536
+    ranges, which equals both the guest's enumeration cap and the host's
+    `MAX_RANGES`. The view table is address-ordered, so the top of the
+    title's address space was dropped silently.
+  - *Fix.* Views that continue one another in both VA and share-file offset
+    of one allocation are merged first. The merge is a portable, unit-tested
+    helper beside `GuestMapping`.
+  - *Effect.* Mapped pages went from 107,120 to 310,496: about 65 % of the
+    mapped title memory had been missing. Map re-sends fell from 14,602
+    chunks to 2,594.
+- **ADR-084-3 — Opt-in GPU-write overlap watch (`c4c5f5ac`, harvested from
+  worker `1a5a363f`) with a separate placed-heap budget (`791b1cee`).**
+  - *What it does.* Every recorded GPU write destination is compared with
+    the live 128 KiB page-trailer registry. Destinations covering a
+    placed-heap trailer are refused by name.
+  - *Budget defect.* In the first armed boot, 96 conservative render-target
+    hits on secondary resource tails used up the shared report budget by
+    frame 914. Placed-heap hits now have their own budget and a `primary=`
+    field.
+- **ADR-084-4 — Mesh-stage `MEMORY_SPACE` GPU proof (`d21a5780`).**
+  - *Setup.* An emit-translated mesh program (user data at `s[8:9]`) takes
+    its clip `w` from `global_load_dword` at the title address in root
+    constants `b0`. Apple's converter builds the mesh pipeline.
+  - *Result.* The mapped address draws 64/64 white pixels and an unmapped
+    address draws none. Telemetry shows `no_map` unchanged, `misses=0` and
+    no failed command buffer under `MTL_DEBUG_LAYER=1`. Clearing the map
+    fails the test.
+
+#### Live measurements
+
+All boots: Apple M4 Max, 540 s, optimized `--profile diag`, gamepad input,
+fault recorder, tail watch and GPU-write watch armed, framegraph probe every
+600 frames, window PNG captures. Every boot is binary-identical before and
+after, crossed consent at f1200, used no D3DMetal module and left 0 survivors.
+
+| boot | tree | presents | outcome | `no_map` / requests | ranges / pages | GPU errors | `slow` / max ms | failed samples | refusals | host p50/p95/p99 ms |
+|---|---|---:|---|---|---|---:|---|---:|---:|---|
+| `c83-late1` (before) | `46e5a1dd` | 2,007 | survived | 456,803 / 456,803 | 0 / 0 | 14,187 | 0 / 12 | 0 | 0 | — |
+| `c84-armed1` | `c4c5f5ac` | 1,835 | `+0x4e9b54a` at 2 m 57 s | **0** / 59,267 | 65,536 (capped) / 107,120 | **0** | 0 / 46 | 0 | 0 | 0.005 / 2.32 / 5.32 |
+| `c84-armed2` | `c30637f9` | 1,908 | `+0x4e9b54a` at 3 m 21 s | **0** / 83,924 | 18,596 / 310,496 | **0** | 0 / 59 | 0 | 0 | 0.005 / 2.47 / 5.78 |
+| `c84-final` | `c30637f9` | 1,999 | **survived 540 s** | **0** / 275,040 | 36,997 / 329,649 | **9,168** | 0 / 42 | 0 | 0 | 0.005 / 3.68 / 7.29 |
+
+- **Armed boots.** `c84-armed1` and `c84-armed2` recorded **0 GPU errors**
+  for their whole windows (11,946 and 13,529 submits). Before Cycle 84 the
+  first fault arrived at seq 4,351.
+- **`c84-final`.**
+  - It survived the guest fault but recorded `errors=9,168 signatures=2`
+    from 2 m 17 s on.
+  - The first fault was render pipeline `12807` (`532abaa4a35ce207`) at sub
+    4,176. Pipeline `17491` (`dd5883c2b7346e64`) faulted at sub 4,455, after
+    the same shader had completed cleanly earlier in the faulted buffer.
+  - Table misses cannot be the cause, because the null block is 4 GiB. The
+    residual faults are intermittent and depend on the trajectory.
+- **Framegraph and PNGs.** Every boot peaks at 4 scene passes (f600, f1200)
+  and drops to 2 passes / 5 draws at f1800. The PNGs after consent are dark
+  or black.
+- **`+0x4e9b54a`.** In `c84-armed2` the crash read `0x7e00ffff7e01000b`,
+  the RGBA8-like pattern from Cycle 82. The fixed watch recorded **0
+  placed-heap overlaps** for every recorded GPU write up to the crash:
+  copies, texture uploads and readbacks, resolves, clears, render targets and
+  UAV-table buffers.
+
+#### Hardware observations
+
+`.swarm/bin/c84-validate.sh` passed **74 of 74 steps** on `c30637f9`. The
+matrix is the Cycle 83 matrix plus the `victory_metal_host` bin tests and
+the Cycle 84 targets:
+
+- both optimized `--profile diag` builds;
+- lib suites: `victory-metal` 957 passed / 11 ignored, `victory-shader`
+  460 / 5 ignored, `victory-gpu` 744 / 1 ignored, `victory-hle` 89, and the
+  host bin 25;
+- every Cycle 66–84 Metal `*_gpu` target under `MTL_DEBUG_LAYER=1`, run one
+  at a time inside the GPU lock, including `c84_memory_space_mesh_gpu`;
+- the GPU-crate targets, including `c84_gpu_write_overlap` (7 passed);
+- the ARM64 and Windows `--all-targets` checks and `git diff --check`.
+
+Hardware: Apple M4 Max (16 CPU cores, 64 GiB), macOS 27.0.
+
+#### Negative results and harvest decisions
+
+- **Recorded GPU writes are not the `+0x4e9b54a` writer.** With the working
+  watch, no recorded GPU write touched a placed-heap trailer.
+- **Shader stores through `MEMORY_SPACE` are not the historical cause.**
+  Before this cycle those stores went to the null fallback, and the crash
+  already occurred then.
+- **The worker "recorded mapping" fallback (submit-time views empty) was not
+  harvested.** Its premise is false: the live view walk returned more than
+  65,536 views. The gap was on the host.
+- **The worker change that makes the implicit heaps required when
+  `UsedResources` names them was not harvested.** It changes refusal
+  semantics, and its report was empty. It stays a candidate for the residual
+  faults.
+
+#### Open gates
+
+0. **Strict world gate:** not met. `c84-final` has 9,168 GPU errors, at most
+   4 scene passes, and no lit world frame.
+1. **Residual post-consent page faults with the table bound**
+   (`532abaa4a35ce207`, `dd5883c2b7346e64`). Next: check share-buffer
+   unregister and unmap against in-flight tables, then check every table
+   entry's `byte_offset + 64 KiB` against its buffer length.
+2. **`+0x4e9b54a`:** recorded GPU writes are excluded. The remaining
+   channels are shader stores through table and root UAVs, and host writes
+   into share memory.
+3. **Text streaks:** not worked this cycle.
+4. **Map churn:** the whole map is re-sent on every change (6,028 updates in
+   `c84-final`). A delta protocol would cut IPC and table rebuilds.
+
+Evidence: `.swarm/logs/c84-{probe1,armed1,armed2,final}/`,
+`.swarm/logs/c84-validation-*`,
+`.swarm/reports/c84-opus-memory-space-and-world.md`.
