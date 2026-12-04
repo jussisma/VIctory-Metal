@@ -67,7 +67,7 @@ pub(crate) struct TitleMemory {
     misses: u64,
     /// Pages in the table most recently built; 0 when nothing is built.
     pages: u64,
-    /// Heap pairs the built table names (one per share allocation).
+    /// Heap pairs the built table names (one per referenced allocation window).
     heap_pairs: u64,
 }
 
@@ -258,7 +258,7 @@ impl TitleMemory {
     pub fn empty_binding(&mut self, device: Id) -> Result<Binding, MetalError> {
         if self.empty.is_none() {
             let empty = Resolved {
-                pairs: Vec::new(),
+                windows: Vec::new(),
                 targets: Vec::new(),
             };
             self.empty = build(device, empty, null_buffers(device, &mut self.null)?)?;
@@ -301,82 +301,102 @@ impl Default for TitleMemory {
     }
 }
 
+/// The shader adds a 32-bit offset to the GPU address in each heap descriptor.
+const WINDOW_BYTES: u64 = 1 << 32;
+
+struct ShareWindow {
+    raw: Id,
+    start: u64,
+    pair: u32,
+}
+
 /// A map resolved against the currently registered share allocations.
 struct Resolved {
-    /// `(allocation id, raw SRV heap index, buffer)` per allocation, in
-    /// first-use order.
-    pairs: Vec<(u64, u32, Id)>,
-    /// One page-table target per range, naming its allocation's heap pair.
+    windows: Vec<ShareWindow>,
     targets: Vec<Target>,
 }
 
-/// Resolves every range to a registered allocation and heap pair, or `None`
-/// when any range names an allocation that is not registered yet (or is
-/// shorter than the range). `Ok(None)` keeps the whole map pending instead of
-/// building it from a partial address relation.
-///
-/// Pure: `registered` returns the allocation's `(byte length, raw buffer)`, so
-/// the liveness ordering (map first, allocation later) is testable without a
-/// Metal device.
+/// Resolves every range against the actual Metal buffer extent. Large buffers
+/// use multiple heap pairs so a title page always has an exact 32-bit byte
+/// offset relative to its descriptor. Pages in one 4 GiB window share a pair.
 fn resolve(
     ranges: &[TitleRange],
     mut registered: impl FnMut(u64) -> Option<(usize, Id)>,
 ) -> Result<Option<Resolved>, MetalError> {
-    let mut pairs = Vec::new();
-    let mut indices = HashMap::new();
+    let mut windows = Vec::new();
+    let mut window_pairs = HashMap::new();
+    let mut allocations = HashMap::new();
     let mut targets = Vec::with_capacity(ranges.len());
     for range in ranges {
-        let (len, raw, pair) = match indices.entry(range.buffer.0) {
+        let (len, raw) = match allocations.entry(range.buffer.0) {
             std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
             std::collections::hash_map::Entry::Vacant(entry) => {
-                let Some((len, raw)) = registered(range.buffer.0) else {
+                let Some(buffer) = registered(range.buffer.0) else {
                     return Ok(None);
                 };
-                let pair = pagetable::FIRST_ALLOCATION_HEAP_INDEX + 2 * pairs.len() as u32;
-                pairs.push((range.buffer.0, pair, raw));
-                *entry.insert((len, raw, pair))
+                *entry.insert(buffer)
             }
         };
         let end = range
             .byte_offset
             .checked_add(range.length)
             .ok_or(MetalError::InvalidArg("title-memory range overflows"))?;
-        // Offsets are 32-bit in the shader. Together with pagetable::build's
-        // aligned nonempty ranges this checks the full extent of every page.
-        if !range
-            .byte_offset
-            .is_multiple_of(crate::title_map::PAGE_BYTES)
+        let guest_end = range
+            .guest_address
+            .checked_add(range.length)
+            .ok_or(MetalError::InvalidArg("title-memory address overflows"))?;
+        let page = crate::title_map::PAGE_BYTES;
+        if range.length == 0
+            || !range.length.is_multiple_of(page)
+            || !range.guest_address.is_multiple_of(page)
+            || !range.byte_offset.is_multiple_of(page)
             || end > len as u64
-            || end > (1u64 << 32)
         {
             return Ok(None);
         }
-        debug_assert!(!raw.is_null());
-        targets.push(Target {
-            guest_address: range.guest_address,
-            length: range.length,
-            heap_pair: pair,
-            start_low: range.guest_address.wrapping_sub(range.byte_offset) as u32,
-        });
+        let mut offset = range.byte_offset;
+        let mut address = range.guest_address;
+        while address < guest_end {
+            let start = offset & !(WINDOW_BYTES - 1);
+            let relative = offset - start;
+            let length = (end - offset).min(WINDOW_BYTES - relative);
+            let heap_pair = *window_pairs
+                .entry((range.buffer.0, start))
+                .or_insert_with(|| {
+                    let pair = pagetable::FIRST_ALLOCATION_HEAP_INDEX + 2 * windows.len() as u32;
+                    windows.push(ShareWindow { raw, start, pair });
+                    pair
+                });
+            targets.push(Target {
+                guest_address: address,
+                length,
+                heap_pair,
+                start_low: address.wrapping_sub(relative) as u32,
+            });
+            offset += length;
+            address += length;
+        }
     }
-    Ok(Some(Resolved { pairs, targets }))
+    Ok(Some(Resolved { windows, targets }))
 }
 
 /// Builds a fresh table/bitmap/heap without rewriting any older snapshot.
 fn build(
     device: Id,
-    Resolved { pairs, targets }: Resolved,
+    Resolved { windows, targets }: Resolved,
     null: &Arc<NullBuffers>,
 ) -> Result<Option<Built>, MetalError> {
-    let heap_entries = pagetable::FIRST_ALLOCATION_HEAP_INDEX + 2 * pairs.len() as u32;
+    let heap_entries = pagetable::FIRST_ALLOCATION_HEAP_INDEX + 2 * windows.len() as u32;
     let mut heap = vec![0u8; pagetable::heap_bytes(heap_entries)];
     pagetable::write_heap_entry(&mut heap, 0, gpu_address(null.read.as_raw()));
     pagetable::write_heap_entry(&mut heap, 1, gpu_address(null.write.as_raw()));
-    for (_, index, raw) in &pairs {
-        // The entry names the allocation's first byte, not the request's.
-        let address = gpu_address(*raw);
-        pagetable::write_heap_entry(&mut heap, *index, address);
-        pagetable::write_heap_entry(&mut heap, *index + 1, address);
+    for window in &windows {
+        let base = gpu_address(window.raw);
+        let Some(address) = base.checked_add(window.start).filter(|_| base != 0) else {
+            return Ok(None);
+        };
+        pagetable::write_heap_entry(&mut heap, window.pair, address);
+        pagetable::write_heap_entry(&mut heap, window.pair + 1, address);
     }
 
     let table = match pagetable::build(&targets) {
@@ -391,9 +411,14 @@ fn build(
     let table_buffer = create_buffer_with(device, &table.bytes)?;
     let bitmap_buffer = create_buffer_with(device, &bitmap)?;
     let heap_buffer = create_buffer_with(device, &heap)?;
-    let mut allocations = Vec::with_capacity(pairs.len());
-    for (_, _, raw) in &pairs {
-        let Some(retained) = retain(*raw) else {
+    let mut allocations = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for raw in windows
+        .iter()
+        .map(|window| window.raw)
+        .filter(|raw| seen.insert(*raw))
+    {
+        let Some(retained) = retain(raw) else {
             return Ok(None);
         };
         allocations.push(retained);
@@ -407,7 +432,7 @@ fn build(
         bitmap_bytes: bitmap_bytes as u64,
         heap_bytes: heap.len() as u64,
         pages: table.pages,
-        heap_pairs: pairs.len() as u64,
+        heap_pairs: windows.len() as u64,
         allocations,
     }))
 }
@@ -500,10 +525,11 @@ mod tests {
         let resolved = resolve(&ranges, |id| lengths.get(&id).map(|len| (*len, raw)))
             .expect("resolution")
             .expect("the map now resolves");
+        assert_eq!(resolved.windows.len(), 1);
+        assert_eq!(resolved.windows[0].raw, raw);
         assert_eq!(
-            resolved.pairs,
-            vec![(7, pagetable::FIRST_ALLOCATION_HEAP_INDEX, raw)],
-            "the registered allocation takes the first real heap pair"
+            resolved.windows[0].pair,
+            pagetable::FIRST_ALLOCATION_HEAP_INDEX
         );
         assert_eq!(resolved.targets.len(), 1);
         assert_eq!(resolved.targets[0].guest_address, 0x1_0000);
@@ -532,26 +558,26 @@ mod tests {
     }
 
     #[test]
-    fn the_last_full_page_fits_without_wrapping_the_32_bit_offset() {
-        let start = (1_u64 << 32) - PAGE;
+    fn splits_a_range_at_the_32_bit_offset_limit() {
+        let start = WINDOW_BYTES - PAGE;
         let raw = 0x1000usize as Id;
-        let ranges = [range(0x1_0000, 1, start, PAGE)];
+        let ranges = [range(0x1_0000, 1, start, 2 * PAGE)];
         assert!(
-            resolve(&ranges, |_| Some(((start + PAGE) as usize, raw)))
-                .unwrap()
-                .is_some()
-        );
-        assert!(
-            resolve(&ranges, |_| Some(((start + PAGE - 1) as usize, raw)))
+            resolve(&ranges, |_| Some(((WINDOW_BYTES + PAGE - 1) as usize, raw)))
                 .unwrap()
                 .is_none()
         );
-        let wraps = [range(0x1_0000, 1, start, 2 * PAGE)];
-        assert!(
-            resolve(&wraps, |_| Some(((start + 2 * PAGE) as usize, raw)))
-                .unwrap()
-                .is_none()
-        );
+        let resolved = resolve(&ranges, |_| Some(((WINDOW_BYTES + PAGE) as usize, raw)))
+            .unwrap()
+            .unwrap();
+        assert_eq!(resolved.windows.len(), 2);
+        assert_eq!(resolved.windows[0].start, 0);
+        assert_eq!(resolved.windows[1].start, WINDOW_BYTES);
+        assert_eq!(resolved.targets[0].length, PAGE);
+        assert_eq!(resolved.targets[1].length, PAGE);
+        assert_eq!(resolved.targets[1].guest_address, 0x2_0000);
+        assert_eq!(resolved.targets[1].start_low, 0x2_0000);
+        assert_eq!(resolved.targets[1].heap_pair, resolved.windows[1].pair);
     }
 
     #[test]

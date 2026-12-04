@@ -67,9 +67,10 @@ fn queued_mesh_reads_survive_map_churn_and_unregister_before_munmap() {
     // This regression requires the converter. A missing fixture is a test
     // failure here, so the validation run cannot mistake a skip for GPU proof.
     let first = Mapping::new(1);
-    let last = Mapping::new(2);
+    const HIGH_PAGE: usize = (1 << 32) / PAGE_BYTES;
+    let last = Mapping::new(HIGH_PAGE + 1);
     first.set_w(0, 1.0);
-    last.set_w(1, 1.0);
+    last.set_w(HIGH_PAGE, 1.0);
     let transport = mesh_fixture().expect("translated mesh hardware fixture");
     let (first_target, first_allocations) = mesh_target(&transport);
     let (last_target, last_allocations) = mesh_target(&transport);
@@ -95,7 +96,7 @@ fn queued_mesh_reads_survive_map_churn_and_unregister_before_munmap() {
     // The final generation names the last complete page of the second buffer.
     for generation in 2..=64 {
         let page = if generation % 2 == 0 {
-            map_page(last_id, PAGE_BYTES as u64)
+            map_page(last_id, (HIGH_PAGE * PAGE_BYTES) as u64)
         } else {
             map_page(first_id, 0)
         };
