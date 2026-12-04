@@ -16,9 +16,9 @@
 //!
 //! Output: one `gpu_fault first ...` line, up to eight `gpu_fault next ...`
 //! lines for later distinct signatures, and one `gpu_fault_summary ...` line.
-//! With `VICTORY_METAL_GPU_FAULT_SHADER` set to a hex shader identity, the
-//! first fault naming that shader also reports bounded binding metadata from
-//! the faulted encoder and completed peers in its command buffer.
+//! With `VICTORY_METAL_GPU_FAULT_SHADER` set to comma-separated hex shader
+//! identities, the first matching fault reports bounded binding metadata
+//! from the implicated encoder and completed peers in its command buffer.
 //! Each line goes to `stderr` (which reaches `host.log`), `tracing::error!` and
 //! an append-only file at `$VICTORY_METAL_SHARE_DIR/c70_gpu_fault.txt` (else
 //! `$TMPDIR/c70_gpu_fault.txt`). Lines are prefixed with `gpu_fault `, bounded
@@ -35,43 +35,51 @@ use super::objc;
 
 /// Environment variable that arms the recorder.
 pub const TRACE_ENV: &str = "VICTORY_METAL_GPU_FAULT_TRACE";
-/// Optional hex shader identity for resource comparisons on the first fault.
+/// Optional hex shader identities for resource comparisons on the first fault.
 const DETAIL_ENV: &str = "VICTORY_METAL_GPU_FAULT_SHADER";
 const MAX_DETAIL_ROWS: usize = 24;
 const MAX_DETAIL_ENCODERS: usize = 12;
 
-fn detail_shader() -> Option<u64> {
-    static SHADER: OnceLock<Option<u64>> = OnceLock::new();
+fn detail_shaders() -> &'static [u64] {
+    static SHADERS: OnceLock<Vec<u64>> = OnceLock::new();
     if !armed() {
-        return None;
+        return &[];
     }
-    *SHADER.get_or_init(|| {
-        let value = std::env::var(DETAIL_ENV).ok()?;
-        u64::from_str_radix(value.trim_start_matches("0x"), 16)
-            .ok()
-            .filter(|shader| *shader != 0)
+    SHADERS.get_or_init(|| {
+        std::env::var(DETAIL_ENV)
+            .unwrap_or_default()
+            .split(',')
+            .take(8)
+            .filter_map(|value| u64::from_str_radix(value.trim().trim_start_matches("0x"), 16).ok())
+            .filter(|&shader| shader != 0)
+            .collect()
     })
 }
 
 pub(crate) fn detail_pipeline(pipeline: u64) -> bool {
-    detail_shader()
-        .is_some_and(|shader| lock_recorder().shader_for_pipeline(pipeline) == Some(shader))
+    let shaders = detail_shaders();
+    !shaders.is_empty()
+        && lock_recorder()
+            .shader_for_pipeline(pipeline)
+            .is_some_and(|shader| shaders.contains(&shader))
 }
 
 /// Capture only metadata read at encode time; the completion thread does not
 /// dereference resources or race the guest for indirect argument contents.
 pub(crate) fn note_detail(encoder: objc::Id, make_detail: impl FnOnce() -> String) {
-    let Some(shader) = detail_shader() else {
+    let shaders = detail_shaders();
+    if shaders.is_empty() {
         return;
-    };
+    }
     let mut recorder = lock_recorder();
     let Some(recent) = recorder.recent_mut(encoder as usize) else {
         return;
     };
-    if recent.shader == shader && recent.details.len() < MAX_DETAIL_ROWS {
+    if shaders.contains(&recent.shader) && recent.details.len() < MAX_DETAIL_ROWS {
+        let detail = format!("detail_shader={:016x} {}", recent.shader, make_detail());
         recent
             .details
-            .push(truncate_reason(&make_detail(), MAX_FAULT_LINE_BYTES - 200));
+            .push(truncate_reason(&detail, MAX_FAULT_LINE_BYTES - 200));
     }
 }
 /// File-name/report key of a fault line.
@@ -1636,9 +1644,15 @@ fn append_capture(line: &mut String, capture: &CapturedEncoder) {
 }
 
 fn detailed_encoders(facts: &FaultFacts) -> impl Iterator<Item = (&EncoderFact, &CapturedEncoder)> {
-    // Faulted encoders precede completed peers. Match Metal's label, since
-    // render and compute encoder indices are independent.
-    [4, 1]
+    // A hang may report only Affected. Prefer a named Faulted encoder when
+    // one exists, then include completed peers for comparison.
+    let implicated = if facts.encoders.iter().any(|info| info.state == 4) {
+        4
+    } else {
+        2
+    };
+    // Match Metal's label since render and compute indices are independent.
+    [implicated, 1]
         .into_iter()
         .flat_map(|state| facts.encoders.iter().filter(move |info| info.state == state))
         .filter_map(|info| {
@@ -1653,11 +1667,13 @@ fn detailed_encoders(facts: &FaultFacts) -> impl Iterator<Item = (&EncoderFact, 
 }
 
 fn emit_details(facts: &FaultFacts) {
-    if detail_shader().is_none() || DETAIL_TAKEN.load(Ordering::Acquire) {
+    if detail_shaders().is_empty() || DETAIL_TAKEN.load(Ordering::Acquire) {
         return;
     }
     let mut encoders = detailed_encoders(facts).peekable();
-    if !encoders.peek().is_some_and(|(info, _)| info.state == 4) || !latch_first(&DETAIL_TAKEN) {
+    if !encoders.peek().is_some_and(|(info, _)| matches!(info.state, 2 | 4))
+        || !latch_first(&DETAIL_TAKEN)
+    {
         return;
     }
     for (info, capture) in encoders {
@@ -3374,6 +3390,15 @@ mod tests {
             });
             facts.recent.push(capture);
         }
+        let affected = captured(15, vec!["dispatch groups".to_string()]);
+        facts.encoders.push(EncoderFact {
+            label: captured_label(&affected),
+            state: 2,
+            signposts: String::new(),
+        });
+        facts.recent.push(affected);
+        assert_eq!(detailed_encoders(&facts).next().unwrap().0.state, 2);
+
         let unrelated = captured(16, Vec::new());
         facts.encoders.push(EncoderFact {
             label: captured_label(&unrelated),

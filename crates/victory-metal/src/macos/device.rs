@@ -17646,6 +17646,7 @@ fn flush_compute_abi(
     abi: Option<&PipelineAbi>,
     pending: &mut AbiPending,
     ops: &mut Vec<PreparedComputeOp>,
+    pipeline_id: u64,
 ) -> Result<crate::macos::trace::AbiBindingSummary, PrepareAbort> {
     let Some(abi) = abi else {
         pending.clear();
@@ -17666,7 +17667,7 @@ fn flush_compute_abi(
         &abi.manifests,
         abi.root_parameters.as_ref(),
         pending,
-        false,
+        crate::macos::gpu_fault::detail_pipeline(pipeline_id),
     )?;
     for buffer in buffers {
         ops.push(PreparedComputeOp::ArgumentBuffer(buffer));
@@ -18061,6 +18062,7 @@ fn prepare_compute_segment(
                         abi.as_ref(),
                         &mut pending,
                         &mut ops,
+                        current_pipeline_id,
                     )?;
                 transport.encode_counters.bump_dispatch();
                 trace_encoded_work(
@@ -18114,6 +18116,7 @@ fn prepare_compute_segment(
                         abi.as_ref(),
                         &mut pending,
                         &mut ops,
+                        current_pipeline_id,
                     )?;
                 transport.encode_counters.bump_dispatch();
                 trace_encoded_work(
@@ -18198,6 +18201,7 @@ fn prepare_compute_segment(
                         abi.as_ref(),
                         &mut pending,
                         &mut ops,
+                        current_pipeline_id,
                     )?;
                 transport.encode_counters.bump_indirect();
                 trace_encoded_work(
@@ -24421,6 +24425,9 @@ impl DirectMetalTransport {
                             }
                             PreparedComputeOp::ArgumentBuffer(argument_buffer) => {
                                 crate::macos::gpu_fault::note_abi(enc, argument_buffer.capture);
+                                if let Some(detail) = &argument_buffer.fault_detail {
+                                    crate::macos::gpu_fault::note_detail(enc, || detail.clone());
+                                }
                                 // SAFETY: `enc` is a live compute encoder and the
                                 // buffer is owned by this prepared segment.
                                 unsafe {
@@ -24462,6 +24469,14 @@ impl DirectMetalTransport {
                                     dispatch.shader,
                                 );
                                 capture_encoder_label(enc);
+                                crate::macos::gpu_fault::note_detail(enc, || match &dispatch.grid {
+                                    PreparedGrid::OneD { threads, threads_per_group } => {
+                                        format!("dispatch_threads threads={threads} local={threads_per_group}")
+                                    }
+                                    PreparedGrid::ThreeD { group_counts, threads_per_group } => {
+                                        format!("dispatch_groups groups={group_counts:?} local={threads_per_group:?}")
+                                    }
+                                });
                                 unsafe {
                                     for (buffer, offset, slot) in &dispatch.bindings {
                                         objc::msg_send_set_buffer(enc, *buffer, *offset, *slot);
@@ -24517,6 +24532,17 @@ impl DirectMetalTransport {
                                     *shader,
                                 );
                                 capture_encoder_label(enc);
+                                crate::macos::gpu_fault::note_detail(enc, || {
+                                    format!(
+                                        "dispatch_indirect local={threads_per_group:?} {}",
+                                        fault_buffer_detail(
+                                            "args",
+                                            arguments.argument_buffer,
+                                            arguments.argument_offset,
+                                            indirect::DISPATCH_ARGUMENT_STRIDE as usize,
+                                        ),
+                                    )
+                                });
                                 indirect::encode_dispatch_threadgroups(
                                     enc,
                                     *threads_per_group,
@@ -24793,6 +24819,12 @@ impl DirectMetalTransport {
                                     crate::macos::gpu_fault::note_abi(
                                         encoder.raw_encoder(), argument_buffer.capture,
                                     );
+                                    if let Some(detail) = &argument_buffer.fault_detail {
+                                        crate::macos::gpu_fault::note_detail(
+                                            encoder.raw_encoder(),
+                                            || detail.clone(),
+                                        );
+                                    }
                                     // A reflected argument buffer is bound at a
                                     // *vertex buffer index*. If that index is
                                     // also a dynamic vertex slot, the guest's
