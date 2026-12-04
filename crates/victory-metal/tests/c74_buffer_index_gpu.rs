@@ -448,3 +448,117 @@ kernel void table_store(constant TableArgs &args [[buffer(2)]]) {
         eprintln!("c86 UAV control entry={entry} overrun=refused last_dword=123 adjacent=0");
     }
 }
+
+#[test]
+fn c91_compute_reads_and_writes_sparse_table_entries_across_wire_record_boundary() {
+    use victory_metal::wire_v3::{
+        DescriptorKind, DescriptorTableEntryV3, DescriptorTableV3, TRANSLATED_HEAP_RESET,
+        TRANSLATED_HEAP_SET, TRANSLATED_HEAP_WIDE, translated_heap_register,
+        translated_wide_heap_index,
+    };
+
+    let dir = TempDir::new("c91-wide-table");
+    let library = compile_metallib(
+        dir.path(),
+        "wide_table",
+        r#"
+#include <metal_stdlib>
+using namespace metal;
+struct View { device uint *data; ulong reserved; ulong length; };
+kernel void wide_table(constant View *heap [[buffer(0)]],
+                       constant uint4 &args [[buffer(2)]],
+                       uint lane [[thread_position_in_grid]]) {
+    uint base = args.x >> 5;
+    heap[base + 36].data[lane] = heap[base + 21].data[0] + lane;
+}
+"#,
+    )
+    .expect("Metal toolchain for the wide translated table");
+    let input = HostPage::new(PAGE_BYTES);
+    let output = HostPage::new(PAGE_BYTES);
+    // SAFETY: this aligned page is writable and registration has not started.
+    unsafe { input.raw().cast::<u32>().write(MAGIC.to_le()) };
+    let transport = DirectMetalTransport::new().expect("Metal device");
+    // SAFETY: both aligned pages stay live until the buffers are unregistered.
+    let input_id = unsafe { transport.register_zerocopy(input.raw(), PAGE_BYTES) }.unwrap();
+    let output_id = unsafe { transport.register_zerocopy(output.raw(), PAGE_BYTES) }.unwrap();
+    let allocations = HashMap::from([((OUTPUT + 1, 1), input_id), ((OUTPUT, 1), output_id)]);
+    let state = PipelineState::default().encode(PipelineStage::Compute);
+    transport
+        .register_content_hashed_compute_pipeline(
+            PIPELINE,
+            &library,
+            "wide_table",
+            &state,
+            compute_abi(),
+        )
+        .expect("wide table pipeline");
+
+    let descriptor = |index, flags, kind, allocation_id, length| {
+        CommandV3::SetDescriptorTable(DescriptorTableV3 {
+            set: TRANSLATED_HEAP_SET,
+            base_register: translated_heap_register(UserDataStage::Compute.mask(), index) | flags,
+            kind,
+            bindings: vec![DescriptorTableEntryV3::Buffer(BufferBinding {
+                allocation_id,
+                generation: 1,
+                offset: 0,
+                length,
+            })],
+        })
+    };
+    let group_count = 9;
+    let local_count = 64;
+    let words = group_count * local_count;
+    let mut constants = vec![0; 16];
+    constants[..4].copy_from_slice(&(translated_wide_heap_index(0, false) * 32).to_le_bytes());
+    let (reply, stats) = transport
+        .submit_v3_with_stats(
+            &SubmissionV3 {
+                sequence: 1,
+                list: None,
+                commands: vec![
+                    CommandV3::SetComputePipeline(PipelineRef {
+                        pipeline_id: PIPELINE,
+                    }),
+                    CommandV3::SetRootConstants(RootConstantsV3 {
+                        slot: UserDataStage::Compute as u16,
+                        bytes: constants,
+                    }),
+                    descriptor(
+                        21,
+                        TRANSLATED_HEAP_RESET | TRANSLATED_HEAP_WIDE,
+                        DescriptorKind::Srv,
+                        OUTPUT + 1,
+                        4,
+                    ),
+                    descriptor(
+                        36,
+                        TRANSLATED_HEAP_WIDE,
+                        DescriptorKind::Uav,
+                        OUTPUT,
+                        u64::from(words) * 4,
+                    ),
+                    CommandV3::Dispatch3d(Dispatch3d {
+                        pipeline_id: PIPELINE,
+                        group_counts: [group_count, 1, 1],
+                        threads_per_group: [local_count, 1, 1],
+                        bindings: Vec::new(),
+                    }),
+                ],
+            },
+            &allocations,
+        )
+        .expect("wide table submission");
+    assert_eq!(reply.status, ReplyStatus::Ok);
+    assert_eq!(stats.compute_encoders, 1);
+    transport
+        .wait_for_gpu()
+        .expect("wide table dispatch completes");
+    for lane in 0..words {
+        assert_eq!(output.read_u32(lane as usize * 4), MAGIC + lane);
+    }
+    assert_eq!(output.read_u32(words as usize * 4), 0);
+    transport.unregister_buffer(input_id).unwrap();
+    transport.unregister_buffer(output_id).unwrap();
+}

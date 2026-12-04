@@ -4837,6 +4837,11 @@ impl<E: BatchExecutor> IpcHost<E> {
             ))
         }).count() as u64;
         note_translation_misses(&request.stages, &dxil, &results);
+        for ((stage, module), result) in request.stages.iter().zip(&dxil).zip(&results) {
+            if let Ok(shader) = result {
+                dump_selected_shader(stage, module, shader);
+            }
+        }
 
         if let Some((index, stage, error)) = request
             .stages
@@ -5829,6 +5834,53 @@ struct PipelineRequestV2 {
 /// Opt-in, bounded, outside the repository; the bytes are derived from title
 /// shaders and must never be committed.
 const MISS_LOG_ENV: &str = "VICTORY_METAL_TRANSLATION_MISS_LOG";
+
+/// Saves the first translation of each selected GPU fault shader to an
+/// existing local directory, including translations served from cache.
+/// These artifacts are diagnostic only and must be kept outside the repo.
+fn dump_selected_shader(
+    stage: &PipelineStageFile,
+    dxil: &[u8],
+    shader: &crate::compiler_pool::CompiledShader,
+) {
+    use std::io::Write as _;
+    use std::sync::OnceLock;
+
+    static DIR: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+    let Some(dir) = DIR.get_or_init(|| {
+        std::env::var_os("VICTORY_METAL_GPU_FAULT_SHADER_DUMP_DIR")
+            .map(std::path::PathBuf::from)
+            .filter(|dir| dir.is_dir())
+    }) else {
+        return;
+    };
+    let compute_entry = (stage.stage == PIPELINE_STAGE_COMPUTE).then_some(stage.entry.as_str());
+    let Some(id) = crate::macos::gpu_fault::selected_shader_id(&shader.metallib, compute_entry) else {
+        return;
+    };
+    // At most eight IDs are selected. Reserve the DXIL name first so repeated
+    // registrations never replace the first capture for that library.
+    let artifacts = [
+        ("dxil", dxil),
+        ("metallib", shader.metallib.as_slice()),
+        ("json", shader.reflection.as_slice()),
+    ];
+    for (extension, bytes) in artifacts {
+        let path = dir.join(format!("{id:016x}.{extension}"));
+        let written = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .and_then(|mut file| file.write_all(bytes));
+        if let Err(error) = written {
+            if error.kind() != std::io::ErrorKind::AlreadyExists {
+                tracing::warn!(shader = format_args!("{id:016x}"), %error, "shader capture failed");
+            }
+            return;
+        }
+    }
+    tracing::info!(shader = format_args!("{id:016x}"), "captured selected shader translation");
+}
 
 fn note_translation_misses(
     stages: &[PipelineStageFile],

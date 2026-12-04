@@ -64,6 +64,22 @@ pub(crate) fn detail_pipeline(pipeline: u64) -> bool {
             .is_some_and(|shader| shaders.contains(&shader))
 }
 
+/// Resolves a library's fault ID only when a specific shader was selected.
+pub(crate) fn selected_shader_id(library: &[u8], compute_entry: Option<&str>) -> Option<u64> {
+    let shaders = detail_shaders();
+    if shaders.is_empty() {
+        return None;
+    }
+    if let Some(entry) = compute_entry {
+        let id = super::registry::compute_shader_id(library, entry);
+        if shaders.contains(&id) {
+            return Some(id);
+        }
+    }
+    let library_id = shader_id_of_bytes(library);
+    shaders.contains(&library_id).then_some(library_id)
+}
+
 /// Capture only metadata read at encode time; the completion thread does not
 /// dereference resources or race the guest for indirect argument contents.
 pub(crate) fn note_detail(encoder: objc::Id, make_detail: impl FnOnce() -> String) {

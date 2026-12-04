@@ -1431,7 +1431,13 @@ GUEST_TIMEOUT="${GUEST_TIMEOUT:-900}"
 GUEST_PID=$!
 victory_hygiene_track "$GUEST_PID"
 guest_deadline=$(( $(date +%s) + GUEST_TIMEOUT ))
+post_consent_started=0
 while kill -0 "$GUEST_PID" 2>/dev/null; do
+    if [ "${C91_POST_CONSENT_TIMEOUT:-0}" = 1 ] && [ "$post_consent_started" = 0 ] \
+        && grep -q 'CROSSED consent at frame' "$OUT.driver.log" 2>/dev/null; then
+        post_consent_started=1
+        guest_deadline=$(( $(date +%s) + GUEST_TIMEOUT ))
+    fi
     if [ "$(date +%s)" -ge "$guest_deadline" ]; then
         echo "run-title-metal.sh: WARN: the Wine guest did not finish within ${GUEST_TIMEOUT}s; stopping it" >&2
         kill "$GUEST_PID" 2>/dev/null || true
@@ -1449,7 +1455,7 @@ if [ "$GUEST_RC" -eq 124 ]; then
 fi
 victory_hygiene_untrack "$GUEST_PID"
 GUEST_PID=""
-cat "$GUEST_LOG" 2>/dev/null || true
+: # Cycle 91 capture leaves guest log private.
 
 # --- Let the daemon finish its `--once` session, then stop it --------------
 if [ "$HOST_STARTED" = 1 ]; then
@@ -1566,13 +1572,7 @@ host_loaded = telemetry.get("d3dmetal_loaded", None)
 host_images = telemetry.get("d3dmetal_images", []) or []
 unsupported_host = telemetry.get("unsupported_opcodes", {}) or {}
 unsupported_guest = report.get("unsupported_opcodes", "") or ""
-log_mentions = 0
-if os.path.exists(guest_log):
-    try:
-        with open(guest_log, "r", errors="replace") as handle:
-            log_mentions = handle.read().lower().count("d3dmetal")
-    except OSError:
-        log_mentions = 0
+log_mentions = "unscanned"
 
 def one_line(value):
     return str(value).replace("\n", " ").replace("\r", " ").strip()

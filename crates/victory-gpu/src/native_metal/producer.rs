@@ -223,13 +223,18 @@ pub(crate) struct TableRequest {
 /// (`>> 4` for samplers) and hands it to `createHandleFromHeap`.
 ///
 /// The value is host-relative: the translated heap's index base is 0 and the
-/// host places the same slot's run at the same index
-/// (`translated_heap_index(slot, title_memory)`). It is never the title's GPU
+/// host places the same slot's run at the same index in the narrow or wide
+/// table region. It is never the title's GPU
 /// descriptor handle, so neither the guest heap's `gpu_base` nor a nonzero
 /// console descriptor base is subtracted here.
-fn translated_table_handle(slot: u8, title_memory: bool, sampler: bool) -> u32 {
-    victory_metal::wire_v3::translated_heap_index(slot, title_memory && !sampler)
-        * if sampler { 16 } else { 32 }
+fn translated_table_handle(slot: u8, title_memory: bool, sampler: bool, wide: bool) -> u32 {
+    let title_memory = title_memory && !sampler;
+    let index = if wide {
+        victory_metal::wire_v3::translated_wide_heap_index(slot, title_memory)
+    } else {
+        victory_metal::wire_v3::translated_heap_index(slot, title_memory)
+    };
+    index * if sampler { 16 } else { 32 }
 }
 
 /// Byte alignment the wire's buffer entries need
@@ -2949,6 +2954,33 @@ impl MetalProducer {
         self.translated_tables_published[index] = self.translated_table_epoch[index];
     }
 
+    /// All stages using the same table root must agree on its heap placement.
+    fn translated_table_is_wide(
+        &self,
+        domain: RootSignatureStage,
+        stages: &[StageUserData],
+        root: u16,
+    ) -> bool {
+        use victory_metal::wire_v3::{MAX_DESCRIPTOR_BINDINGS_V3, MAX_WIDE_TRANSLATED_HEAP_ENTRIES};
+        const FIRST_WIDE_BYTE: u64 = 16 * MAX_DESCRIPTOR_BINDINGS_V3 as u64;
+        stages.iter().any(|stage| {
+            stage.tables.iter().any(|&(slot, dwords)| {
+                let offset = u64::from(dwords) * 4;
+                if u16::from(slot) != root || offset < FIRST_WIDE_BYTE {
+                    return false;
+                }
+                self.table_for_stage(domain, root, stage.stage.mask())
+                    .is_some_and(|table| {
+                        let stride = crate::native_metal::bindings::descriptor_increment(table.kind);
+                        let index = offset / stride;
+                        offset.is_multiple_of(stride)
+                            && (MAX_DESCRIPTOR_BINDINGS_V3..MAX_WIDE_TRANSLATED_HEAP_ENTRIES)
+                                .contains(&(index as usize))
+                    })
+            })
+        })
+    }
+
     /// Live descriptors beyond the first typed run, at offsets read by the active stages.
     ///
     /// Each entry names the stage mask that reads it: the same root slot can
@@ -2998,7 +3030,7 @@ impl MetalProducer {
                 let stride = crate::native_metal::bindings::descriptor_increment(table.kind);
                 let index = byte_offset / stride;
                 // Cycle 39 audit: every static descriptor offset a shader
-                // reads through a table, including one the 32-entry guard
+                // reads through a table, including one the wide-table guard
                 // below would drop. Off by default, bounded.
                 #[cfg(all(windows, feature = "diagnostics"))]
                 if std::env::var_os("VICTORY_METAL_HEAP_AUDIT").is_some() {
@@ -3023,12 +3055,12 @@ impl MetalProducer {
                              stage_mask={mask:#x} gen={generation}",
                             table.bindings.len(),
                             !byte_offset.is_multiple_of(stride)
-                                || index >= victory_metal::wire_v3::MAX_DESCRIPTOR_BINDINGS_V3 as u64,
+                                || index >= victory_metal::wire_v3::MAX_WIDE_TRANSLATED_HEAP_ENTRIES as u64,
                         );
                     }
                 }
                 if !byte_offset.is_multiple_of(stride)
-                    || index >= victory_metal::wire_v3::MAX_DESCRIPTOR_BINDINGS_V3 as u64
+                    || index >= victory_metal::wire_v3::MAX_WIDE_TRANSLATED_HEAP_ENTRIES as u64
                 {
                     continue;
                 }
@@ -3066,7 +3098,7 @@ impl MetalProducer {
             .collect()
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, test))]
     pub(crate) fn record_translated_table_entry(
         &mut self,
         domain: RootSignatureStage,
@@ -3110,7 +3142,8 @@ impl MetalProducer {
         domain: RootSignatureStage,
     ) -> Result<Vec<DescriptorTableV3>, ProducerError> {
         use victory_metal::wire_v3::{
-            TRANSLATED_HEAP_RESET, TRANSLATED_HEAP_SET, translated_heap_register,
+            TRANSLATED_HEAP_RESET, TRANSLATED_HEAP_SET, TRANSLATED_HEAP_WIDE,
+            translated_heap_register,
         };
         use victory_shader::emit::{ROOT_SRV_VIEW, ROOT_UAV_VIEW};
         let (stages, views, extra, entry_masks) = match domain {
@@ -3154,6 +3187,11 @@ impl MetalProducer {
         for (slot, (mask, write)) in slices {
             let root = u16::from(slot);
             let set = TRANSLATED_HEAP_SET + root;
+            let wide = if self.translated_table_is_wide(domain, stages, root) {
+                TRANSLATED_HEAP_WIDE
+            } else {
+                0
+            };
 
             // A stage that reads this root slot with a bound table selects the
             // newest bind whose stage mask contains it. When two stages hold
@@ -3190,8 +3228,9 @@ impl MetalProducer {
                 // table (the lowest stage ordinal) is the base the heap keeps.
                 for (_, (group_mask, first_entry, mut table)) in groups.into_iter().rev() {
                     table.set = set;
-                    table.base_register =
-                        translated_heap_register(group_mask, first_entry) | TRANSLATED_HEAP_RESET;
+                    table.base_register = translated_heap_register(group_mask, first_entry)
+                        | TRANSLATED_HEAP_RESET
+                        | wide;
                     commands.push(table);
                 }
                 for (&(_, index), table) in extra.range((root, 0)..=(root, u16::MAX)) {
@@ -3202,7 +3241,7 @@ impl MetalProducer {
                             .unwrap_or(mask);
                         let mut table = table.clone();
                         table.set = set;
-                        table.base_register = translated_heap_register(entry_mask, index);
+                        table.base_register = translated_heap_register(entry_mask, index) | wide;
                         commands.push(table);
                     }
                 }
@@ -3222,8 +3261,9 @@ impl MetalProducer {
                     if let Some(table) = table {
                         let mut table = table.clone();
                         table.set = set;
-                        table.base_register =
-                            translated_heap_register(mask, first_entry) | TRANSLATED_HEAP_RESET;
+                        table.base_register = translated_heap_register(mask, first_entry)
+                            | TRANSLATED_HEAP_RESET
+                            | wide;
                         commands.push(table);
                     }
                     for (&(_, index), table) in extra.range((root, 0)..=(root, u16::MAX)) {
@@ -3234,7 +3274,7 @@ impl MetalProducer {
                                 .unwrap_or(mask);
                             let mut table = table.clone();
                             table.set = set;
-                            table.base_register = translated_heap_register(entry_mask, index);
+                            table.base_register = translated_heap_register(entry_mask, index) | wide;
                             commands.push(table);
                         }
                     }
@@ -3373,7 +3413,8 @@ impl MetalProducer {
                         self.table_for_stage(domain, slot, stage_mask)
                             .map_or(0, |table| {
                                 let sampler = table.kind == DescriptorKind::Sampler;
-                                translated_table_handle(entry.slot, stage.title_memory, sampler)
+                                let wide = self.translated_table_is_wide(domain, stages, slot);
+                                translated_table_handle(entry.slot, stage.title_memory, sampler, wide)
                             })
                     }
                     _ => 0,
@@ -12263,10 +12304,10 @@ mod tests {
                 (u32::from(slot) + 1) * MAX_DESCRIPTOR_BINDINGS_V3 as u32,
                 "the translated run for root slot {slot} starts after the reserved prefix"
             );
-            let value = translated_table_handle(slot, false, false);
+            let value = translated_table_handle(slot, false, false, false);
             assert_eq!(value, index * 32, "views are 32-byte descriptors");
             assert_eq!(value >> 5, index, "the shader recovers the index with >> 5");
-            let sampler = translated_table_handle(slot, false, true);
+            let sampler = translated_table_handle(slot, false, true, false);
             assert_eq!(sampler >> 4, translated_heap_index(slot, false));
         }
 
@@ -12274,8 +12315,8 @@ mod tests {
         // offset for root slot 0 (index 32), not a title GPU handle:
         // 0x400 >> 5 == 32, and the host places root slot 0 at index 32.
         assert_eq!(translated_heap_index(0, false), 32);
-        assert_eq!(translated_table_handle(0, false, false), 0x400);
-        assert_eq!(translated_table_handle(0, false, false) >> 5, 32);
+        assert_eq!(translated_table_handle(0, false, false, false), 0x400);
+        assert_eq!(translated_table_handle(0, false, false, false) >> 5, 32);
 
         // Re-basing it to the reserved prefix (index 0) would be a different
         // run: root slot 0 does not live there.
@@ -12285,6 +12326,67 @@ mod tests {
             translated_heap_index(0, true),
             2 + 2 * (1 << 16) + 32,
             "title memory reserves a larger prefix but keeps the slot ordinal"
+        );
+    }
+
+    #[test]
+    fn a_compute_table_publishes_its_sparse_read_beyond_the_first_wire_record() {
+        use victory_metal::wire_v3::{
+            TRANSLATED_HEAP_RESET, TRANSLATED_HEAP_WIDE, translated_heap_register,
+            translated_wide_heap_index,
+        };
+
+        let domain = RootSignatureStage::Compute;
+        let stage = UserDataStage::Compute;
+        let handle = 0x2000;
+        let mut producer = MetalProducer::new(1, 1).unwrap();
+        producer.bind_stage_user_data(domain, Arc::from([StageUserData {
+            stage,
+            dwords: 1,
+            entries: vec![victory_shader::emit::UserData {
+                index: 0,
+                slot: 0,
+                dword: 0,
+                root: RootType::Table,
+            }],
+            title_memory: false,
+            tables: vec![(0, 21 * 8), (0, 36 * 8)],
+        }]));
+        let mask = producer.record_user_data_table(domain, 0, handle, 21);
+        assert_eq!(mask, stage.mask());
+        let table = DescriptorTableV3 {
+            set: 0,
+            base_register: 0,
+            kind: DescriptorKind::Srv,
+            bindings: vec![DescriptorTableEntryV3::Buffer(BufferBinding {
+                allocation_id: 1,
+                generation: 1,
+                offset: 0,
+                length: 4,
+            })],
+        };
+        producer.set_compute_descriptor_table(table.clone()).unwrap();
+
+        let requests = producer.translated_table_requests(domain);
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].index, 36);
+        assert_eq!(requests[0].address, handle + 36 * 32);
+        producer.record_translated_table_entry(domain, 0, 36, mask, Some(table));
+
+        let commands = producer.staged_tables(domain).unwrap();
+        assert_eq!(commands.len(), 2);
+        assert_eq!(
+            commands[0].base_register,
+            translated_heap_register(mask, 21) | TRANSLATED_HEAP_RESET | TRANSLATED_HEAP_WIDE
+        );
+        assert_eq!(
+            commands[1].base_register,
+            translated_heap_register(mask, 36) | TRANSLATED_HEAP_WIDE
+        );
+        let constants = producer.staged_constants_commands(domain).unwrap().unwrap();
+        assert_eq!(
+            constants[0].bytes,
+            (translated_wide_heap_index(0, false) * 32).to_le_bytes()
         );
     }
 }

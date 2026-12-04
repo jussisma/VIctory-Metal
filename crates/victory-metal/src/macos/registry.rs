@@ -5270,6 +5270,16 @@ fn canonical_digest(
     *hasher.finalize().as_bytes()
 }
 
+/// Identity used by prepared compute dispatches in the fault recorder.
+pub(crate) fn compute_shader_id(metallib: &[u8], entry: &str) -> u64 {
+    let digest = canonical_digest(
+        PipelineStage::Compute,
+        vec![(FunctionRole::Kernel, *blake3::hash(metallib).as_bytes(), entry)],
+        None,
+    );
+    u64::from_le_bytes(digest[..8].try_into().expect("digest prefix"))
+}
+
 /// Canonical identity for a one-library registration.
 fn canonical_single(
     stage: PipelineStage,

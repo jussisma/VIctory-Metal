@@ -10598,6 +10598,7 @@ struct PendingHeapSlice {
     /// converted MSL indexes from entry 0 (`createHandleFromHeap`), so its
     /// bytes are placed at heap index 0 instead of at a translated root slot.
     whole: bool,
+    wide: bool,
     bytes: Vec<u8>,
     resources: Vec<(objc::Id, usize)>,
     sampled_textures: Vec<usize>,
@@ -10611,8 +10612,14 @@ impl PendingHeapSlice {
         active_stages: u16,
     ) -> Result<Self, PrepareAbort> {
         let (stages, first_entry) = crate::wire_v3::translated_heap_placement(table.base_register);
+        let wide = table.base_register & crate::wire_v3::TRANSLATED_HEAP_WIDE != 0;
+        let capacity = if wide {
+            crate::wire_v3::MAX_WIDE_TRANSLATED_HEAP_ENTRIES
+        } else {
+            crate::wire_v3::MAX_DESCRIPTOR_BINDINGS_V3
+        };
         if usize::from(first_entry) + table.bindings.len()
-            > crate::wire_v3::MAX_DESCRIPTOR_BINDINGS_V3
+            > capacity
         {
             return Err(
                 MetalError::InvalidArg("translated heap slice exceeds its reserved range").into(),
@@ -10631,6 +10638,7 @@ impl PendingHeapSlice {
             stages,
             sampler,
             whole: false,
+            wide,
             bytes: Vec::with_capacity(table.bindings.len() * TEXTURE_DESCRIPTOR_BYTES),
             resources: Vec::new(),
             sampled_textures: Vec::new(),
@@ -11154,6 +11162,7 @@ impl PendingHeapSlice {
                 stages: stage.user_data_mask(),
                 sampler,
                 whole: true,
+                wide: false,
                 bytes,
                 resources: resources
                     .into_iter()
@@ -11181,9 +11190,12 @@ fn translated_heap_buffer(
             // directly (`entry i` at `i * 24`), so it starts at heap index 0.
             0
         } else {
-            (crate::wire_v3::translated_heap_index(slice.slot, title_memory) as usize
-                + usize::from(slice.first_entry))
-                * TEXTURE_DESCRIPTOR_BYTES
+            let base = if slice.wide {
+                crate::wire_v3::translated_wide_heap_index(slice.slot, title_memory)
+            } else {
+                crate::wire_v3::translated_heap_index(slice.slot, title_memory)
+            };
+            (base as usize + usize::from(slice.first_entry)) * TEXTURE_DESCRIPTOR_BYTES
         }
     };
     let end = slices
@@ -31923,6 +31935,7 @@ mod whole_heap_tests {
             stages: 1,
             sampler: false,
             whole: false,
+            wide: false,
             bytes: vec![0xAA; TEXTURE_DESCRIPTOR_BYTES],
             resources: Vec::new(),
             sampled_textures: Vec::new(),
@@ -31934,6 +31947,7 @@ mod whole_heap_tests {
             stages: 1,
             sampler: false,
             whole: true,
+            wide: false,
             bytes: vec![0xBB; 3 * TEXTURE_DESCRIPTOR_BYTES],
             resources: Vec::new(),
             sampled_textures: Vec::new(),

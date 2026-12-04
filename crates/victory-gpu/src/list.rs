@@ -2973,9 +2973,9 @@ fn refuse_placed(why: &'static str) -> crate::native_metal::bindings::Descriptor
 /// count * element)`, bounded by the resource footprint; a view with no
 /// element count (or a format the table does not know) reads the whole
 /// buffer. A texture resolves to its guest memory address, registered with the
-/// host on first use exactly as a resource-backed texture is. Every failure is
-/// a named refusal: a zero address, a zero or oversized length, a range past
-/// the footprint, or a mismatched view dimension is never guessed.
+/// host on first use exactly as a resource-backed texture is. A well-formed
+/// texture view with a zero address denotes a null descriptor. Invalid buffer
+/// ranges and mismatched view dimensions are named refusals.
 #[cfg(any(windows, test))]
 fn placed_slot(
     unordered: bool,
@@ -3041,14 +3041,14 @@ fn placed_slot(
     }
 
     if (2..=4).contains(&dimension) {
-        if address == 0 {
-            return refuse_placed("a placed texture view names no device memory");
-        }
         if view_dimension == 1 {
             return refuse_placed("a placed texture view is described as a buffer");
         }
         if !(2..=11).contains(&view_dimension) {
             return refuse_placed("a placed view's view dimension is unknown");
+        }
+        if address == 0 {
+            return DescriptorSlot::Empty;
         }
         let kind = if unordered {
             DescriptorKind::Uav
@@ -9833,6 +9833,20 @@ mod tests {
     }
 
     #[test]
+    fn a_zero_address_placed_texture_is_an_empty_table_slot() {
+        use crate::native_metal::bindings::DescriptorSlot;
+
+        let resource = placed_texture_resource(4, 4, 28);
+        let view = placed_view_desc(0, 4, 28, 0, 0, 0);
+        for unordered in [false, true] {
+            let slot = placed_slot(unordered, &resource, &view, |_| {
+                panic!("a null view must not register a texture")
+            });
+            assert_eq!(slot, DescriptorSlot::Empty);
+        }
+    }
+
+    #[test]
     fn placed_view_refusals_are_named() {
         use crate::native_metal::bindings::DescriptorSlot;
 
@@ -9904,15 +9918,15 @@ mod tests {
             ),
             "a placed texture view is described as a buffer",
         );
-        // A texture with no device memory.
+        // A zero address does not make a mismatched texture view valid.
         assert_refused(
             placed_slot(
                 false,
                 &texture,
-                &placed_view_desc(0, 4, 28, 0, 0, 0),
+                &placed_view_desc(0, 1, 28, 0, 0, 0),
                 |_| unreachable!(),
             ),
-            "a placed texture view names no device memory",
+            "a placed texture view is described as a buffer",
         );
     }
 

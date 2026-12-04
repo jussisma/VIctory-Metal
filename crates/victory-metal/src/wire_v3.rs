@@ -986,6 +986,13 @@ pub const TRANSLATED_HEAP_SET: u16 = 0xff00;
 /// Clears earlier slices for the same root slot before writing the first run.
 pub const TRANSLATED_HEAP_RESET: u16 = 0x8000;
 
+/// The slice belongs to a table whose shader reads beyond the first 32 entries.
+pub const TRANSLATED_HEAP_WIDE: u16 = 0x4000;
+
+/// Entries in one wide translated table. The wire record still carries at
+/// most 32 entries, and can place multiple records within one table.
+pub const MAX_WIDE_TRANSLATED_HEAP_ENTRIES: usize = 1 << 9;
+
 /// Encodes the stages and first descriptor index within a translated heap slice.
 pub const fn translated_heap_register(stages: u16, first_entry: u16) -> u16 {
     (first_entry << 5) | stages
@@ -993,7 +1000,10 @@ pub const fn translated_heap_register(stages: u16, first_entry: u16) -> u16 {
 
 /// Decodes the stages and first descriptor index within a translated heap slice.
 pub(crate) const fn translated_heap_placement(register: u16) -> (u16, u16) {
-    (register & 0x1f, (register & !TRANSLATED_HEAP_RESET) >> 5)
+    (
+        register & 0x1f,
+        (register & !(TRANSLATED_HEAP_RESET | TRANSLATED_HEAP_WIDE)) >> 5,
+    )
 }
 
 /// First resource or sampler heap index assigned to a title root slot.
@@ -1003,6 +1013,13 @@ pub const fn translated_heap_index(slot: u8, title_memory: bool) -> u32 {
     // prefix. Keep these indices intact if a stage uses both mechanisms.
     let reserved = if title_memory { 2 + 2 * (1 << 16) } else { 0 };
     reserved + (slot as u32 + 1) * MAX_DESCRIPTOR_BINDINGS_V3 as u32
+}
+
+/// First descriptor of a wide table, after every narrow table in this heap.
+pub const fn translated_wide_heap_index(slot: u8, title_memory: bool) -> u32 {
+    translated_heap_index(u8::MAX, title_memory)
+        + MAX_DESCRIPTOR_BINDINGS_V3 as u32
+        + slot as u32 * MAX_WIDE_TRANSLATED_HEAP_ENTRIES as u32
 }
 
 /// A descriptor table binding.
