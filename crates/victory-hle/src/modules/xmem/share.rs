@@ -2142,18 +2142,21 @@ impl GuestRangeResolver for ShareResolver {
                 byte_offset: offset,
                 length,
             });
-            if out.len() >= MAPPINGS_CAP {
-                break;
-            }
         }
         out.sort_unstable_by_key(|mapping| mapping.guest_address);
         out.dedup_by_key(|mapping| mapping.guest_address);
+        // Cycle 84: coalesce before capping. `c84-armed1` sent exactly
+        // MAPPINGS_CAP ranges, i.e. the per-64 KiB views ran past the cap and
+        // the highest title addresses were silently left unmapped.
+        let mut out = victory_gpu::native_metal::bindings::coalesce_mappings(out);
+        out.truncate(MAPPINGS_CAP);
         out
     }
 }
 
 /// Bound on the VA ranges one enumeration returns (ADR-055).
 const MAPPINGS_CAP: usize = 1 << 16;
+
 
 fn seam_resolve_error(error: ResolveError, address: u64, len: u64) -> SeamError {
     match error {

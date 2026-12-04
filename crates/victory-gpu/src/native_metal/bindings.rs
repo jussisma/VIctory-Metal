@@ -195,6 +195,83 @@ pub struct GuestMapping {
     pub length: u64,
 }
 
+/// Merges address-sorted mappings that continue one another exactly: the same
+/// allocation and generation, contiguous guest addresses and contiguous share
+/// file offsets. The page relation is unchanged (each page still names the
+/// same allocation byte); only the range count shrinks, so the host's
+/// `MAX_RANGES` no longer truncates a title with many adjacent 64 KiB views.
+pub fn coalesce_mappings(sorted: Vec<GuestMapping>) -> Vec<GuestMapping> {
+    let mut out: Vec<GuestMapping> = Vec::with_capacity(sorted.len());
+    for mapping in sorted {
+        if let Some(last) = out.last_mut()
+            && last.allocation_id == mapping.allocation_id
+            && last.generation == mapping.generation
+            && last.guest_address.checked_add(last.length) == Some(mapping.guest_address)
+            && last.byte_offset.checked_add(last.length) == Some(mapping.byte_offset)
+            && let Some(length) = last.length.checked_add(mapping.length)
+        {
+            last.length = length;
+            continue;
+        }
+        out.push(mapping);
+    }
+    out
+}
+
+#[cfg(test)]
+mod coalesce_tests {
+    use super::{GuestMapping, coalesce_mappings};
+
+    fn m(guest_address: u64, allocation_id: u64, byte_offset: u64, length: u64) -> GuestMapping {
+        GuestMapping {
+            guest_address,
+            allocation_id,
+            generation: 1,
+            byte_offset,
+            length,
+        }
+    }
+
+    /// Adjacent views of one file merge; a gap in VA, a jump in file offset or
+    /// another allocation each start a new range.
+    #[test]
+    fn only_exactly_continuing_views_merge() {
+        const P: u64 = 0x1_0000;
+        let merged = coalesce_mappings(vec![
+            m(0x10_0000, 7, 0, P),
+            m(0x10_0000 + P, 7, P, P),
+            m(0x10_0000 + 2 * P, 7, 2 * P, 2 * P),
+            // VA continues but the file offset jumps: kept apart.
+            m(0x10_0000 + 4 * P, 7, 9 * P, P),
+            // Another allocation.
+            m(0x10_0000 + 5 * P, 8, 10 * P, P),
+            // A VA gap.
+            m(0x20_0000, 8, 11 * P, P),
+        ]);
+        assert_eq!(
+            merged,
+            vec![
+                m(0x10_0000, 7, 0, 4 * P),
+                m(0x10_0000 + 4 * P, 7, 9 * P, P),
+                m(0x10_0000 + 5 * P, 8, 10 * P, P),
+                m(0x20_0000, 8, 11 * P, P),
+            ]
+        );
+    }
+
+    /// 70,000 adjacent 64 KiB views of one file become one range, so the
+    /// 65,536-range cap no longer drops the top of the title's VA space.
+    #[test]
+    fn many_adjacent_views_fit_under_the_cap() {
+        const P: u64 = 0x1_0000;
+        let views: Vec<_> = (0..70_000u64)
+            .map(|index| m(0x1_0000_0000 + index * P, 3, index * P, P))
+            .collect();
+        let merged = coalesce_mappings(views);
+        assert_eq!(merged, vec![m(0x1_0000_0000, 3, 0, 70_000 * P)]);
+    }
+}
+
 static RESOLVER: LazyLock<RwLock<Option<Arc<dyn GuestRangeResolver>>>> =
     LazyLock::new(|| RwLock::new(None));
 
