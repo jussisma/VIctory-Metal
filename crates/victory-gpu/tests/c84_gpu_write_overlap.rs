@@ -245,3 +245,89 @@ fn secondary_hits_cannot_exhaust_the_placed_heap_report_budget() {
     let (reports, _, _) = tail_watch::gpu_summary();
     assert_eq!(reports, tail_watch::MAX_GPU_REPORTS as u64 + 1);
 }
+
+#[test]
+fn the_uav_guard_blocks_a_primary_overlap_and_keeps_a_boundary_exact_bind() {
+    use victory_gpu::native_metal::bindings::guard_uav_range;
+
+    let _serial = armed(true);
+    let memory = Block::new(1);
+    let base = memory.base();
+    let tail = base + BLOCK - TAIL;
+    tail_watch::register_placed(base, BLOCK);
+
+    assert!(guard_uav_range("UAV.descriptor", tail - 4, 4).is_ok());
+    assert!(guard_uav_range("UAV.descriptor", tail - 4, 5).is_err());
+    assert!(guard_uav_range("UAV.root.compute", tail, 1).is_err());
+    assert!(guard_uav_range("UAV.root.graphics", tail, 1).is_err());
+    tail_watch::poll(42);
+    assert_eq!(tail_watch::gpu_summary().0, 3);
+}
+
+#[test]
+fn a_translated_uav_refusal_retires_earlier_table_pins() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use victory_gpu::native_metal::bindings::{
+        DescriptorEntry, GuestBinding, GuestRange, GuestRangeResolver, ResolveError,
+        descriptor_table_typed, retire_all,
+    };
+    use victory_metal::wire_v3::DescriptorKind;
+
+    #[derive(Default)]
+    struct Share {
+        pins: AtomicUsize,
+    }
+
+    impl GuestRangeResolver for Share {
+        fn resolve(&self, _address: u64, _len: u64) -> Result<GuestRange, ResolveError> {
+            Ok(GuestRange {
+                allocation_id: 1,
+                generation: 1,
+                byte_offset: 0,
+                size: BLOCK,
+            })
+        }
+
+        fn retain(&self, _range: &GuestRange) -> Result<u64, ResolveError> {
+            Ok(self.pins.fetch_add(1, Ordering::Relaxed) as u64 + 1)
+        }
+
+        fn retire(&self, token: u64) -> Result<(), ResolveError> {
+            assert_eq!(self.pins.fetch_sub(1, Ordering::Relaxed) as u64, token);
+            Ok(())
+        }
+    }
+
+    let _serial = armed(true);
+    let memory = Block::new(1);
+    let base = memory.base();
+    tail_watch::register_placed(base, BLOCK);
+    let tail = base + BLOCK - TAIL;
+    let share = Share::default();
+    let first = DescriptorEntry::Buffer(GuestBinding {
+        address: tail - 4,
+        len: 4,
+    });
+    let overlap = DescriptorEntry::Buffer(GuestBinding {
+        address: tail - 4,
+        len: 5,
+    });
+    let bind = |kind, entries: &[DescriptorEntry]| {
+        descriptor_table_typed(&share, base, 0, 0, kind, entries)
+    };
+    let exact = bind(DescriptorKind::Uav, &[first]).expect("the range ends before the trailer");
+    assert_eq!(exact.entry.bindings[0].as_buffer().unwrap().length, 4);
+    retire_all(&share, &exact.tokens);
+    for entries in [&[overlap][..], &[first, overlap][..]] {
+        assert_eq!(
+            bind(DescriptorKind::Uav, entries),
+            Err(ResolveError::Invalid(
+                "a UAV overlaps a placed-heap page trailer"
+            )),
+        );
+        assert_eq!(share.pins.load(Ordering::Relaxed), 0);
+    }
+    let srv = bind(DescriptorKind::Srv, &[overlap]).expect("read-only ranges may overlap");
+    retire_all(&share, &srv.tokens);
+    assert_eq!(share.pins.load(Ordering::Relaxed), 0);
+}

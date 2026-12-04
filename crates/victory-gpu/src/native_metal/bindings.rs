@@ -2200,7 +2200,7 @@ pub fn descriptor_table_typed(
     for entry in entries {
         let encoded = match entry {
             DescriptorEntry::Buffer(descriptor) => {
-                let resolved = match resolve_descriptor(resolver, descriptor) {
+                let resolved = match resolve_descriptor(resolver, descriptor, kind) {
                     Ok(resolved) => resolved,
                     Err(error) => {
                         retire_all(resolver, &tokens);
@@ -2305,6 +2305,7 @@ pub fn require_registered_handles(
 fn resolve_descriptor(
     resolver: &dyn GuestRangeResolver,
     descriptor: &GuestBinding,
+    kind: DescriptorKind,
 ) -> Result<(BufferBinding, u64), ResolveError> {
     if descriptor.address == 0 {
         return Err(ResolveError::Invalid("a descriptor's address is zero"));
@@ -2334,6 +2335,11 @@ fn resolve_descriptor(
     }
     checked_range(&range)?;
     let offset = binding_offset(&range, descriptor.address, len)?;
+    // Both ordinary tables and independently published translated entries
+    // use this resolver. Check the clamped range before pinning it.
+    if kind == DescriptorKind::Uav {
+        guard_uav_range("UAV.descriptor", descriptor.address, len)?;
+    }
     let token = {
         let _retain = crate::guest_timing::guard(crate::guest_timing::Bucket::SeamRetain);
         resolver.retain(&range)?
@@ -3000,6 +3006,26 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use victory_metal::wire_v3::DescriptorKind;
+
+    #[test]
+    fn guest_and_share_range_ends_must_both_fit_in_u64() {
+        let mut range = GuestRange {
+            allocation_id: 1,
+            generation: 1,
+            byte_offset: PAGE,
+            size: PAGE,
+        };
+        assert_eq!(binding_offset(&range, PAGE + 4, PAGE - 4), Ok(PAGE + 4));
+        assert_eq!(
+            binding_offset(&range, u64::MAX - 3, 4),
+            Err(ResolveError::Invalid("the guest address range overflows")),
+        );
+        range.byte_offset = u64::MAX & !(PAGE - 1);
+        assert_eq!(
+            binding_offset(&range, PAGE, PAGE),
+            Err(ResolveError::Invalid("the share offset range overflows")),
+        );
+    }
 
     /// A resolver over one synthetic share allocation of `pages` pages.
     struct FakeResolver {

@@ -54,9 +54,9 @@ use victory_metal::macos::vertex_layout::{
 };
 use victory_metal::wire::ReplyStatus;
 use victory_metal::wire_v3::{
-    BeginRenderPass, ColorAttachment, CommandV3, CullMode, DrawState, FillMode, FrontFaceWinding,
-    LoadOp, PipelineRef, PrimitiveTopology, RasterizerState, ScissorRect, StoreOp, SubmissionV3,
-    VertexBuffer, VertexBufferSet, Viewport,
+    BeginRenderPass, ColorAttachment, CommandV3, CullMode, DrawIndexedState, DrawState, FillMode,
+    FrontFaceWinding, IndexBufferBinding, IndexFormat, LoadOp, PipelineRef, PrimitiveTopology,
+    RasterizerState, ScissorRect, StoreOp, SubmissionV3, VertexBuffer, VertexBufferSet, Viewport,
 };
 
 const WIDTH: u32 = 128;
@@ -108,23 +108,23 @@ fn rect_vertices() -> Vec<u8> {
     bytes
 }
 
-/// A `VMVD` chunk with the live text layout: colour `unorm8x4` at 0 and a
-/// `short_norm2` position at 8 on one **dynamic** slot.
-fn text_layout_chunk() -> Vec<u8> {
-    let snorm2 = VertexFormat::with_components(VertexFormat::SNORM16, 2).expect("snorm2");
+/// A `VMVD` chunk with colour `unorm8x4` at 0 and a two-component
+/// position at 8 on one **dynamic** slot.
+fn text_layout_chunk(format: u8, slot: u8) -> Vec<u8> {
+    let position = VertexFormat::with_components(format, 2).expect("two-component position");
     let unorm8x4 = VertexFormat::with_components(VertexFormat::UNORM8, 4).expect("unorm8x4");
     let mut out = Vec::new();
     out.extend_from_slice(&VERTEX_LAYOUT_MAGIC);
     out.push(VERTEX_LAYOUT_VERSION_3);
     out.push(2);
     for (index, format, offset) in [
-        (ATTRIBUTE_POSITION, snorm2, POSITION_OFFSET),
+        (ATTRIBUTE_POSITION, position, POSITION_OFFSET),
         (ATTRIBUTE_COLOUR, unorm8x4, 0),
     ] {
         out.push(index);
         out.push(format.code());
         out.extend_from_slice(&offset.to_le_bytes());
-        out.push(0);
+        out.push(slot);
         // A dynamic slot carries no stride in the chunk.
         out.extend_from_slice(&0u32.to_le_bytes());
     }
@@ -133,7 +133,7 @@ fn text_layout_chunk() -> Vec<u8> {
         VERTEX_LAYOUT_HEADER_LEN + VERTEX_ATTRIBUTE_LEN * 2
     );
     out.push(1);
-    out.push(0);
+    out.push(slot);
     out.extend_from_slice(&0u32.to_le_bytes());
     out.push(VertexStepFunction::PerVertex.code());
     out.extend_from_slice(&1u32.to_le_bytes());
@@ -365,8 +365,11 @@ fn the_rect_list_expansion_reads_the_declared_position_format() {
         }
     };
 
-    let layout = victory_metal::macos::vertex_layout::VertexLayout::decode(&text_layout_chunk())
-        .expect("the short_norm2 text layout decodes");
+    let layout = victory_metal::macos::vertex_layout::VertexLayout::decode(&text_layout_chunk(
+        VertexFormat::SNORM16,
+        0,
+    ))
+    .expect("the short_norm2 text layout decodes");
     assert!(layout.is_dynamic_slot(0), "the position slot stays dynamic");
     let position = layout
         .position_attribute(0)
@@ -546,4 +549,156 @@ fn the_rect_list_expansion_reads_the_declared_position_format() {
         elapsed < Duration::from_secs(45),
         "the proof must finish well under 60 s, took {elapsed:?}"
     );
+}
+
+/// Positive and negative controls for indexed float positions at a dynamic
+/// stride. A nearly maximum coordinate must reach the edge if the shader
+/// passes it through. An interior quad in the same format must stay inside.
+#[test]
+fn indexed_float_positions_at_dynamic_stride_match_the_streak_census() {
+    const SLOT: u8 = 3;
+    const INDEX_OFFSET: usize = 256;
+    const INDICES: [u16; 6] = [0, 1, 2, 2, 1, 3];
+    let dir = TempDir::new("indexed-float-positions");
+    let source = UI_MSL.replace("float4(in.position,", "float4(in.position / 32768.0,");
+    let library = compile_metallib(dir.path(), "indexed_float", &source)
+        .expect("Metal toolchain for the indexed float readback");
+    let mut page = HostPage::new(16 * 1024);
+    let transport = DirectMetalTransport::new().expect("Metal device");
+    let layout = victory_metal::macos::vertex_layout::VertexLayout::decode(&text_layout_chunk(
+        VertexFormat::FLOAT,
+        SLOT,
+    ))
+    .expect("dynamic float2 layout");
+    let state = PipelineState {
+        color_formats: vec![TextureFormat::Rgba8Unorm],
+        fragment_entry: Some("ui_rect_fragment".to_string()),
+        vertex_layout: Some(layout),
+        rasterizer: Some(rasterizer()),
+        ..PipelineState::default()
+    }
+    .encode(PipelineStage::Graphics);
+    transport
+        .register_content_hashed_graphics_pipeline(
+            HANDLE_UI,
+            &library,
+            "ui_rect_vertex",
+            &state,
+            PipelineAbi::default(),
+        )
+        .expect("float position pipeline");
+    let target = transport
+        .create_render_target_2d(WIDTH, HEIGHT, PixelFormat::Rgba8Unorm)
+        .expect("colour target");
+    let target_id = transport.register_render_target(&target).unwrap();
+    let indices: Vec<_> = INDICES.into_iter().flat_map(u16::to_le_bytes).collect();
+    page.write(INDEX_OFFSET, &indices);
+    // SAFETY: the aligned page outlives both submissions and is unregistered below.
+    let vertex_id = unsafe { transport.register_zerocopy(page.raw(), 16 * 1024) }.unwrap();
+    let allocations = HashMap::from([
+        ((ALLOC_TARGET, 1), VmBufferId(target_id.0)),
+        ((ALLOC_VERTICES, 1), vertex_id),
+    ]);
+    for (sequence, right, expected_rows) in [(1, 8192_f32, 0), (2, 32764_f32, 16)] {
+        for (index, (x, y)) in [
+            (-8192_f32, 8192_f32),
+            (right, 8192.0),
+            (-8192.0, -8192.0),
+            (right, -8192.0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let at = index * STRIDE as usize;
+            page.write(at, &DRAWN);
+            page.write(at + POSITION_OFFSET as usize, &x.to_le_bytes());
+            page.write(at + POSITION_OFFSET as usize + 4, &y.to_le_bytes());
+        }
+        let commands = vec![
+            CommandV3::BeginRenderPass(BeginRenderPass {
+                colors: vec![ColorAttachment {
+                    view_format: 0,
+                    allocation_id: ALLOC_TARGET,
+                    generation: 1,
+                    mip_level: 0,
+                    slice: 0,
+                    load: LoadOp::Clear,
+                    store: StoreOp::Store,
+                    clear_color: [0.0, 0.0, 0.0, 1.0],
+                }],
+                depth_stencil: None,
+            }),
+            CommandV3::SetGraphicsPipeline(PipelineRef {
+                pipeline_id: HANDLE_UI,
+            }),
+            CommandV3::SetViewport(Viewport {
+                x: 0.0,
+                y: 0.0,
+                width: WIDTH.into(),
+                height: HEIGHT.into(),
+                near: 0.0,
+                far: 1.0,
+            }),
+            CommandV3::SetScissor(ScissorRect {
+                x: 0,
+                y: 0,
+                width: WIDTH,
+                height: HEIGHT,
+            }),
+            CommandV3::SetPrimitiveTopology(PrimitiveTopology::TriangleList),
+            CommandV3::SetVertexBuffers(VertexBufferSet {
+                start_slot: u16::from(SLOT),
+                buffers: vec![VertexBuffer {
+                    allocation_id: ALLOC_VERTICES,
+                    generation: 1,
+                    offset: 0,
+                    stride: STRIDE,
+                    length: 4 * u64::from(STRIDE),
+                }],
+            }),
+            CommandV3::SetIndexBuffer(IndexBufferBinding {
+                allocation_id: ALLOC_VERTICES,
+                generation: 1,
+                offset: INDEX_OFFSET as u64,
+                length: indices.len() as u64,
+                format: IndexFormat::Uint16,
+            }),
+            CommandV3::DrawIndexed(DrawIndexedState {
+                index_count: INDICES.len() as u32,
+                instance_count: 1,
+                start_index: 0,
+                base_vertex: 0,
+                start_instance: 0,
+            }),
+            CommandV3::EndRenderPass,
+        ];
+        let (reply, _) = transport
+            .submit_v3_with_stats(
+                &SubmissionV3 {
+                    sequence,
+                    list: None,
+                    commands,
+                },
+                &allocations,
+            )
+            .expect("indexed position submission");
+        assert_eq!(reply.status, ReplyStatus::Ok);
+        transport.wait_for_gpu().unwrap();
+        let pixels = transport.read_render_target_rgba8(&target).unwrap();
+        let rows = stretched_rows(&pixels);
+        assert_eq!(
+            rows.len(),
+            expected_rows,
+            "right position {right}: {rows:?}"
+        );
+        assert_eq!(
+            pixel_at(&pixels, WIDTH as usize / 2, HEIGHT as usize / 2),
+            DRAWN
+        );
+        eprintln!(
+            "c86 indexed float control right={right} stretched_rows={}",
+            rows.len()
+        );
+    }
+    transport.unregister_buffer(vertex_id).unwrap();
 }

@@ -43,7 +43,7 @@ use victory_metal::macos::bindings::{
 };
 use victory_metal::macos::device::{DirectMetalTransport, PipelineAbi};
 use victory_metal::macos::registry::{PipelineStage, PipelineState};
-use victory_metal::wire::{BufferBinding, Dispatch1d, ReplyStatus};
+use victory_metal::wire::{BufferBinding, Dispatch1d, Dispatch3d, ReplyStatus};
 use victory_metal::wire_v3::{
     CommandV3, PipelineRef, RootConstantsV3, SubmissionV3, UserDataStage,
 };
@@ -312,4 +312,139 @@ fn a_literal_index_at_or_above_31_is_refused_with_its_operands() {
         Some(("vertex-stream", 31)),
         "the refusal names a different site unchanged"
     );
+}
+
+#[test]
+fn root_and_table_uavs_keep_their_validated_share_range_through_retirement() {
+    use victory_metal::macos::bindings::DescriptorTableKind;
+    use victory_metal::wire_v3::{
+        DescriptorKind, DescriptorTableEntryV3, DescriptorTableV3, RootBufferView,
+    };
+
+    let dir = TempDir::new("uav-share-range");
+    let library = compile_metallib(
+        dir.path(),
+        "uav_share_range",
+        r#"
+#include <metal_stdlib>
+using namespace metal;
+struct View { device uint *data; ulong reserved; ulong length; };
+struct RootArgs { device uint *data; };
+struct TableArgs { device const View *table; };
+kernel void root_store(constant RootArgs &args [[buffer(2)]]) {
+    args.data[1] = 123;
+}
+kernel void table_store(constant TableArgs &args [[buffer(2)]]) {
+    if (args.table[0].length == 4) {
+        args.table[0].data[0] = 123;
+    }
+}
+"#,
+    )
+    .expect("Metal toolchain for the UAV share readback");
+    let pages = [HostPage::new(PAGE_BYTES), HostPage::new(PAGE_BYTES)];
+    let transport = DirectMetalTransport::new().expect("Metal device");
+    let state = PipelineState::default().encode(PipelineStage::Compute);
+    for (index, (entry, kind)) in [
+        ("root_store", RootParameterKind::UnorderedAccessView),
+        (
+            "table_store",
+            RootParameterKind::DescriptorTable(DescriptorTableKind::UnorderedAccessView),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let pipeline = PIPELINE + 1 + index as u64;
+        let layout = RootSignatureLayout::from_parameters(
+            ReflectedStage::Compute,
+            &[RootParameterSpec {
+                kind,
+                size: 8,
+                register: 0,
+                space: 0,
+            }],
+        )
+        .unwrap();
+        transport
+            .register_content_hashed_compute_pipeline(
+                pipeline,
+                &library,
+                entry,
+                &state,
+                PipelineAbi::compute(layout),
+            )
+            .expect("UAV pipeline");
+
+        let output = &pages[index];
+        // SAFETY: this page stays mapped until the explicit unregister below.
+        let id = unsafe { transport.register_zerocopy(output.raw(), PAGE_BYTES) }.unwrap();
+        let allocations = HashMap::from([((OUTPUT, 1), id)]);
+        // Root addresses follow the argument-buffer ABI's 8-byte alignment.
+        // Table descriptors can bind the final four-byte word directly.
+        let valid_length = if kind == RootParameterKind::UnorderedAccessView {
+            8
+        } else {
+            4
+        };
+        let offset = PAGE_BYTES as u64 - valid_length;
+        for (case, length, expected) in [
+            (0, valid_length + 4, ReplyStatus::UnknownHandle),
+            (1, valid_length, ReplyStatus::Ok),
+        ] {
+            let bind = if kind == RootParameterKind::UnorderedAccessView {
+                CommandV3::SetRootBufferView(RootBufferView {
+                    slot: 0,
+                    allocation_id: OUTPUT,
+                    generation: 1,
+                    offset,
+                    length,
+                })
+            } else {
+                CommandV3::SetDescriptorTable(DescriptorTableV3 {
+                    set: 0,
+                    base_register: 0,
+                    kind: DescriptorKind::Uav,
+                    bindings: vec![DescriptorTableEntryV3::Buffer(BufferBinding {
+                        allocation_id: OUTPUT,
+                        generation: 1,
+                        offset,
+                        length,
+                    })],
+                })
+            };
+            let (reply, stats) = transport
+                .submit_v3_with_stats(
+                    &SubmissionV3 {
+                        sequence: 10 + 2 * index as u32 + case,
+                        list: None,
+                        commands: vec![
+                            CommandV3::SetComputePipeline(PipelineRef {
+                                pipeline_id: pipeline,
+                            }),
+                            bind,
+                            CommandV3::Dispatch3d(Dispatch3d {
+                                pipeline_id: pipeline,
+                                group_counts: [1, 1, 1],
+                                threads_per_group: [1, 1, 1],
+                                bindings: Vec::new(),
+                            }),
+                        ],
+                    },
+                    &allocations,
+                )
+                .expect("an answered UAV submission");
+            assert_eq!(reply.status, expected, "{entry} length={length}");
+            assert_eq!(stats.compute_encoders, case);
+        }
+
+        // Unregister is the lifetime boundary for no-copy host memory.
+        transport
+            .unregister_buffer(id)
+            .expect("GPU retired before unregister");
+        assert_eq!(output.read_u32(PAGE_BYTES - 4), 123, "{entry} store");
+        assert_eq!(output.read_u32(PAGE_BYTES - 8), 0, "{entry} adjacent dword");
+        assert_eq!(output.read_u32(0), 0, "{entry} allocation base");
+        eprintln!("c86 UAV control entry={entry} overrun=refused last_dword=123 adjacent=0");
+    }
 }
