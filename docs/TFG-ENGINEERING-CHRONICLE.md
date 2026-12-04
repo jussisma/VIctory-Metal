@@ -54,6 +54,7 @@ Every engineering cycle follows an evidence-driven loop:
 | Cycle 88 | `ca5a6e43`, `5c749da7`, `502ae99f` | Order native fence publication after guest writebacks; preserve existing reservations on `XMem` sub-commit; bind full-size zero `empty_view_metadata` fallback + declare cached whole-heap targets resident | `c88-final` (`502ae99f`, f1800): `2,025` presents, **`0` GPU faults**, `0` refusals, `0` failed samples, `shot-0060.png` 392 KiB clean UI; **perf regression from `502ae99f` per-draw `useResource(READ\|WRITE)`** (`encode 624→36,757 ms`, `host p99 4.19→105.8 ms`, `gpu_time slow=1 max=1,057 ms`); exited on `+0x4e9b54a` | `0` | 0 refused | `0` | **19/19** `c88-validation-final` steps PASS; `main` held at `cycle-87` until Cycle 89 moves whole-heap residency to `MTLResidencySet` to remove the 59× encode regression |
 | Cycle 89 | `8a48fe91`, `1f725115`, `ff2694fc` | **Perf restored (`encode` 46× faster, `host p99` 22.5× faster):** move cached whole-heap targets into persistent queue `MTLResidencySet`; validate committed `XMem` ranges at host commit/protection boundaries; forward global D3D12 UAV barriers through wire v3 to Metal ordering | `c89-final` (`ff2694fc`, f1800): `2,033` presents, **`encode=794 ms`**, **`host p99=4.696 ms`**, **`gpu_time max_ms=46 slow=0`**, `shot-0060.png` `streak_bands=0`, `0` refusals, `0` failed samples, `1` GPU fault (`sub=5053 compute pipe=9203`); exited on `+0x4e9b54a` | `0` | 0 refused | `0` | **21/21** `c89-validation-final` steps PASS (`MTL_DEBUG_LAYER=1`, incl. `c89-global-uav-barrier`, 49 XMem + 20 DStorage Wine tests); **`main` unblocked & fast-forwarded**; world gate open (unregistered readbacks / unresolved compute root views) |
 | Cycle 90 | `0864780b` | **Committed D3D12 READBACK buffers (`heap_kind=3`) now file-backed `XMem` share views** + allocation-provenance tracing; expanded `c74_copy_roundtrip_gpu` (80 B & 16 B RGBA32 exact readback) | `c90-final` (`0864780b`, f1800): **readback destination refusals `36 → 0`** (9 shared readbacks created), `encode=785 ms`, `host p99=4.622 ms`, `streak_bands=0`, `0` host refusals, `2,040` presents; reproduced 4.0 s compute hang in `shader=ced00d64ee07ebb6` (`groups=9..1, local=64`, `150` Metal errors incl. 148 `Ignored`); exited on `+0x4e9b54a` | `0` | 0 refused | `0` | **22/22** `c90-validation-final` steps PASS (`MTL_DEBUG_LAYER=1`, 50 XMem + 20 DStorage Wine tests); readback backing **CLOSED**; Cycle 91 target: repeatable `ced00d64ee07ebb6` compute hang & unresolved compute root views |
+| Cycle 91 | `53a87a6e` | **Wide sparse translated descriptor tables across wire-record boundaries** (`producer.rs`, `wire_v3.rs`, `device.rs`), zero-address placed-texture null slots (`list.rs`), and opt-in selected shader dumper (`ipc_host.rs`, `gpu_fault.rs`, `registry.rs`) | `c91-final` (`53a87a6e`, f1800): **`gpu_fault_summary errors=0`**, **`gpu_time max_ms=9 slow=0`** (`ced00d64ee07ebb6` hang eliminated!), `encode=386 ms`, **`host p99=2.052 ms`**, `shot-0060.png` `streak_bands=0`, translated-table warnings **`850 → 213` (-75%)**, `0` refusals, `2,023` presents; exited on `+0x4e9b54a` | `0` | 0 refused | `0` | **22/22** `c91-validation-final` steps PASS (`MTL_DEBUG_LAYER=1`, incl. `c91_compute_reads_and_writes_sparse_table_entries_across_wire_record_boundary`); `ced00d64ee07ebb6` hang **CLOSED**; Cycle 92 target: `+0x4e9b54a` & remaining 213 table warnings / 396 compute root views |
 
 ---
 
@@ -1687,3 +1688,25 @@ Evidence: `.swarm/logs/c89-{final,fault-detail}/`, `.swarm/logs/c89-validation-f
 2. **Strict lit-world gate:** 540 s post-consent survival with `errors == 0`, `slow == 0`, `streak_bands == 0`, and 20+ lit 3D world passes.
 
 Evidence: `.swarm/logs/c90-{provenance,final,compute-fault}/`, `.swarm/logs/c90-validation-final.log`, `.swarm/reports/c90-codex-summary.md`.
+
+### Cycle 91 — Wide Sparse Translated Descriptor Tables, Zero-Address Placed-Texture Null Slots, and `ced00d64ee07ebb6` Hang Closure
+
+**Commits (`integrate/metal-arm64`).**
+- `53a87a6e` — **Wide sparse translated descriptor tables, zero-address placed-texture null slots, and shader dump capture.**
+  - Extends translated descriptor-table publishing (`crates/victory-gpu/src/native_metal/producer.rs`, `crates/victory-metal/src/wire_v3.rs`, `device.rs`) to support wide sparse compute tables spanning beyond the first wire record (`c91_compute_reads_and_writes_sparse_table_entries_across_wire_record_boundary` in `c74_buffer_index_gpu.rs` PASS under `MTL_DEBUG_LAYER=1`).
+  - Treats zero-address placed textures as explicit empty table slots (`a_zero_address_placed_texture_is_an_empty_table_slot` in `crates/victory-gpu/src/list.rs`).
+  - Adds opt-in selected shader dumping (`dump_selected_shader`, `selected_shader_id`, `compute_shader_id`) in `ipc_host.rs`, `gpu_fault.rs`, and `registry.rs`.
+
+**Validation.** `c91-validation-final.sh`: **22/22 passed, 0 failed** (`build-windows-guest`, `build-arm64-host`, `c73_ui_streak_gpu`, `c74_buffer_index_gpu`, `c74_copy_roundtrip_gpu`, `c80_glyph_streaks_gpu`, `c37_pipeline6_gpu`, `c70d_whole_heap_gpu`, `c84_memory_space_mesh_gpu`, `c85_title_memory_lifetime_gpu`, `c84_gpu_write_overlap`, `test-metal-lib`, `c88-whole-heap-residency-list`, `c89-global-uav-barrier`, `test-shader`, `test-gpu-lib`, `test-hle-lib`, `test-host-bin`, ARM64 + Windows `--all-targets`, `diff-check`, `committed-diff-check`).
+
+**Live measurements (`c91-final`, `53a87a6e`, M4 Max, `--profile diag`, 1280×720, f1800 consent).**
+- **Compute hang eliminated:** `gpu_fault_summary errors = 0` (down from `150` in `c90-final`), `gpu_time buffers = 2,177`, `total_ms = 2,290`, **`max_ms = 9`, `slow = 0`** (down from `max_ms = 4,010, slow = 2`).
+- **Translated-table warnings cut 75%:** `a translated table entry could not be resolved` dropped **`850 → 213`**.
+- **Perf & UI:** `encode = 386 ms (max 3 ms)`, **`host p50/p95/p99 = 0.005 / 1.045 / 2.052 ms`**, `shot-0060.png` `streak_bands = 0`, `stretched_rows = 0`, `host_refused_submissions = 0`, `sample_failures = 0`, `survivors = 0`.
+- **Remaining exit:** `c91-final` presented `2,023` frames before exiting on `+0x4e9b54a` (`exit 5`).
+
+**Open gates (Cycle 92 targets).**
+0. **`+0x4e9b54a` (`exit 5` at ~2,023 presents):** primary blocker to 540 s post-consent survival and 20+ lit 3D world passes.
+1. **Remaining 213 unresolved translated table entries & 396 distinct nonzero compute root-view addresses:** investigate whether any remaining unbacked guest buffer or descriptor-table entry triggers the transition crash.
+
+Evidence: `.swarm/logs/c91-{investigate,final}/`, `.swarm/logs/c91-streak-0060.txt`, `.swarm/logs/c91-validation-final-*.log`.
