@@ -1733,3 +1733,39 @@ Evidence: `.swarm/logs/c91-{investigate,final}/`, `.swarm/logs/c91-streak-0060.t
 1. **Strict lit-world gate:** 540 s post-consent survival with `errors == 0`, `slow == 0`, `streak_bands == 0`, and 20+ lit 3D world passes.
 
 Evidence: `.swarm/logs/c92-{final,trailer-audit,valve,final2}/`, `.swarm/logs/c92-validation2.out`.
+
+### Cycle 93 — Linear volume uploads; transition gate still open
+
+**Attribution.** In `c92-final2`, the frame-1922 bind records span 2.602 s.
+The 1.001 s line is a per-thread cumulative logging threshold, not the
+wall-clock duration of the entire transition. The Cycle 92 trace shows a
+refused linear volume upload, unresolved bindings, and finally a cached
+two-slot per-lane-read rejection for compute shader `cabb87599722e59a`, which
+gets the counted no-op PSO. An unmodified Cycle 93 diagnostic again ended its
+structured guest trace with the same rejection, after crossing consent at
+f1800, but its launcher timed out without host telemetry. That ordering does
+not establish what called the termination store at `+0x23cf683`. The shader
+lowering still lacks proof that its per-lane reads and writes preserve their
+ordering across slots; the refusal remains in place.
+
+**Fix.** `0c3a9803` removes the observed one-slice restriction in the guest
+CPU upload path for linear volumes. `WriteToSubresource` and mapped writes
+now queue a pitched copy per Z plane at the actual console-layout offset;
+the pending registry distinguishes Z from array slice and admits a box's
+new planes together. The wire format is unchanged.
+
+**Validation.** Both `diag` builds passed. The texture-upload unit suite
+passed 9/9; the locked Metal copy round-trip target passed 7/7, including
+exact readback of distinct boxed planes at Z=1 and Z=2. `git diff --check`
+passed. The 22-step matrix in `.swarm/logs/c93-validation.sh` printed six
+passes before the converter-backed `c37_pipeline6_gpu` test hung and was
+stopped. The full GPU library test attempt also timed out. The incomplete
+matrix is not a zero-failure acceptance result.
+
+**Live gate.** `c93-final` was configured for 540 s with GPU fault tracing.
+The Metal host started, but Wine remained in uninterruptible wait with an
+empty guest log. The run was stopped before consent; there is no final
+telemetry or world capture. The GPU lock was released, but a Wine server
+from the diagnostic and the final-run Wine process remained in macOS state
+`U` after `SIGKILL`. The survival, cleanliness and lit-world gates remain
+open; `main` and the release tag were not advanced.
