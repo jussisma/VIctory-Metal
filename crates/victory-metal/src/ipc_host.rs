@@ -1393,7 +1393,7 @@ pub struct SessionSummary {
 /// [`SessionSummary`] is only returned on a clean disconnect. A session that
 /// fails on a transport or protocol error still answered frames, and this
 /// snapshot lets the daemon publish them instead of reporting zeros.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SessionStats {
     /// Submission frames answered with a wire reply.
     pub submissions: u64,

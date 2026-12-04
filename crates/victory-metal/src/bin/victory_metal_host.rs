@@ -618,6 +618,9 @@ struct Stats {
     host_translation_reason: Option<String>,
     /// Kind 8 texture registrations refused by the host.
     texture_registration_refusals: u64,
+    /// Cycle 84: title-memory map (wire kind 11) delivery, summed over
+    /// sessions; gauges carry the latest session's value.
+    title_map: TitleMapDelivery,
     /// Last bounded texture-registration refusal reason.
     texture_registration_reason: Option<String>,
     /// Shared translator-pool status: `ready`, `cache-only` or `skipped`.
@@ -713,6 +716,7 @@ impl Default for Stats {
             host_translation_reason: None,
             texture_registration_refusals: 0,
             texture_registration_reason: None,
+            title_map: TitleMapDelivery::default(),
             pool_status: "skipped",
             pool: victory_metal::compiler_pool::PoolStats::default(),
             draws_encoded: 0,
@@ -1150,6 +1154,32 @@ impl BatchExecutor for DaemonExecutor {
         BatchExecutor::load_pipeline(self.transport.as_ref(), metallib, entry)
     }
 
+    /// Forwards the guest's title-memory map (wire kind 11) to the transport.
+    ///
+    /// Cycle 84 (ADR-084): the trait default keeps no map, and the daemon is
+    /// the live host, so without this delegation every accepted map chunk was
+    /// dropped here. The transport's `TitleMemory` then never received a range
+    /// (`memory_space_updates == 0`, `ranges == 0`), every `MEMORY_SPACE`
+    /// request was a `no_map` request, and translated stages that dereference
+    /// a title VA through space 2 read the zero fallback. Same defect class as
+    /// the Cycle 05/07 missing delegations.
+    fn set_title_memory_map(
+        &self,
+        generation: u32,
+        ranges: &[victory_metal::macos::title_memory::TitleRange],
+    ) -> Result<(), MetalError> {
+        BatchExecutor::set_title_memory_map(self.transport.as_ref(), generation, ranges)
+    }
+
+    /// Forwards descriptor-heap deltas that must land even when the GPU work
+    /// of the same submission is refused later (Cycle 84 delegation audit).
+    fn apply_descriptor_heap_updates(
+        &self,
+        commands: &[victory_metal::wire_v3::CommandV3],
+    ) -> Result<(), MetalError> {
+        BatchExecutor::apply_descriptor_heap_updates(self.transport.as_ref(), commands)
+    }
+
     fn register_texture(
         &self,
         id: u64,
@@ -1246,6 +1276,44 @@ fn open_transport(
         ];
     }
     Ok(transport)
+}
+
+/// Cycle 84: title-memory map delivery as the live daemon saw it.
+///
+/// Before this, a boot could only say `memory_space_ranges == 0`; it could not
+/// say whether the guest sent nothing, the host refused the map, or the map
+/// was accepted and then dropped before the transport (the Cycle 84 root
+/// cause: `DaemonExecutor` did not forward `set_title_memory_map`).
+#[cfg(target_os = "macos")]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct TitleMapDelivery {
+    received: u64,
+    applied: u64,
+    updates: u64,
+    refusals: u64,
+    published: u64,
+    /// Gauge: ranges in the latest handed-over map.
+    published_ranges: u64,
+    /// Gauge: allocations the latest map still waits for.
+    missing: u64,
+    /// Gauge: ranges the latest installed map names.
+    ranges: u64,
+}
+
+#[cfg(target_os = "macos")]
+impl TitleMapDelivery {
+    fn merge(&mut self, session: &SessionStats) {
+        self.received = self.received.saturating_add(session.title_map_received);
+        self.applied = self.applied.saturating_add(session.title_map_applied);
+        self.updates = self.updates.saturating_add(session.title_map_updates);
+        self.refusals = self.refusals.saturating_add(session.title_map_refusals);
+        self.published = self.published.saturating_add(session.title_map_published);
+        if session.title_map_received > 0 {
+            self.published_ranges = session.title_map_published_ranges;
+            self.missing = session.title_map_missing as u64;
+            self.ranges = session.title_map_ranges as u64;
+        }
+    }
 }
 
 /// One per-connection executor over the daemon's shared device.
@@ -1350,6 +1418,7 @@ fn publish_session_stats(stats: &Arc<Mutex<Stats>>, session: &SessionStats) {
     if let Some(reason) = &session.texture_registration_reason {
         stats.texture_registration_reason = Some(reason.clone());
     }
+    stats.title_map.merge(session);
     stats.pool_status = session.pool_status;
     stats.pool = session.pool;
     stats.refusals.merge(&session.refusals);
@@ -2066,6 +2135,14 @@ fn write_telemetry(
             "  \"memory_space_gate_checks\": {memory_space_gate_checks},\n",
             "  \"memory_space_requests\": {memory_space_requests},\n",
             "  \"memory_space_no_map\": {memory_space_no_map},\n",
+            "  \"title_map_received\": {title_map_received},\n",
+            "  \"title_map_applied\": {title_map_applied},\n",
+            "  \"title_map_updates\": {title_map_updates},\n",
+            "  \"title_map_refusals\": {title_map_refusals},\n",
+            "  \"title_map_published\": {title_map_published},\n",
+            "  \"title_map_published_ranges\": {title_map_published_ranges},\n",
+            "  \"title_map_missing\": {title_map_missing},\n",
+            "  \"title_map_ranges\": {title_map_ranges},\n",
             "  \"descriptor_table_inert_acceptances\": {descriptor_table_inert},\n",
             "  \"descriptor_table_stale_refusals\": {descriptor_table_stale},\n",
             "  \"pass_target_snapshots\": {pass_target_snapshots},\n",
@@ -2184,6 +2261,14 @@ fn write_telemetry(
         memory_space_gate_checks = memory_space.gate_checks,
         memory_space_requests = memory_space.requests,
         memory_space_no_map = memory_space.no_map,
+        title_map_received = stats.title_map.received,
+        title_map_applied = stats.title_map.applied,
+        title_map_updates = stats.title_map.updates,
+        title_map_refusals = stats.title_map.refusals,
+        title_map_published = stats.title_map.published,
+        title_map_published_ranges = stats.title_map.published_ranges,
+        title_map_missing = stats.title_map.missing,
+        title_map_ranges = stats.title_map.ranges,
         descriptor_table_inert = stats.descriptor_table_inert,
         descriptor_table_stale = stats.descriptor_table_stale,
         abi_bound_parameters = stats.abi_bound_parameters,
@@ -2651,6 +2736,7 @@ impl Clone for Stats {
             vertex_layout_ia_stride_unknown: self.vertex_layout_ia_stride_unknown,
             host_translation_reason: self.host_translation_reason.clone(),
             texture_registration_refusals: self.texture_registration_refusals,
+            title_map: self.title_map,
             texture_registration_reason: self.texture_registration_reason.clone(),
             pool_status: self.pool_status,
             pool: self.pool,
@@ -3115,6 +3201,14 @@ mod draw_trace_json_tests {
             "memory_space_gate_checks",
             "memory_space_requests",
             "memory_space_no_map",
+            "title_map_received",
+            "title_map_applied",
+            "title_map_updates",
+            "title_map_refusals",
+            "title_map_published",
+            "title_map_published_ranges",
+            "title_map_missing",
+            "title_map_ranges",
             "descriptor_table_inert_acceptances",
             "descriptor_table_stale_refusals",
             "pass_target_snapshots",
@@ -3910,5 +4004,84 @@ mod telemetry_tests {
         // An empty `VICTORY_LOG` is not a directive: `RUST_LOG` is used instead.
         let empty = telemetry_filter_from(Some(""), Some("debug"));
         assert_eq!(empty.to_string(), "debug");
+    }
+}
+
+/// Cycle 84 (ADR-084): the live daemon forwards every executor mutation the
+/// IPC host routes to it. The Cycle 84 `MEMORY_SPACE` gap was a missing
+/// `set_title_memory_map` delegation: the trait default kept no map, so
+/// `memory_space_updates` stayed 0 over a whole boot while the guest sent maps.
+#[cfg(all(test, target_os = "macos"))]
+mod daemon_delegation_tests {
+    use super::{
+        BatchExecutor, DaemonExecutor, DirectMetalTransport, Stats, TitleMapDelivery,
+    };
+    use std::sync::{Arc, Mutex};
+    use victory_metal::abi::VmBufferId;
+    use victory_metal::ipc_host::SessionStats;
+    use victory_metal::macos::memory_space_bind::telemetry;
+    use victory_metal::macos::title_memory::TitleRange;
+
+    /// A map handed to the daemon reaches the transport's `TitleMemory`: the
+    /// process-wide `updates` and `ranges` gauges move exactly as the bare
+    /// transport's do. On the pre-fix daemon `updates` did not move at all.
+    #[test]
+    fn the_daemon_forwards_the_title_memory_map_to_the_transport() {
+        let Ok(transport) = DirectMetalTransport::new() else {
+            eprintln!("SKIPPED: no Metal device");
+            return;
+        };
+        let daemon = DaemonExecutor::new(
+            Arc::new(transport),
+            Arc::new(Mutex::new(Stats::default())),
+            None,
+        );
+        let before = telemetry();
+        let ranges = [
+            TitleRange {
+                guest_address: 0x1_0000_0000,
+                buffer: VmBufferId(7),
+                byte_offset: 0,
+                length: 0x2_0000,
+            },
+            TitleRange {
+                guest_address: 0x1_0004_0000,
+                buffer: VmBufferId(9),
+                byte_offset: 0x1_0000,
+                length: 0x1_0000,
+            },
+        ];
+        BatchExecutor::set_title_memory_map(&daemon, 3, &ranges).expect("forwarded");
+        let after = telemetry();
+        assert_eq!(after.updates, before.updates + 1, "the map reached TitleMemory");
+        assert_eq!(after.ranges, 2, "both ranges are installed");
+        // An identical re-send is idempotent, exactly like the transport's.
+        BatchExecutor::set_title_memory_map(&daemon, 3, &ranges).expect("forwarded");
+        assert_eq!(telemetry().updates, after.updates);
+    }
+
+    /// Session title-map counters sum; gauges follow the newest session that
+    /// received a map, and a session with no map does not zero them.
+    #[test]
+    fn title_map_delivery_merges_sessions() {
+        let mut delivery = TitleMapDelivery::default();
+        let mut session = SessionStats::default();
+        session.title_map_received = 4;
+        session.title_map_applied = 4;
+        session.title_map_updates = 2;
+        session.title_map_published = 2;
+        session.title_map_published_ranges = 11;
+        session.title_map_ranges = 12;
+        session.title_map_missing = 1;
+        delivery.merge(&session);
+        delivery.merge(&SessionStats::default());
+        assert_eq!(delivery.received, 4);
+        assert_eq!(delivery.updates, 2);
+        assert_eq!(delivery.published_ranges, 11);
+        assert_eq!(delivery.ranges, 12);
+        assert_eq!(delivery.missing, 1);
+        delivery.merge(&session);
+        assert_eq!(delivery.received, 8);
+        assert_eq!(delivery.published, 4);
     }
 }
