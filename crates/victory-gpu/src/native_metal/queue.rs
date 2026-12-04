@@ -1311,30 +1311,26 @@ fn signal_native_for_test_without_poll(fence: crate::object::This, value: u64) {
 /// title the work retired before it even reached the host.
 #[cfg(any(windows, test, target_os = "macos"))]
 pub fn signal_native(fence: crate::object::This, value: u64) {
-    let (sequence, after_frame) = match try_native_queue() {
-        Some(queue) => {
-            if queue.pending() == 0 {
-                (LAST_SEQUENCE.load(Ordering::Acquire), 0)
-            } else {
-                (
-                    DEFERRED_SEQUENCE,
-                    queue.sent().saturating_add(queue.pending() as u64),
-                )
-            }
-        }
-        // A submission owns the queue: the title serialises its own signals
-        // behind its submissions, so the newest global sequence is what this
-        // signal follows. (A signal from another thread racing this queue's
-        // own submission is over-waited at worst, never early.)
-        None => (LAST_SEQUENCE.load(Ordering::Acquire), 0),
-    };
-    crate::fence::keep(fence);
-    pending_signals().push(PendingSignal {
-        fence: fence as usize,
-        value,
-        sequence,
-        after_frame,
-    });
+    {
+        // Snapshot admission and enqueue the signal under the same queue lock.
+        // Another thread may be sending a dependency whose reply has not arrived.
+        let queue = native_queue();
+        let (sequence, after_frame) = if queue.pending() == 0 {
+            (LAST_SEQUENCE.load(Ordering::Acquire), 0)
+        } else {
+            (
+                DEFERRED_SEQUENCE,
+                queue.sent().saturating_add(queue.pending() as u64),
+            )
+        };
+        crate::fence::keep(fence);
+        pending_signals().push(PendingSignal {
+            fence: fence as usize,
+            value,
+            sequence,
+            after_frame,
+        });
+    }
     poll_native_fence();
     #[cfg(windows)]
     ensure_completion_watcher();
@@ -1380,27 +1376,29 @@ pub fn poll_native_fence() {
     // submission. When the queue is busy the poll reads the cached shared
     // page instead: one Acquire load, and the session that published it is
     // the one whose sequences the pending signals carry.
-    let (completion, live_sequence) = match try_native_queue() {
-        Some(queue) => {
-            let page = queue.sink().client().and_then(WireV3Client::fence_page_shared);
-            let observed = (
-                queue.sink().client_completed_fence(),
-                queue.sink().last_wire_sequence(),
-            );
-            drop(queue);
-            *completion_page() = page;
-            observed
-        }
-        None => {
-            BUSY_POLLS.fetch_add(1, Ordering::Relaxed);
-            match completion_page().as_ref() {
-                Some(page) => (Some(page.completed()), None),
-                // A busy queue with no page known yet: nothing is retired and
-                // nothing is invented; the next poll sees the queue again.
-                None => return,
-            }
+    // Lock in queue -> completion order, then keep the completion guard
+    // through retirement. A reset cannot rebase the sequence while a poll
+    // still holds an observation from the previous session.
+    let queue = try_native_queue();
+    let mut page = completion_page();
+    let (completion, live_sequence) = if let Some(queue) = queue {
+        *page = queue.sink().client().and_then(WireV3Client::fence_page_shared);
+        (
+            queue.sink().client_completed_fence(),
+            queue.sink().last_wire_sequence(),
+        )
+    } else {
+        BUSY_POLLS.fetch_add(1, Ordering::Relaxed);
+        match page.as_ref() {
+            Some(page) => (Some(page.completed()), None),
+            None => return,
         }
     };
+    if let Some(completed) = completion {
+        // Publishing the guest fence can wake a CPU reader immediately.
+        // Apply its completed writes before any fence value becomes visible.
+        apply_native_writes(completed);
+    }
     {
         let mut pending = pending_signals();
         match completion {
@@ -1460,11 +1458,6 @@ pub fn poll_native_fence() {
     // list's backing bookkeeping while a signal is being retired.
     match completion {
         Some(completed) => {
-            // A bottom-of-pipe write follows exactly the same proof as a
-            // signal: the page reached the sequence its list was handed to the
-            // host with. A live session without a page proves nothing, and a
-            // session with no host never ran the list, so neither applies it.
-            apply_native_writes(completed);
             // C81: re-read every watched 64 KiB tail now that the submissions
             // this value proves retired; a change with no host site is the
             // title's own write.
@@ -1827,7 +1820,8 @@ pub fn native_queue_is_live() -> bool {
 /// use it); frames already queued keep their order and go out over `client`.
 #[cfg(any(windows, test, target_os = "macos"))]
 pub fn native_queue_install_client(client: WireV3Client) {
-    *native_queue().sink_mut() = NativeSink::Live(client);
+    let mut queue = native_queue();
+    *queue.sink_mut() = NativeSink::Live(client);
     // An installed session starts with no guest-visible fence progress: the
     // host's page is cleared on registration and its numbering starts at 1, so
     // any sequence a previous sink left behind must not gate a new signal.
@@ -1837,9 +1831,11 @@ pub fn native_queue_install_client(client: WireV3Client) {
 /// Drops the session queue's sink and every unsent frame (teardown, tests).
 #[cfg(any(windows, test, target_os = "macos"))]
 pub fn native_queue_reset() {
-    native_queue().reset(NativeSink::Disconnected(DisconnectedSink));
+    let mut queue = native_queue();
+    let mut page = completion_page();
+    queue.reset(NativeSink::Disconnected(DisconnectedSink));
     LAST_SEQUENCE.store(0, Ordering::Release);
-    *completion_page() = None;
+    *page = None;
     let abandoned = std::mem::take(&mut *pending_signals());
     drop(abandoned);
     staged_writes().clear();
@@ -1864,10 +1860,9 @@ pub fn native_queue_reset() {
 ///
 /// A new connection is a new host session: its completion page was cleared by
 /// the registration and its submissions are numbered from `1` again, so the
-/// sequence a guest fence waits on must be rebased too. Signals that were
-/// waiting on the old session can never be completed by the new one, so they
-/// are completed now — the old session's work is lost, and a fence that never
-/// moves would hang the title — and counted once as the degradation it is.
+/// sequence a guest fence waits on must be rebased too. Drop old-session
+/// signals whose completion was never observed. Deferred signals still track
+/// the unsent frames that the replacement session will carry.
 ///
 /// Called by [`crate::native_metal::client::WireV3Client::reconnect`] while the
 /// queue's own sink is borrowed, so this touches no queue lock.
@@ -1876,29 +1871,18 @@ pub(crate) fn note_session_restarted(epoch: u64) {
     crate::descriptor::native_heap::reset_after_send_failure();
     #[cfg(any(windows, test, target_os = "macos"))]
     {
+        let mut page = completion_page();
         LAST_SEQUENCE.store(0, Ordering::Release);
         // A new session has a new page and its own numbering (from 1). Drop
         // the page handle cached for the old session, so a poll that finds
         // the queue busy can never retire a new signal from the old page's
         // value.
-        *completion_page() = None;
-        let released = {
+        *page = None;
+        let abandoned = {
             let mut pending = pending_signals();
-            let mut kept = Vec::with_capacity(pending.len());
-            let mut released = 0usize;
-            for signal in pending.drain(..) {
-                if signal.sequence == DEFERRED_SEQUENCE {
-                    // The frames this signal follows were never handed to the
-                    // old session, so the new one carries them. Completing the
-                    // signal now would publish a value before that work ran.
-                    kept.push(signal);
-                } else {
-                    crate::fence::set(signal.fence as crate::object::This, signal.value);
-                    released += 1;
-                }
-            }
-            *pending = kept;
-            released
+            let before = pending.len();
+            pending.retain(|signal| signal.sequence == DEFERRED_SEQUENCE);
+            before - pending.len()
         };
         // A bottom-of-pipe write attached to the old session's numbering can
         // never be proved by the new page (which counts from 1 again), so it
@@ -1919,14 +1903,14 @@ pub(crate) fn note_session_restarted(epoch: u64) {
                 "wire v3 session restarted: unproved bottom-of-pipe writes were dropped"
             );
         }
-        if released != 0 {
+        if abandoned != 0 {
             crate::native_metal::telemetry::note_fences_released_on_restart(
-                u64::try_from(released).unwrap_or(u64::MAX),
+                u64::try_from(abandoned).unwrap_or(u64::MAX),
             );
             tracing::warn!(
                 epoch,
-                released,
-                "wire v3 session restarted: fence signals of the old session were released"
+                abandoned,
+                "wire v3 session restarted: unproved fence signals of the old session were dropped"
             );
         } else if epoch > 1 {
             tracing::info!(epoch, "wire v3 session restarted on a new host session");
@@ -4137,23 +4121,21 @@ pub fn submit_recorded_batch_with_root_arguments(
     // Frames answered so far: a deferred signal whose frames this flush
     // carried now has a sequence to wait on.
     let sent = queue.sent();
+    let fence_sequence = wire_sequence.unwrap_or(highest_sequence);
+    if wire_sequence.is_some() || (outcome.is_ok() && fence_sequence != 0) {
+        LAST_SEQUENCE.fetch_max(u64::from(fence_sequence), Ordering::AcqRel);
+        resolve_deferred_signals(sent);
+    }
     drop(queue);
+    // A partial flush can arm writes before a later frame fails.
+    if has_armed_native_writes() {
+        ensure_completion_watcher();
+    }
 
     match outcome {
         Ok((dispatch, timing)) => {
             // A carried batch ends any no-client deferral streak.
             deferred_batches_reset();
-            let fence_sequence = wire_sequence.unwrap_or(highest_sequence);
-            if fence_sequence != 0 {
-                LAST_SEQUENCE.fetch_max(u64::from(fence_sequence), Ordering::AcqRel);
-            }
-            resolve_deferred_signals(sent);
-            // A title that never calls a fence entry point must still get its
-            // bottom-of-pipe word: the watcher applies an armed write when the
-            // separate page proves the submission that carried it.
-            if has_armed_native_writes() {
-                ensure_completion_watcher();
-            }
             // Retire anything the GPU finished while this batch was in flight.
             // The queue lock is released above, so this is one atomic load on
             // the caller's thread, never a wait: a title that waits on the
@@ -6444,9 +6426,104 @@ mod tests {
         }
     }
 
+    #[test]
+    fn c88_bottom_of_pipe_write_precedes_guest_fence() {
+        let _serial = serialized();
+        native_queue_reset();
+        let path = test_page("write-before-signal");
+        let (ready, ready_rx) = mpsc::channel();
+        let (endpoint, handle) = page_host(ready, |stream| {
+            let mut byte = [0u8; 1];
+            let _ = stream.read(&mut byte);
+        });
+        let client = WireV3Client::connect_with_fence_page(
+            &endpoint,
+            &SECRET,
+            TEST_TIMEOUT,
+            Some(path.clone()),
+        )
+        .expect("an authenticated client with a page");
+        native_queue_install_client(client);
+        ready_rx.recv_timeout(TEST_TIMEOUT).expect("page registered");
+
+        let mut fence = std::ptr::null();
+        assert_eq!(
+            crate::fence::create(
+                std::ptr::null(),
+                0,
+                0,
+                &crate::fence::FENCE_IIDS[0],
+                &mut fence,
+            ),
+            S_OK,
+        );
+        super::LAST_SEQUENCE.store(1, Ordering::Release);
+        signal_native(fence, 9);
+        let mut word = 0u32;
+        let mut armed = super::armed_writes();
+        armed.entry(1).or_default().push(super::BottomOfPipeWrite {
+            address: (&mut word as *mut u32) as u64,
+            what: crate::queue::Written::Value(42),
+            bytes: 4,
+        });
+        let host_page = crate::native_metal::fence_page_guest::GuestFencePage::open(&path)
+            .expect("the host's own mapping");
+        host_page.publish(1);
+
+        // Hold the pending write so the poll cannot store it yet. The fence
+        // must remain unchanged while the writeback is blocked.
+        let (started, running) = mpsc::channel();
+        let poller = std::thread::spawn(move || {
+            started.send(()).unwrap();
+            poll_native_fence();
+        });
+        running.recv_timeout(TEST_TIMEOUT).unwrap();
+        let deadline = Instant::now() + Duration::from_millis(100);
+        while crate::fence::value(fence) == 0 && Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        let premature = crate::fence::value(fence);
+        drop(armed);
+        poller.join().unwrap();
+        assert_eq!(word, 42);
+        assert_eq!(crate::fence::value(fence), 9);
+        native_queue_reset();
+        drop(handle);
+        let _ = std::fs::remove_file(&path);
+        crate::fence::let_go(fence);
+        assert_eq!(premature, 0, "guest observed the fence before the writeback");
+    }
+
+    #[test]
+    fn c88_session_restart_does_not_publish_an_unproved_fence() {
+        let _serial = serialized();
+        native_queue_reset();
+        let mut fence = std::ptr::null();
+        assert_eq!(
+            crate::fence::create(
+                std::ptr::null(),
+                0,
+                0,
+                &crate::fence::FENCE_IIDS[0],
+                &mut fence,
+            ),
+            S_OK,
+        );
+        super::LAST_SEQUENCE.store(1, Ordering::Release);
+        crate::fence::keep(fence);
+        signal_native_for_test_without_poll(fence, 9);
+        note_session_restarted(2);
+
+        let observed = crate::fence::value(fence);
+        assert!(super::pending_signals().is_empty());
+        crate::fence::let_go(fence);
+        native_queue_reset();
+        assert_eq!(observed, 0, "restart invented completion for lost work");
+    }
+
     /// The guest-backed pins a finished list holds are not retired when the
-    /// list is reset: since ADR-017 the kind 5 reply follows `commit`, not GPU
-    /// completion, so only the shared page proves the submission retired.
+    /// list is reset: since ADR-017 the kind 5 reply follows commit, so only
+    /// the shared page proves the submission retired.
     /// Before the hold queue existed this test's token was retired immediately
     /// at the reply, freeing backing a committed command buffer still reads.
     #[test]

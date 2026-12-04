@@ -1347,9 +1347,8 @@ pub struct FrameTelemetry {
     last_session_loss: Mutex<Option<&'static str>>,
     /// Fence signals released when a session restart lost their submission.
     ///
-    /// A new host session can never complete a fence that waited on the old
-    /// one; releasing it keeps the title from hanging, and this count makes the
-    /// degradation visible instead of silent.
+    /// Old-session fence signals discarded when their completion is unknown.
+    /// The historical census key counts released references, not fence values.
     fences_released_on_restart: AtomicU64,
     /// Compute dispatches recorded with no root view or descriptor table.
     ///
