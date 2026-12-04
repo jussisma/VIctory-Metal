@@ -13,6 +13,7 @@ pub(super) struct WholeHeapCache {
     heaps: HashMap<DescriptorHeapRefV3, Heap>,
     used: HashMap<DescriptorHeapRefV3, usize>,
     null: Option<ObjcObject>,
+    texture_pins: HashMap<usize, usize>,
 }
 
 struct Heap {
@@ -28,36 +29,27 @@ struct Replica {
     dirty: BTreeSet<u32>,
     // A replacement in the registry must not free a handle referenced by an
     // older version. These pins are replaced only after this replica retires.
-    pins: HashMap<u32, ObjcObject>,
+    pins: HashMap<u32, Pin>,
+}
+
+struct Pin {
+    object: ObjcObject,
+    texture: bool,
 }
 
 pub(super) struct BoundHeap {
     pub(super) buffer: ObjcObject,
     pub(super) strides: Option<ObjcObject>,
-    pub(super) null: Option<objc::Id>,
-    /// Live resources referenced indirectly by this resource heap replica.
-    /// Sampler pins have no MTLResource residency declaration.
-    pub(super) resources: Vec<objc::Id>,
 }
 
 impl Replica {
-    fn binding(&self, null: Option<objc::Id>) -> Option<BoundHeap> {
+    fn binding(&self) -> Option<BoundHeap> {
         Some(BoundHeap {
             buffer: retain_object(self.buffer.as_raw())?,
             strides: self
                 .strides
                 .as_ref()
                 .and_then(|strides| retain_object(strides.as_raw())),
-            null,
-            resources: if null.is_some() {
-                let mut unique = std::collections::HashSet::new();
-                self.pins.values()
-                    .map(ObjcObject::as_raw)
-                    .filter(|raw| unique.insert(*raw))
-                    .collect()
-            } else {
-                Vec::new()
-            },
         })
     }
 }
@@ -99,7 +91,7 @@ impl WholeHeapCache {
     pub(super) fn invalidate_buffer(&mut self, buffer: objc::Id) {
         for replica in self.heaps.values_mut().flat_map(|heap| &mut heap.replicas) {
             replica.pins.retain(|slot, pin| {
-                if pin.as_raw() == buffer {
+                if pin.object.as_raw() == buffer {
                     replica.dirty.insert(*slot);
                     false
                 } else {
@@ -107,6 +99,10 @@ impl WholeHeapCache {
                 }
             });
         }
+    }
+
+    pub(super) fn pins_texture(&self, raw: objc::Id) -> bool {
+        self.texture_pins.contains_key(&(raw as usize))
     }
 
     pub(super) fn apply(&mut self, update: &DescriptorHeapUpdateV3) -> Result<(), MetalError> {
@@ -155,21 +151,28 @@ impl WholeHeapCache {
     ) -> Result<Option<BoundHeap>, MetalError> {
         use victory_shader::emit::{HEAP_SAMPLERS, HEAP_VIEWS, NULL_BUFFER_VIEW};
 
-        let cache = &mut state.whole_heaps;
-        let Some(heap) = cache.heaps.get_mut(&reference) else {
-            return Ok(None);
-        };
         let sampler = reference.stride == 16;
-        if !sampler && cache.null.is_none() {
-            cache.null = Some(zero_buffer(transport.device_raw(), 16 << 10)?);
+        if !state.whole_heaps.heaps.contains_key(&reference) {
+            return Ok(None);
         }
+        if !sampler && state.whole_heaps.null.is_none() {
+            const NULL_BYTES: usize = 16 << 10;
+            let null = zero_buffer(transport.device_raw(), NULL_BYTES)?;
+            transport
+                .ensure_residency(state)?
+                .add_resource_raw(null.as_raw(), NULL_BYTES, MTL_RESOURCE_USAGE_READ)
+                .map_err(|error| MetalError::InternalError(error.to_string()))?;
+            state.whole_heaps.null = Some(null);
+        }
+        let cache = &mut state.whole_heaps;
+        let heap = cache.heaps.get_mut(&reference).expect("recorded heap");
         let null = cache
             .null
             .as_ref()
             .filter(|_| !sampler)
             .map(ObjcObject::as_raw);
         if let Some(index) = cache.used.get(&reference) {
-            return Ok(heap.replicas[*index].binding(null));
+            return Ok(heap.replicas[*index].binding());
         }
         if let Some((index, replica)) = heap
             .replicas
@@ -178,7 +181,7 @@ impl WholeHeapCache {
             .find(|(_, r)| r.dirty.is_empty())
         {
             cache.used.insert(reference, index);
-            return Ok(replica.binding(null));
+            return Ok(replica.binding());
         }
         let completed = transport.lock_async()?.watermark.completed();
         // Prefer reusing a retired replica, whose dirty set contains just the
@@ -255,6 +258,21 @@ impl WholeHeapCache {
             };
             pins.push((slot, bytes, resource, stride));
         }
+        if !sampler {
+            let residency = transport.ensure_residency(state)?;
+            for (_, _, pin, _) in &pins {
+                let Some(pin) = pin else { continue };
+                if pin.texture {
+                    residency.add_owned_texture(&pin.object)
+                } else {
+                    let raw = pin.object.as_raw();
+                    // SAFETY: this pin owns a registered MTLBuffer.
+                    let len = unsafe { objc::msg_send_usize_0(raw, objc::sel(c"length")) };
+                    residency.add_buffer_raw(raw, len)
+                }
+                .map_err(|error| MetalError::InternalError(error.to_string()))?;
+            }
+        }
         let cache = &mut state.whole_heaps;
         let heap = cache.heaps.get_mut(&reference).expect("materialized heap");
         let replica = &mut heap.replicas[index];
@@ -274,10 +292,19 @@ impl WholeHeapCache {
                         .write_unaligned(stride.to_le());
                 }
             }
+            if let Some(old) = replica.pins.remove(&slot).filter(|pin| pin.texture) {
+                let raw = old.object.as_raw() as usize;
+                let count = cache.texture_pins.get_mut(&raw).expect("pinned texture");
+                *count -= 1;
+                if *count == 0 {
+                    cache.texture_pins.remove(&raw);
+                }
+            }
             if let Some(pin) = pin {
+                if pin.texture {
+                    *cache.texture_pins.entry(pin.object.as_raw() as usize).or_default() += 1;
+                }
                 replica.pins.insert(slot, pin);
-            } else {
-                replica.pins.remove(&slot);
             }
         }
         if !unresolved.is_empty() {
@@ -294,7 +321,7 @@ impl WholeHeapCache {
         replica.dirty = unresolved;
         crate::macos::bindings::note_heap_bound_descriptors(replica.pins.len() as u64);
         cache.used.insert(reference, index);
-        Ok(replica.binding(null))
+        Ok(replica.binding())
     }
 }
 
@@ -302,7 +329,7 @@ fn encode_slot(
     state: &DeviceState,
     allocations: &HashMap<(u64, u32), VmBufferId>,
     entry: &DescriptorTableEntryV3,
-) -> Result<([u8; TEXTURE_DESCRIPTOR_BYTES], Option<ObjcObject>), PrepareAbort> {
+) -> Result<([u8; TEXTURE_DESCRIPTOR_BYTES], Option<Pin>), PrepareAbort> {
     let shape = match entry {
         DescriptorTableEntryV3::Buffer(_) => DescriptorTableKind::Unspecified,
         DescriptorTableEntryV3::Texture(_) => DescriptorTableKind::Texture,
@@ -329,7 +356,10 @@ fn encode_slot(
     };
     Ok((
         builder.bytes().try_into().expect("one converter entry"),
-        pin,
+        pin.map(|object| Pin {
+            object,
+            texture: matches!(entry, DescriptorTableEntryV3::Texture(_)),
+        }),
     ))
 }
 
@@ -394,12 +424,19 @@ mod tests {
                     }),
                 }],
             };
-            let bind = |state: &mut DeviceState, expected_resources: &[objc::Id]| {
+            let bind = |state: &mut DeviceState| {
                 let bound = WholeHeapCache::bind(state, &transport, &allocations, reference)
                     .unwrap()
                     .unwrap();
-                assert_eq!(bound.resources, expected_resources);
                 bound.buffer
+            };
+            let assert_residency = |state: &DeviceState| {
+                let residency = state.residency.as_ref().unwrap();
+                assert!(residency.is_native());
+                assert!(residency.contains_raw(source.as_raw()));
+                let null = state.whole_heaps.null.as_ref().unwrap();
+                assert!(residency.contains_raw(null.as_raw()));
+                assert_eq!(residency.allocation_count(), 2);
             };
             let word = |buffer: &ObjcObject| {
                 // SAFETY: this is the live, in-range GPU address field in the synthetic buffer.
@@ -414,21 +451,23 @@ mod tests {
             state.whole_heaps.begin();
             let start = Instant::now();
             state.whole_heaps.apply(&update(0, 1, Some(0))).unwrap();
-            let first = bind(&mut state, &[source.as_raw()]);
+            let first = bind(&mut state);
             cold.push(start.elapsed());
+            assert_residency(&state);
             assert_eq!(word(&first), address);
             state.whole_heaps.commit(1);
 
             state.whole_heaps.begin();
             let start = Instant::now();
-            let unchanged = bind(&mut state, &[source.as_raw()]);
+            let unchanged = bind(&mut state);
             clean.push(start.elapsed());
+            assert_residency(&state);
             assert_eq!(first.as_raw(), unchanged.as_raw());
             state.whole_heaps.commit(2);
 
             state.whole_heaps.begin();
             state.whole_heaps.apply(&update(1, 2, Some(4))).unwrap();
-            let second = bind(&mut state, &[source.as_raw()]);
+            let second = bind(&mut state);
             assert_ne!(first.as_raw(), second.as_raw());
             assert_eq!(word(&first), address);
             assert_eq!(word(&second), address + 4);
@@ -438,8 +477,9 @@ mod tests {
             state.whole_heaps.begin();
             let start = Instant::now();
             state.whole_heaps.apply(&update(2, 3, None)).unwrap();
-            let cleared = bind(&mut state, &[]);
+            let cleared = bind(&mut state);
             dirty.push(start.elapsed());
+            assert_residency(&state);
             assert_eq!(second.as_raw(), cleared.as_raw());
             assert_eq!(word(&cleared), 0);
             state.whole_heaps.commit(0);

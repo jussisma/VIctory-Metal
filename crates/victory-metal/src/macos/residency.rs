@@ -73,6 +73,7 @@ pub enum ResidencyError {
 struct ResidencyAllocation {
     object: ObjcObject,
     len: usize,
+    fallback_usage: usize,
 }
 
 /// Persistent residency set with an explicit `useResource` fallback.
@@ -209,7 +210,7 @@ impl ResidencySet {
     /// Records a live Metal allocation, retaining it for the set's lifetime.
     ///
     /// A duplicate object is ignored so the ordered fallback list stays unique.
-    fn add_allocation(&mut self, object: ObjcObject, len: usize) {
+    fn add_allocation(&mut self, object: ObjcObject, len: usize, fallback_usage: usize) {
         if !self.allocation_addresses.insert(object.as_raw() as usize) {
             return;
         }
@@ -220,7 +221,11 @@ impl ResidencySet {
                 objc::msg_send_void_1(set.as_raw(), objc::sel(c"addAllocation:"), object.as_raw());
             }
         }
-        self.allocations.push(ResidencyAllocation { object, len });
+        self.allocations.push(ResidencyAllocation {
+            object,
+            len,
+            fallback_usage,
+        });
     }
 
     /// Adds a registered buffer, validating `len` against the registration.
@@ -242,7 +247,7 @@ impl ResidencySet {
                 registered: registered_len,
             });
         }
-        self.add_allocation(object, len);
+        self.add_allocation(object, len, MTL_RESOURCE_USAGE_READ | MTL_RESOURCE_USAGE_WRITE);
         Ok(())
     }
 
@@ -255,8 +260,20 @@ impl ResidencySet {
         buffer: objc::Id,
         len: usize,
     ) -> Result<(), ResidencyError> {
-        let object = retain(buffer)?;
-        self.add_allocation(object, len);
+        self.add_resource_raw(buffer, len, MTL_RESOURCE_USAGE_READ | MTL_RESOURCE_USAGE_WRITE)
+    }
+
+    /// Records a live indirect target. The fallback uses its declared usage
+    /// once per encoder.
+    pub(crate) fn add_resource_raw(
+        &mut self,
+        resource: objc::Id,
+        len: usize,
+        fallback_usage: usize,
+    ) -> Result<(), ResidencyError> {
+        if !self.allocation_addresses.contains(&(resource as usize)) {
+            self.add_allocation(retain(resource)?, len, fallback_usage);
+        }
         Ok(())
     }
 
@@ -268,7 +285,7 @@ impl ResidencySet {
     ) -> Result<(), ResidencyError> {
         let raw = registry.raw(id).ok_or(ResidencyError::UnknownTexture(id))?;
         let object = retain(raw)?;
-        self.add_allocation(object, 0);
+        self.add_allocation(object, 0, MTL_RESOURCE_USAGE_READ | MTL_RESOURCE_USAGE_WRITE);
         Ok(())
     }
 
@@ -279,25 +296,36 @@ impl ResidencySet {
         id: VmTextureId,
     ) -> Result<(), ResidencyError> {
         let object = transport.retain_texture_2d(id)?;
-        self.add_allocation(object, 0);
+        self.add_allocation(object, 0, MTL_RESOURCE_USAGE_READ | MTL_RESOURCE_USAGE_WRITE);
         Ok(())
     }
 
     /// Adds a texture while its owner is borrowed through the retain.
     pub(crate) fn add_owned_texture(&mut self, texture: &ObjcObject) -> Result<(), ResidencyError> {
         let raw = texture.as_raw();
-        if !self.allocation_addresses.contains(&(raw as usize)) {
-            self.add_allocation(retain(raw)?, 0);
+        if self.allocation_addresses.contains(&(raw as usize)) {
+            return Ok(());
         }
+        // Whole-heap wire slots do not distinguish SRVs from UAVs. The
+        // texture's usage flags identify which objects can be shader-written.
+        const SHADER_WRITE: usize = 2;
+        // SAFETY: the owner holds a live MTLTexture.
+        let usage = unsafe { objc::msg_send_usize_0(raw, objc::sel(c"usage")) };
+        let fallback_usage = if usage & SHADER_WRITE != 0 {
+            MTL_RESOURCE_USAGE_READ | MTL_RESOURCE_USAGE_WRITE
+        } else {
+            MTL_RESOURCE_USAGE_READ
+        };
+        self.add_allocation(retain(raw)?, 0, fallback_usage);
         Ok(())
     }
 
     /// Removes textures absent from the current device state. The caller
     /// ensures that no outstanding command buffer can use these allocations.
-    pub(crate) fn prune_textures(&mut self, live: &HashSet<objc::Id>) {
+    pub(crate) fn prune_textures(&mut self, is_live: impl Fn(objc::Id) -> bool) {
         let removed: Vec<_> = self
             .allocations
-            .extract_if(.., |entry| entry.len == 0 && !live.contains(&entry.object.as_raw()))
+            .extract_if(.., |entry| entry.len == 0 && !is_live(entry.object.as_raw()))
             .collect();
         self.remove_allocations(&removed);
     }
@@ -340,7 +368,7 @@ impl ResidencySet {
         for allocation in &other.allocations {
             let object = retain(allocation.object.as_raw());
             if let Ok(object) = object {
-                self.add_allocation(object, allocation.len);
+                self.add_allocation(object, allocation.len, allocation.fallback_usage);
             }
         }
     }
@@ -417,7 +445,7 @@ impl ResidencySet {
                 objc::msg_send_use_resource(
                     encoder,
                     allocation.object.as_raw(),
-                    MTL_RESOURCE_USAGE_READ | MTL_RESOURCE_USAGE_WRITE,
+                    allocation.fallback_usage,
                 );
             }
         }
@@ -443,7 +471,7 @@ impl ResidencySet {
         Ok(self.contains_raw(raw))
     }
 
-    fn contains_raw(&self, resource: objc::Id) -> bool {
+    pub(crate) fn contains_raw(&self, resource: objc::Id) -> bool {
         if let Some(set) = self.native.as_ref() {
             // SAFETY: `set` is a live MTLResidencySet, `resource` is a live
             // MTLAllocation handle, and `containsAllocation:` returns BOOL.

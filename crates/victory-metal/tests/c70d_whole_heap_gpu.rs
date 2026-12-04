@@ -287,7 +287,7 @@ fn a_compute_shader_reads_through_the_whole_recorded_heap() {
 
 #[test]
 #[ignore = "hardware: needs the Metal toolchain and the GPU lock"]
-fn c88_cached_full_size_heap_declares_indirect_targets_resident() {
+fn c89_cached_full_size_heap_keeps_indirect_targets_resident_across_dispatches() {
     use victory_metal::wire::BufferBinding;
     use victory_metal::wire_v3::{
         DescriptorHeapSlotV3, DescriptorHeapUpdateV3, DescriptorTableEntryV3,
@@ -313,6 +313,11 @@ fn c88_cached_full_size_heap_declares_indirect_targets_resident() {
         "high_heap_second",
         &source.replace("abi.out[1]", "abi.out[2]"),
     );
+    let cached = compile_metallib(
+        &dir,
+        "high_heap_cached",
+        &source.replace("abi.out[1]", "abi.out[3]"),
+    );
     let transport = DirectMetalTransport::new().expect("Metal device");
     let layout = RootSignatureLayout::from_parameters(
         ReflectedStage::Compute,
@@ -332,7 +337,11 @@ fn c88_cached_full_size_heap_declares_indirect_targets_resident() {
         ],
     )
     .expect("root UAV layout");
-    for (id, library) in [(HEAP_HANDLE, &original), (HEAP_HANDLE + 1, &subsequent)] {
+    for (id, library) in [
+        (HEAP_HANDLE, &original),
+        (HEAP_HANDLE + 1, &subsequent),
+        (HEAP_HANDLE + 2, &cached),
+    ] {
         transport
             .register_content_hashed_compute_pipeline(
                 id,
@@ -367,46 +376,54 @@ fn c88_cached_full_size_heap_declares_indirect_targets_resident() {
         count: COUNT,
         active: true,
     };
-    for (sequence, pipeline_id, offset) in [(1, HEAP_HANDLE, 16), (2, HEAP_HANDLE + 1, 20)] {
+    for (sequence, pipeline_id, offset) in [
+        (1, HEAP_HANDLE, Some(16)),
+        (2, HEAP_HANDLE + 1, Some(20)),
+        (3, HEAP_HANDLE + 2, None),
+    ] {
         let version = u64::from(sequence);
+        let mut commands = Vec::new();
+        if let Some(offset) = offset {
+            commands.push(CommandV3::UpdateDescriptorHeap(DescriptorHeapUpdateV3 {
+                heap: Some(reference),
+                previous_version: version - 1,
+                version,
+                slots: vec![DescriptorHeapSlotV3 {
+                    index: INDEX,
+                    view_stride: 4,
+                    descriptor: Some(DescriptorTableEntryV3::Buffer(BufferBinding {
+                        allocation_id: ALLOC_HEAP,
+                        generation: GENERATION,
+                        offset,
+                        length: 4,
+                    })),
+                }],
+            }));
+        }
+        commands.extend([
+            CommandV3::SetDescriptorHeaps(DescriptorHeapsV3 {
+                cbv_srv_uav: Some(reference),
+                sampler: None,
+            }),
+            CommandV3::SetComputePipeline(PipelineRef { pipeline_id }),
+            CommandV3::SetRootBufferView(RootBufferView {
+                slot: 0,
+                allocation_id: ALLOC_OUT,
+                generation: GENERATION,
+                offset: 0,
+                length: 16,
+            }),
+            CommandV3::Dispatch3d(Dispatch3d {
+                pipeline_id,
+                group_counts: [1, 1, 1],
+                threads_per_group: [1, 1, 1],
+                bindings: Vec::new(),
+            }),
+        ]);
         let submission = SubmissionV3 {
             sequence,
             list: None,
-            commands: vec![
-                CommandV3::UpdateDescriptorHeap(DescriptorHeapUpdateV3 {
-                    heap: Some(reference),
-                    previous_version: version - 1,
-                    version,
-                    slots: vec![DescriptorHeapSlotV3 {
-                        index: INDEX,
-                        view_stride: 4,
-                        descriptor: Some(DescriptorTableEntryV3::Buffer(BufferBinding {
-                            allocation_id: ALLOC_HEAP,
-                            generation: GENERATION,
-                            offset,
-                            length: 4,
-                        })),
-                    }],
-                }),
-                CommandV3::SetDescriptorHeaps(DescriptorHeapsV3 {
-                    cbv_srv_uav: Some(reference),
-                    sampler: None,
-                }),
-                CommandV3::SetComputePipeline(PipelineRef { pipeline_id }),
-                CommandV3::SetRootBufferView(RootBufferView {
-                    slot: 0,
-                    allocation_id: ALLOC_OUT,
-                    generation: GENERATION,
-                    offset: 0,
-                    length: 16,
-                }),
-                CommandV3::Dispatch3d(Dispatch3d {
-                    pipeline_id,
-                    group_counts: [1, 1, 1],
-                    threads_per_group: [1, 1, 1],
-                    bindings: Vec::new(),
-                }),
-            ],
+            commands,
         };
         let bytes =
             victory_metal::wire_v3::encode_submission_v3(&submission).expect("encode heap delta");
@@ -420,10 +437,15 @@ fn c88_cached_full_size_heap_declares_indirect_targets_resident() {
                 .status,
             ReplyStatus::Ok
         );
+        assert!(transport.residency_is_native().unwrap());
+        // Output, indirect input and the cache's shared null target. A
+        // new replica or another bind does not add their allocations again.
+        assert_eq!(transport.residency_allocation_count().unwrap(), 3);
     }
-    transport.wait_for_gpu().expect("both versions finish");
+    transport.wait_for_gpu().expect("all dispatches finish");
     assert_eq!(page.word(4), WRITTEN);
     assert_eq!(page.word(8), CHANGED);
+    assert_eq!(page.word(12), CHANGED);
     assert_eq!(transport.async_submit_stats().failed, 0);
     eprintln!("whole heap GPU readback index={INDEX} first={WRITTEN:#x} dirty={CHANGED:#x}");
     transport.unregister_buffer(page_id).expect("unregister output");

@@ -16353,14 +16353,6 @@ fn flush_abi(
                 {
                     crate::macos::bindings::note_heap_whole_bound(kind, u64::from(heap.count));
                     manifest.require(role, index);
-                    // Replica pins keep the targets alive. Every encoder that
-                    // reads their indirect addresses must also make them resident.
-                    resources.extend(buffer.resources.into_iter().map(|raw| {
-                        (raw, MTL_RESOURCE_USAGE_READ | MTL_RESOURCE_USAGE_WRITE)
-                    }));
-                    if let Some(null) = buffer.null {
-                        resources.push((null, MTL_RESOURCE_USAGE_READ));
-                    }
                     if buffer.strides.is_some() {
                         heap_strides = buffer.strides;
                     }
@@ -23651,8 +23643,10 @@ impl DirectMetalTransport {
         result
     }
 
-    /// The residency walk itself; the caller already holds the state lock.
-    fn sync_residency_locked(&self, state: &mut DeviceState) -> Result<(), MetalError> {
+    fn ensure_residency<'a>(
+        &self,
+        state: &'a mut DeviceState,
+    ) -> Result<&'a mut ResidencySet, MetalError> {
         if state.residency.is_none() {
             let residency = ResidencySet::new(self)
                 .map_err(|error| MetalError::InternalError(error.to_string()))?;
@@ -23661,6 +23655,12 @@ impl DirectMetalTransport {
                 .map_err(|error| MetalError::InternalError(error.to_string()))?;
             state.residency = Some(residency);
         }
+        Ok(state.residency.as_mut().expect("residency initialized"))
+    }
+
+    /// The residency walk itself; the caller already holds the state lock.
+    fn sync_residency_locked(&self, state: &mut DeviceState) -> Result<(), MetalError> {
+        self.ensure_residency(state)?;
         let DeviceState {
             residency,
             buffers,
@@ -23668,6 +23668,7 @@ impl DirectMetalTransport {
             texture_views,
             residency_buffers,
             residency_textures,
+            whole_heaps,
             ..
         } = state;
         let residency = residency.as_mut().ok_or(MetalError::InternalError(
@@ -23678,12 +23679,12 @@ impl DirectMetalTransport {
         // submission can start between this check and the residency commit.
         let can_prune = self.async_submit.lock().is_ok_and(|pending| pending.held.is_empty());
         if can_prune {
-            let live = textures
+            let live: std::collections::HashSet<_> = textures
                 .values()
                 .chain(texture_views.values())
                 .map(|texture| texture.as_raw())
                 .collect();
-            residency.prune_textures(&live);
+            residency.prune_textures(|raw| live.contains(&raw) || whole_heaps.pins_texture(raw));
         }
         // Only resources the set has not already been handed (or whose object
         // was replaced under the same handle) are added. The resulting set and
