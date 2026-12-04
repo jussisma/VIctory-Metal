@@ -6358,6 +6358,8 @@ enum PreparedRenderOp {
         /// Declared position format, so the synthesized fourth corner is read
         /// and written in the width the descriptor fetches.
         position_format: Option<crate::macos::vertex_layout::VertexFormat>,
+        /// Float-register attributes fetched from the expanded corner stream.
+        corner_attributes: Vec<crate::macos::vertex_layout::VertexAttribute>,
         /// Wire pipeline handle selected when this draw was prepared, for the
         /// opt-in visibility probe's per-pipeline attribution.
         pipeline_id: u64,
@@ -9056,6 +9058,16 @@ fn push_draw_ops(
                 guest_topology,
                 position_offset: rect_list_position_offset(layout, position.binding.slot),
                 position_format: rect_list_position_format(layout, position.binding.slot),
+                corner_attributes: layout
+                    .into_iter()
+                    .flat_map(|layout| layout.attributes())
+                    .copied()
+                    .filter(|attribute| {
+                        usize::from(attribute.buffer_index) == position.binding.slot
+                            && attribute.format.register_class()
+                                == crate::macos::vertex_layout::RegisterComponentClass::Float
+                    })
+                    .collect(),
                 expand: RectListExpansion::Cpu,
             });
             // The expansion's own bind asks the encoder whether the corner slot
@@ -24954,6 +24966,7 @@ impl DirectMetalTransport {
                                     vertex_count,
                                     position_offset,
                                     position_format,
+                                    corner_attributes,
                                     pipeline_id,
                                     guest_topology,
                                     ..
@@ -24986,6 +24999,7 @@ impl DirectMetalTransport {
                                             None,
                                             usize::try_from(*position_offset).unwrap_or(0),
                                             *position_format,
+                                            corner_attributes,
                                         )?
                                     };
                                     // A refusal is counted under its own name inside

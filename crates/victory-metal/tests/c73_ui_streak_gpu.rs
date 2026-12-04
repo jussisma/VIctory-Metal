@@ -1,27 +1,14 @@
-//! Cycle 73 hardware proof: the UI rect-list expansion reads the position at
-//! the offset the installed layout declares.
+//! Hardware coverage and interpolation proof for direct rect-list expansion.
 //!
-//! The opening screen's UI pipelines install a colour-first vertex layout:
-//! `R8G8B8A8_UNORM` at byte 0 and `R32G32_FLOAT` at byte 4 (`packed_bytes=12`).
-//! The rect-list expansion copies the guest's three corners verbatim but
-//! synthesizes the API's fourth as `p3 = p0 + p2 - p1`; until Cycle 73 it read
-//! and wrote that corner at byte 0, i.e. it treated the colour word as the
-//! `x` coordinate and the real `x` as `y`. The copied corners still drew, so
-//! one triangle of each rectangle was correct while the other became a thin
-//! sliver that ran to the right edge of the window — the horizontal streaks
-//! over the privacy-policy text.
+//! The wire draw uses a dynamic stream with colour at byte 0, position at
+//! byte 4, and UVs at byte 12. It checks the exact footprints of two
+//! rectangles and the UV at every covered pixel. The colour word also
+//! catches a position read at the wrong offset, which sends the fourth
+//! corner to the right clip edge.
 //!
-//! This test drives one rect list through the real v3 wire path on Metal with
-//! that exact layout and asserts the exact pixel set:
-//!
-//! * the fixture rectangle is `x=8..=23, y=8..=23`, a 16x16 square;
-//! * its colour word is chosen so the wrong `x` decodes to `1.0` (the right
-//!   edge of clip space), so the broken fourth corner lands at pixel
-//!   `(64, 56)` and the `(0,2,3)` triangle sweeps to the right edge;
-//! * the assertion distinguishes the two revisions by the exact drawn set:
-//!   on `3a57f0ff` the upper-left half of the square is missing and extra
-//!   pixels appear to the right; after the fix exactly the 256 square pixels
-//!   carry the drawn colour and nothing else does.
+//! The fragment shader marks a UV error in red. Copying corner 0's UV to
+//! corner 3 rather than extrapolating it produces an error on one side of
+//! the diagonal even when the footprint is correct.
 //!
 //! Run serialised under the GPU lock and with Metal validation:
 //! ```text
@@ -64,12 +51,13 @@ const EDGE: u32 = 64;
 const PIXELS: usize = (EDGE * EDGE) as usize;
 
 /// The UI layout's stride: colour (4 bytes) then `float2` position (8 bytes).
-const STRIDE: u32 = 12;
+const STRIDE: u32 = 20;
 /// Byte offset of the position inside that record.
 const POSITION_OFFSET: u32 = 4;
 /// Attribute indices the converter assigns to the first two signature rows.
 const ATTRIBUTE_POSITION: u8 = 11;
 const ATTRIBUTE_COLOUR: u8 = 12;
+const ATTRIBUTE_UV: u8 = 13;
 
 const HANDLE_UI: u64 = 0x7301;
 const ALLOC_TARGET: u64 = 1;
@@ -83,12 +71,14 @@ const DRAWN: [u8; 4] = [0, 0, 128, 63];
 /// The clear colour `0, 0, 1, 1` as `RGBA8` bytes.
 const CLEAR: [u8; 4] = [0, 0, 255, 255];
 
-/// One vertex: the colour word at 0 and the `float2` position at 4.
+/// One vertex with colour, clip position, and independent screen-space UVs.
 fn vertex(x: f32, y: f32) -> [u8; STRIDE as usize] {
     let mut bytes = [0u8; STRIDE as usize];
     bytes[..4].copy_from_slice(&COLOUR_WORD);
     bytes[4..8].copy_from_slice(&x.to_le_bytes());
     bytes[8..12].copy_from_slice(&y.to_le_bytes());
+    bytes[12..16].copy_from_slice(&((x + 1.0) * 0.5).to_le_bytes());
+    bytes[16..20].copy_from_slice(&((1.0 - y) * 0.5).to_le_bytes());
     bytes
 }
 
@@ -114,18 +104,18 @@ fn rect_list_vertices() -> Vec<u8> {
     bytes
 }
 
-/// A `VMVD` chunk with a colour at 0 and a `float2` position at 4 on one
-/// dynamic slot, i.e. the standing UI layout.
+/// A dynamic stream with colour at 0, position at 4, and UVs at 12.
 fn ui_layout_chunk() -> Vec<u8> {
     let float2 = VertexFormat::with_components(VertexFormat::FLOAT, 2).expect("float2");
     let unorm8x4 = VertexFormat::with_components(VertexFormat::UNORM8, 4).expect("unorm8x4");
     let mut out = Vec::new();
     out.extend_from_slice(&VERTEX_LAYOUT_MAGIC);
     out.push(VERTEX_LAYOUT_VERSION_3);
-    out.push(2);
+    out.push(3);
     for (index, format, offset) in [
         (ATTRIBUTE_POSITION, float2, POSITION_OFFSET),
         (ATTRIBUTE_COLOUR, unorm8x4, 0),
+        (ATTRIBUTE_UV, float2, 12),
     ] {
         out.push(index);
         out.push(format.code());
@@ -136,7 +126,7 @@ fn ui_layout_chunk() -> Vec<u8> {
     }
     assert_eq!(
         out.len(),
-        VERTEX_LAYOUT_HEADER_LEN + VERTEX_ATTRIBUTE_LEN * 2
+        VERTEX_LAYOUT_HEADER_LEN + VERTEX_ATTRIBUTE_LEN * 3
     );
     out.push(1);
     out.push(0);
@@ -146,8 +136,7 @@ fn ui_layout_chunk() -> Vec<u8> {
     out
 }
 
-/// The vertex program reads the layout's position at attribute 11 and its
-/// colour at attribute 12.
+/// Red marks a pixel whose interpolated UV differs from its screen position.
 const UI_MSL: &str = r#"
 #include <metal_stdlib>
 using namespace metal;
@@ -155,21 +144,27 @@ using namespace metal;
 struct VIn {
     float2 position [[attribute(11)]];
     float4 tint [[attribute(12)]];
+    float2 uv [[attribute(13)]];
 };
 
 struct VOut {
     float4 position [[position]];
     float4 color;
+    float2 uv;
 };
 
 vertex VOut ui_rect_vertex(VIn in [[stage_in]]) {
     VOut out;
     out.position = float4(in.position, 0.0, 1.0);
     out.color = in.tint;
+    out.uv = in.uv;
     return out;
 }
 
 fragment float4 ui_rect_fragment(VOut in [[stage_in]]) {
+    if (any(abs(in.uv - in.position.xy / 64.0) > 0.0001)) {
+        return float4(1, 0, 0, 1);
+    }
     return in.color;
 }
 "#;
@@ -325,13 +320,13 @@ fn ui_rect_list_reads_the_position_at_the_layout_offset() {
         }
     };
 
-    // The exact standing UI layout: colour at 0, float2 position at 4, pitch 12.
+    // Byte offsets and pitch are resolved through the installed dynamic layout.
     let layout = victory_metal::macos::vertex_layout::VertexLayout::decode(&ui_layout_chunk())
         .expect("the colour-first UI layout decodes");
     assert_eq!(
         layout.packed_stride_for(0),
         Some(STRIDE),
-        "the layout packs one 12-byte record"
+        "the layout packs one 20-byte record"
     );
     {
         let state = PipelineState {
@@ -460,9 +455,8 @@ fn ui_rect_list_reads_the_position_at_the_layout_offset() {
                 });
             }
             if expected_inside(x, y) {
-                if pixel == DRAWN {
-                    inside += 1;
-                }
+                assert_eq!(pixel, DRAWN, "coverage and affine UV at ({x}, {y})");
+                inside += 1;
             } else if pixel == DRAWN {
                 outside += 1;
                 if stray.len() < 8 {

@@ -33,7 +33,7 @@ use crate::macos::objc::{self, AutoreleasePool, MTLSize, ObjcObject};
 use crate::macos::registry::{FormatKind, TextureFormat};
 use crate::macos::texture::VmTextureId;
 use crate::macos::vertex_layout::{
-    VertexBindingSelector, VertexFormat, vertex_binding_selector,
+    VertexAttribute, VertexBindingSelector, VertexFormat, vertex_binding_selector,
 };
 use crate::transport::MetalError;
 use crate::wire_v3::{
@@ -3965,6 +3965,7 @@ impl<'a> RenderEncoder<'a> {
             None,
             RECT_LIST_POSITION_OFFSET,
             None,
+            &[],
         )
     }
 
@@ -4139,6 +4140,7 @@ impl<'a> RenderEncoder<'a> {
                 attribute_stride,
                 RECT_LIST_POSITION_OFFSET,
                 None,
+                &[],
             )
         }
     }
@@ -4148,11 +4150,9 @@ impl<'a> RenderEncoder<'a> {
     /// `position_offset` is the byte the installed descriptor fetches the
     /// position from inside one vertex record, and `position_format` is the
     /// width it fetches (`float2`, `half2`, `short2`, `short_norm2`, ...). The
-    /// three guest corners are copied verbatim; only the synthesized fourth
-    /// corner is read from and written to that offset in the declared format.
-    /// A colour-first UI record (`R8G8B8A8_UNORM` at 0, `R32G32_FLOAT` at 4)
-    /// therefore keeps its colour bytes instead of having `p3` computed from
-    /// them, and a `short_norm2` text position is not read as one `f32`.
+    /// three guest corners are copied verbatim. Float-register attributes in
+    /// this stream also need the fourth corner synthesized in their own
+    /// formats so interpolation continues across the rectangle's diagonal.
     ///
     /// # Safety
     ///
@@ -4169,6 +4169,7 @@ impl<'a> RenderEncoder<'a> {
         attribute_stride: Option<usize>,
         position_offset: usize,
         position_format: Option<VertexFormat>,
+        corner_attributes: &[VertexAttribute],
     ) -> Result<RectListOutcome, MetalError> {
         if vertex_buffer.is_null() {
             return Ok(self.refuse_rect_list(RectListRefusal::BufferNotCpuReadable));
@@ -4206,6 +4207,7 @@ impl<'a> RenderEncoder<'a> {
             attribute_stride,
             position_offset,
             position_format,
+            corner_attributes,
         )
     }
 
@@ -4225,6 +4227,7 @@ impl<'a> RenderEncoder<'a> {
         attribute_stride: Option<usize>,
         position_offset: usize,
         position_format: Option<VertexFormat>,
+        corner_attributes: &[VertexAttribute],
     ) -> Result<RectListOutcome, MetalError> {
         if stride == 0 {
             return Ok(self.refuse_rect_list(RectListRefusal::ZeroStride));
@@ -4298,6 +4301,32 @@ impl<'a> RenderEncoder<'a> {
                 p3,
             ) {
                 return Ok(self.refuse_rect_list(RectListRefusal::VertexRangeUnreadable));
+            }
+            let position_end = position_offset + position_bytes;
+            for attribute in corner_attributes {
+                let offset = attribute.offset as usize;
+                let format = attribute.format;
+                if offset + format.byte_size() as usize > stride {
+                    return Ok(self.refuse_rect_list(RectListRefusal::VertexRangeUnreadable));
+                }
+                let width = usize::from(format.component_size());
+                for component in 0..usize::from(format.components()) {
+                    let at = offset + component * width;
+                    if at < position_end && at + width > position_offset {
+                        continue;
+                    }
+                    let a = &three[at..at + width];
+                    let b = &three[stride + at..stride + at + width];
+                    let c = &three[2 * stride + at..2 * stride + at + width];
+                    if b == c {
+                        continue;
+                    }
+                    let p3 = decode_position_component(format, a)
+                        + (decode_position_component(format, c)
+                            - decode_position_component(format, b));
+                    expanded[fourth + at..fourth + at + width]
+                        .copy_from_slice(&encode_position_component(format, p3));
+                }
             }
             // The corners of the first rectangle are exactly the clip-space
             // positions vertex ids 0..4 of this draw are fed, so publishing them
