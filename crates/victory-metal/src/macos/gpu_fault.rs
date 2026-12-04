@@ -16,6 +16,9 @@
 //!
 //! Output: one `gpu_fault first ...` line, up to eight `gpu_fault next ...`
 //! lines for later distinct signatures, and one `gpu_fault_summary ...` line.
+//! With `VICTORY_METAL_GPU_FAULT_SHADER` set to a hex shader identity, the
+//! first fault naming that shader also reports bounded binding metadata from
+//! the faulted encoder and completed peers in its command buffer.
 //! Each line goes to `stderr` (which reaches `host.log`), `tracing::error!` and
 //! an append-only file at `$VICTORY_METAL_SHARE_DIR/c70_gpu_fault.txt` (else
 //! `$TMPDIR/c70_gpu_fault.txt`). Lines are prefixed with `gpu_fault `, bounded
@@ -25,13 +28,52 @@ use std::collections::{HashMap, VecDeque};
 use std::ffi::CStr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use super::device::{sanitize_gpu_reason, truncate_reason};
 use super::objc;
 
 /// Environment variable that arms the recorder.
 pub const TRACE_ENV: &str = "VICTORY_METAL_GPU_FAULT_TRACE";
+/// Optional hex shader identity for resource comparisons on the first fault.
+const DETAIL_ENV: &str = "VICTORY_METAL_GPU_FAULT_SHADER";
+const MAX_DETAIL_ROWS: usize = 24;
+const MAX_DETAIL_ENCODERS: usize = 12;
+
+fn detail_shader() -> Option<u64> {
+    static SHADER: OnceLock<Option<u64>> = OnceLock::new();
+    if !armed() {
+        return None;
+    }
+    *SHADER.get_or_init(|| {
+        let value = std::env::var(DETAIL_ENV).ok()?;
+        u64::from_str_radix(value.trim_start_matches("0x"), 16)
+            .ok()
+            .filter(|shader| *shader != 0)
+    })
+}
+
+pub(crate) fn detail_pipeline(pipeline: u64) -> bool {
+    detail_shader()
+        .is_some_and(|shader| lock_recorder().shader_for_pipeline(pipeline) == Some(shader))
+}
+
+/// Capture only metadata read at encode time; the completion thread does not
+/// dereference resources or race the guest for indirect argument contents.
+pub(crate) fn note_detail(encoder: objc::Id, make_detail: impl FnOnce() -> String) {
+    let Some(shader) = detail_shader() else {
+        return;
+    };
+    let mut recorder = lock_recorder();
+    let Some(recent) = recorder.recent_mut(encoder as usize) else {
+        return;
+    };
+    if recent.shader == shader && recent.details.len() < MAX_DETAIL_ROWS {
+        recent
+            .details
+            .push(truncate_reason(&make_detail(), MAX_FAULT_LINE_BYTES - 200));
+    }
+}
 /// File-name/report key of a fault line.
 pub const LINE_PREFIX: &str = "gpu_fault";
 /// Upper bound on one emitted fault line.
@@ -84,6 +126,7 @@ const GATE_ON: u8 = 2;
 static GATE: AtomicU8 = AtomicU8::new(GATE_UNSET);
 static NEXT_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 static FIRST_TAKEN: AtomicBool = AtomicBool::new(false);
+static DETAIL_TAKEN: AtomicBool = AtomicBool::new(false);
 static DESCRIPTOR_UNAVAILABLE: AtomicBool = AtomicBool::new(false);
 static SUMMARY_DONE: AtomicBool = AtomicBool::new(false);
 
@@ -175,6 +218,7 @@ pub fn force_gate_for_tests(armed: bool) {
 #[doc(hidden)]
 pub fn reset_for_tests() {
     FIRST_TAKEN.store(false, Ordering::SeqCst);
+    DETAIL_TAKEN.store(false, Ordering::SeqCst);
     DESCRIPTOR_UNAVAILABLE.store(false, Ordering::SeqCst);
     SUMMARY_DONE.store(false, Ordering::SeqCst);
     let mut recorder = lock_recorder();
@@ -330,6 +374,8 @@ pub struct CapturedEncoder {
     pub abi: Vec<CapturedAbi>,
     /// Up to [`MAX_CAPTURED_DRAWS`] draws.
     pub draws: Vec<CapturedDraw>,
+    /// Per-stage and mesh dispatch metadata captured for the selected shader.
+    pub details: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -345,6 +391,7 @@ struct RecentEncoder {
     arguments: Vec<CapturedBinding>,
     abi: Vec<CapturedAbi>,
     draws: Vec<CapturedDraw>,
+    details: Vec<String>,
 }
 
 impl RecentEncoder {
@@ -360,6 +407,7 @@ impl RecentEncoder {
             arguments: self.arguments.clone(),
             abi: self.abi.clone(),
             draws: self.draws.clone(),
+            details: self.details.clone(),
         }
     }
 }
@@ -674,6 +722,7 @@ impl Recorder {
             arguments: Vec::new(),
             abi: Vec::new(),
             draws: Vec::new(),
+            details: Vec::new(),
         });
         while self.recent.len() > MAX_RECENT_ENCODERS {
             self.recent.pop_front();
@@ -1262,6 +1311,7 @@ unsafe fn on_completion(
             emit(&next_line(&facts, suppressed));
         }
     }
+    emit_details(&facts);
 }
 
 #[derive(Debug, Clone)]
@@ -1581,6 +1631,43 @@ fn append_capture(line: &mut String, capture: &CapturedEncoder) {
                     draw.base_instance
                 ));
             }
+        }
+    }
+}
+
+fn detailed_encoders(facts: &FaultFacts) -> impl Iterator<Item = (&EncoderFact, &CapturedEncoder)> {
+    // Faulted encoders precede completed peers. Match Metal's label, since
+    // render and compute encoder indices are independent.
+    [4, 1]
+        .into_iter()
+        .flat_map(|state| facts.encoders.iter().filter(move |info| info.state == state))
+        .filter_map(|info| {
+            facts
+                .recent
+                .iter()
+                .rev()
+                .find(|capture| !capture.details.is_empty() && captured_label(capture) == info.label)
+                .map(|capture| (info, capture))
+        })
+        .take(MAX_DETAIL_ENCODERS)
+}
+
+fn emit_details(facts: &FaultFacts) {
+    if detail_shader().is_none() || DETAIL_TAKEN.load(Ordering::Acquire) {
+        return;
+    }
+    let mut encoders = detailed_encoders(facts).peekable();
+    if !encoders.peek().is_some_and(|(info, _)| info.state == 4) || !latch_first(&DETAIL_TAKEN) {
+        return;
+    }
+    for (info, capture) in encoders {
+        for (row, detail) in capture.details.iter().enumerate() {
+            emit(&format!(
+                "{LINE_PREFIX} detail sub={} {} state={} row={row} {detail}",
+                facts.sequence,
+                info.label,
+                error_state_name(info.state),
+            ));
         }
     }
 }
@@ -3268,6 +3355,50 @@ mod tests {
     }
 
     #[test]
+    fn detailed_encoders_prioritize_the_matching_fault_over_completed_peers() {
+        let captured = |index, details| CapturedEncoder {
+            kind: "render",
+            index,
+            pipeline_id: 7,
+            shader: 0xabc,
+            details,
+            ..CapturedEncoder::default()
+        };
+        let mut facts = FaultFacts::default();
+        for index in 0..15 {
+            let capture = captured(index, vec!["root range".to_string()]);
+            facts.encoders.push(EncoderFact {
+                label: captured_label(&capture),
+                state: 1,
+                signposts: String::new(),
+            });
+            facts.recent.push(capture);
+        }
+        let unrelated = captured(16, Vec::new());
+        facts.encoders.push(EncoderFact {
+            label: captured_label(&unrelated),
+            state: 4,
+            signposts: String::new(),
+        });
+        facts.recent.push(unrelated);
+        assert_eq!(detailed_encoders(&facts).next().unwrap().0.state, 1);
+
+        let faulted = captured(17, vec!["indirect range".to_string()]);
+        facts.encoders.push(EncoderFact {
+            label: captured_label(&faulted),
+            state: 4,
+            signposts: String::new(),
+        });
+        facts.recent.push(faulted);
+        let rows: Vec<_> = detailed_encoders(&facts)
+            .map(|(info, capture)| (info.state, capture.index))
+            .collect();
+        assert_eq!(rows.len(), MAX_DETAIL_ENCODERS);
+        assert_eq!(rows[0], (4, 17));
+        assert_eq!(rows[1], (1, 0));
+    }
+
+    #[test]
     fn first_line_names_recent_capture_bindings_and_draws() {
         let capture = CapturedEncoder {
             sequence: 5,
@@ -3305,6 +3436,7 @@ mod tests {
                 argument: true,
                 over_range: false,
             }],
+            details: Vec::new(),
             draws: vec![CapturedDraw {
                 primitive: 3,
                 indexed: false,

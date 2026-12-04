@@ -6071,6 +6071,7 @@ struct PreparedArgumentBuffer {
     /// names, retained until any in-flight command buffer is done.
     title: Vec<ObjcObject>,
     capture: Option<crate::macos::gpu_fault::CapturedAbi>,
+    fault_detail: Option<String>,
     /// Resources the argument buffer references, declared with `useResource:`.
     resources: Vec<objc::Id>,
     /// `MTLTexture` handles this argument buffer binds as a vertex/fragment
@@ -15958,6 +15959,114 @@ fn fragment_stage_inputs_unmeasured(
     )
 }
 
+/// Summarize host-built binding data without reading guest payload or GPU-written
+/// indirect arguments. Report descriptor ranges even when they are absent from
+/// the encoder declaration: queue residency can also cover registered resources.
+fn argument_fault_detail(
+    stage: ShaderStage,
+    layout: &RootSignatureLayout,
+    root: &[u8],
+    heaps: &[Option<ObjcObject>; 2],
+    resources: &[(objc::Id, usize)],
+) -> String {
+    use std::fmt::Write as _;
+
+    const LIMIT: usize = 2048;
+    let read = |bytes: &[u8]| u64::from_le_bytes(bytes.try_into().expect("eight-byte field"));
+    let mut ranges = Vec::new();
+    let mut textures = std::collections::HashSet::new();
+    for &(resource, usage) in resources.iter().take(LIMIT) {
+        // SAFETY: resources are live objects declared by the prepared ABI.
+        unsafe {
+            if objc::msg_send_responds_to(resource, objc::sel(c"gpuAddress")) {
+                let base = buffer_gpu_address(resource);
+                let len = objc::msg_send_usize_0(resource, objc::sel(c"length")) as u64;
+                ranges.push((base, base.saturating_add(len), usage));
+            } else {
+                textures.insert(resource_gpu_id(resource));
+            }
+        }
+    }
+    let covers = |address: u64, size: u64| {
+        ranges.iter().find(|&&(base, end, _)| {
+            base <= address
+                && address < end
+                && address.checked_add(size).is_some_and(|last| last <= end)
+        })
+    };
+    let mut out = format!(
+        "stage={stage:?} declared={} sampled_buffer_ranges={} sampled_texture_ids={} roots=",
+        resources.len(),
+        ranges.len(),
+        textures.len(),
+    );
+    for parameter in layout
+        .parameters()
+        .iter()
+        .filter(|p| p.kind() != RootParameterKind::Constants)
+        .take(12)
+    {
+        let start = parameter.argument_offset();
+        if let Some(raw) = root.get(start..start.saturating_add(8)) {
+            let addr = read(raw);
+            let _ = write!(
+                out,
+                "{:?}:{}:{}=0x{addr:x}",
+                parameter.kind(),
+                parameter.space(),
+                parameter.register(),
+            );
+            if let Some(&(base, end, usage)) = covers(addr, 1) {
+                let _ = write!(out, "[0x{base:x}..0x{end:x};usage={usage}]");
+            }
+            out.push(',');
+        }
+    }
+    for (slot, heap) in heaps.iter().enumerate() {
+        let Some(heap) = heap else {
+            continue;
+        };
+        let raw = heap.as_raw();
+        // SAFETY: the retained heap is a live Metal buffer of immutable length.
+        let len = unsafe { objc::msg_send_usize_0(raw, objc::sel(c"length")) };
+        let _ = write!(out, " heap{slot}=0x{:x}@{len}", buffer_gpu_address(raw));
+        let bytes = len.min(LIMIT * TEXTURE_DESCRIPTOR_BYTES);
+        let Some(bytes) = copy_readable_bytes(raw, 0, bytes) else {
+            continue;
+        };
+        let mut populated = 0;
+        let mut unmatched = 0;
+        let mut head = String::new();
+        let mut missing = String::new();
+        for (index, entry) in bytes.chunks_exact(TEXTURE_DESCRIPTOR_BYTES).enumerate() {
+            let address = read(&entry[..8]);
+            let texture = read(&entry[8..16]);
+            let size = read(&entry[16..]);
+            if address == 0 && texture == 0 && size == 0 {
+                continue;
+            }
+            populated += 1;
+            if populated <= 4 {
+                let _ = write!(head, "{index}:0x{address:x}/0x{texture:x}/{size},");
+            }
+            let declared = if texture != 0 {
+                textures.contains(&texture)
+            } else {
+                covers(address, size).is_some()
+            };
+            if slot == 0 && !declared {
+                unmatched += 1;
+                if unmatched <= 6 {
+                    let _ = write!(missing, "{index}:0x{address:x}/0x{texture:x}/{size},");
+                }
+            }
+        }
+        let scanned = bytes.len() / TEXTURE_DESCRIPTOR_BYTES;
+        let _ = write!(out, ":scanned={scanned}:populated={populated}:unmatched={unmatched}:head={head}:missing={missing}");
+    }
+    out
+}
+
 fn flush_abi(
     transport: &DirectMetalTransport,
     state: &mut DeviceState,
@@ -15966,6 +16075,7 @@ fn flush_abi(
     manifests: &[(ShaderStage, crate::macos::bindings::BindingManifest)],
     signature: Option<&RootParameterMap>,
     pending: &mut AbiPending,
+    fault_detail: bool,
 ) -> Result<
     (
         Vec<PreparedArgumentBuffer>,
@@ -16913,6 +17023,13 @@ fn flush_abi(
             }
         });
         let buffer = new_argument_buffer(device, builder.bytes())?;
+        let fault_detail = fault_detail.then(|| {
+            format!(
+                "{} {}",
+                fault_buffer_detail("root", buffer.as_raw(), 0, layout.argument_buffer_index()),
+                argument_fault_detail(*stage, layout, builder.bytes(), &heaps, &resources),
+            )
+        });
         buffers.push(PreparedArgumentBuffer {
             stage: *stage,
             index: layout.argument_buffer_index(),
@@ -16921,6 +17038,7 @@ fn flush_abi(
             tables,
             title: title_owned,
             capture,
+            fault_detail,
             resources: resources
                 .into_iter()
                 .map(|(resource, _)| resource)
@@ -17493,6 +17611,7 @@ fn flush_render_abi(
         &abi.manifests,
         abi.root_parameters.as_ref(),
         pending,
+        record && crate::macos::gpu_fault::detail_pipeline(pipeline_id),
     )?;
     for buffer in buffers {
         ops.push(PreparedRenderOp::ArgumentBuffer(buffer));
@@ -17547,6 +17666,7 @@ fn flush_compute_abi(
         &abi.manifests,
         abi.root_parameters.as_ref(),
         pending,
+        false,
     )?;
     for buffer in buffers {
         ops.push(PreparedComputeOp::ArgumentBuffer(buffer));
@@ -26358,6 +26478,9 @@ fn encode_indirect_render_segment(
             }
             PreparedRenderOp::ArgumentBuffer(argument_buffer) => {
                 crate::macos::gpu_fault::note_abi(enc, argument_buffer.capture);
+                if let Some(detail) = &argument_buffer.fault_detail {
+                    crate::macos::gpu_fault::note_detail(enc, || detail.clone());
+                }
                 // A vertex-stage argument buffer at an index the pipeline
                 // installs as a dynamic vertex slot is the named collision
                 // class (the argument buffer would be fetched as vertices),
@@ -26776,7 +26899,13 @@ fn encode_indirect_render_segment(
                 threads_per_mesh_threadgroup,
                 bindings,
             } => {
+                crate::macos::gpu_fault::note_detail(enc, || {
+                    format!("mesh_direct groups={group_counts:?} object_threads={threads_per_object_threadgroup:?} mesh_threads={threads_per_mesh_threadgroup:?} explicit_bindings={}", bindings.len())
+                });
                 for (buffer, offset, slot) in bindings {
+                    crate::macos::gpu_fault::note_detail(enc, || {
+                        fault_buffer_detail("mesh_buffer", *buffer, *offset, *slot)
+                    });
                     // SAFETY: registry-held buffer, validated range.
                     unsafe { msg_send_set_mesh_buffer(enc, *buffer, *offset, *slot) };
                 }
@@ -26813,18 +26942,38 @@ fn encode_indirect_render_segment(
                 threads_per_object_threadgroup,
                 threads_per_mesh_threadgroup,
                 arguments,
-            } => indirect::encode_dispatch_mesh(
-                enc,
-                *threads_per_object_threadgroup,
-                *threads_per_mesh_threadgroup,
-                arguments,
-            )?,
+            } => {
+                crate::macos::gpu_fault::note_detail(enc, || {
+                    let range = fault_buffer_detail(
+                        "mesh_indirect",
+                        arguments.argument_buffer,
+                        arguments.argument_offset,
+                        indirect::DISPATCH_ARGUMENT_STRIDE as usize,
+                    );
+                    format!("{range} records={} object_threads={threads_per_object_threadgroup:?} mesh_threads={threads_per_mesh_threadgroup:?}", arguments.max_count)
+                });
+                indirect::encode_dispatch_mesh(
+                    enc,
+                    *threads_per_object_threadgroup,
+                    *threads_per_mesh_threadgroup,
+                    arguments,
+                )?
+            }
         }
     }
 
     // SAFETY: `enc` is a live render encoder awaiting its end.
     unsafe { objc::msg_send_void_0(enc, objc::sel(c"endEncoding")) };
     Ok(())
+}
+
+fn fault_buffer_detail(kind: &str, buffer: objc::Id, offset: usize, slot_or_stride: usize) -> String {
+    // SAFETY: prepared mesh ops own live registered buffers with immutable lengths.
+    let length = unsafe { objc::msg_send_usize_0(buffer, objc::sel(c"length")) };
+    format!(
+        "{kind}=0x{:x}@{length}+{offset} slot_or_stride={slot_or_stride}",
+        buffer_gpu_address(buffer),
+    )
 }
 
 /// Whether a draw binds no stream at all for the slots its layout reads.
