@@ -49,6 +49,7 @@ Every engineering cycle follows an evidence-driven loop:
 | Cycle 83 | `46e5a1dd` | Record-time versus execute-time descriptor audit (0 changed slots in 540 s); the text constant block's `+0x160` is an embedded view descriptor, not a projection; the shader-visible descriptor heap is the title's 128 KiB-page frame arena whose trailer reuse is gated by fence completion | `c83-late1` binary-identical, consent f1200, 2,007 presents, survived `+0x4e9b54a` for 540 s, `gpu_time slow=0`, but `gpu_fault_summary errors=14,187` (render pipeline 17501) | `0` | 0 refused | `0` | 71/71 validation steps; streaks unchanged (13); world gate open at 4 scene passes; neither Cycle 83 defect fixed |
 | Cycle 84 | `c590b2d6`, `c4c5f5ac`, `791b1cee`, `d21a5780`, `c30637f9` | Live daemon now forwards the title-memory map (the `MEMORY_SPACE` page table was never bound: `no_map 456,803 → 0`), contiguous title views coalesced before the 65,536-range cap (pages 107,120 → 310,496), opt-in GPU-write overlap watch with a separate placed-heap budget, mesh-stage `MEMORY_SPACE` GPU proof | `c84-final` binary-identical, consent f1200, 1,999 presents, survived 540 s, `gpu_time slow=0`, but `gpu_fault_summary errors=9,168` (`532abaa4a35ce207`, `dd5883c2b7346e64`); `c84-armed1/2` 0 GPU errors until `+0x4e9b54a` | `0` | 0 refused | `0` | 74/74 validation steps; 0 placed-heap GPU-write overlaps; world gate open at 4 scene passes |
 | Cycle 85 | `37c24bc0`, `1008b558` | Fence-retained `TitleMemory` share-buffer retirement + translated-binding fault capture; descriptor rebasing for share allocations above 4 GiB | `c85-armed1/2` crossed consent at f1800 (`2,084` / `2,056` presents), **`0` GPU faults**, `gpu_time max_ms=53 / 30 slow=0`, `0` refusals, `0` failed samples; both ended on `+0x4e9b54a` (`read 0xc`); `c85-armed3` (uncrossed) 15,738 presents, `host p99 = 0.758 ms`, `0` errors | `0` | 0 refused | `0` | `c85_title_memory_lifetime_gpu` PASS under `MTL_DEBUG_LAYER=1`; `victory-metal` 958 passed, `victory-gpu` 744 passed, all-targets clean; world gate open pending `+0x4e9b54a` |
+| Cycle 86 | `724257ea`, `e7b450bc` | Guard resolved and translated UAV binds against placed-heap trailer overlaps (`resolve_descriptor` + `guard_uav_range`), `u64` range-end overflow checks, and synthetic streak/overlap/UAV GPU proofs | `c86-final-retry` (`724257ea`, f1800): `2,072` presents, **`0` GPU faults**, `max_ms=15 slow=0`, ended on `+0x4e9b54a`; `c86-final-translated-uav` (`e7b450bc`, f1800): **clean 540 s survival** (`2,188` presents, `0` crashes, `0` refusals, `max_ms=66 slow=0`, `host p99=6.154 ms`), but `gpu_fault_summary errors=10,726` starting at `sub=4513` (`pass=6 render pipe=13104 shader=e52fc000212c4ac4`) | `0` | 0 refused | `0` | 16/16 `c86-continuation-validation.sh` steps PASS (`MTL_DEBUG_LAYER=1`); first live post-consent world lights observed on screen; world gate open pending `pipe=13104` page fault & UI streaks |
 
 ---
 
@@ -1558,3 +1559,31 @@ Evidence: `.swarm/logs/c84-{probe1,armed1,armed2,final}/`,
 2. **UI text streaks (`9518..9535`, `slot 3`, stride 16, `±32765` / `+32764` corners):** next UI target.
 
 Evidence: `.swarm/logs/c85-{armed1,armed2,armed3}/`, `.swarm/logs/c85-validation-*`.
+
+### Cycle 86 — Placed-Heap Trailer UAV Guards and First 540 s Post-Consent Survival with Live Fault Attribution
+
+**Hypothesis.** Shader UAV writes overlapping the placed-heap trailer region (via either root/table UAV binds or independently published translated descriptor entries) could corrupt the guest frame arena (`+0x4e9b54a`). Guarding resolved and translated UAV ranges before pinning—and covering `u64` guest/share end-offset overflow—tests whether UAV trailer overlap drives the crash and isolates the remaining post-consent GPU page fault.
+
+**Commits (`integrate/metal-arm64`).**
+- `724257ea` — **Guard resolved UAV binds against placed-heap trailers.** Refuses root and table UAV bindings whose resolved range overlaps a watched placed-heap trailer before pinning, while permitting boundary-exact non-overlapping binds.
+- `e7b450bc` — **Guard translated UAV binds and extend overlap/streak proofs.** Extends `resolve_descriptor` (`crates/victory-gpu/src/native_metal/bindings.rs`) to enforce `guard_uav_range("UAV.descriptor", ...)` on `DescriptorKind::Uav` before retaining share pins, verifies both guest and share range ends fit in `u64`, and adds targeted regression tests in `c84_gpu_write_overlap.rs`, `c74_buffer_index_gpu.rs`, and `c80_glyph_streaks_gpu.rs` (including an indexed dynamic-stride float-position test matching the UI streak census).
+
+**Live measurements (Apple M4 Max, `--profile diag`, 1280×720, 540 s window, fault recorder armed, framegraph `every:600`).**
+
+| boot | source | consent | presents | GPU errors | `slow` / max ms | failed samples | refused | host p50/p95/p99 (ms) | outcome |
+|---|---|---|---:|---:|---|---:|---:|---|---|
+| `c86-final-retry` | `724257ea` | f1800 | 2,072 | **0** | 0 / 15 | 0 | 0 | 0.004 / 1.050 / 2.584 | `+0x4e9b54a` (`exit 5`) |
+| `c86-final-translated-uav` | `e7b450bc` | f1800 | 2,188 | 10,726 | 0 / 66 | 0 | 0 | 0.005 / 3.550 / 6.154 | **clean 540 s timeout** (`0` crashes, `0` survivors) |
+
+**Validation.** `c86-continuation-validation.sh`: **16/16 passed, 0 failed** (`build-windows-guest`, `build-arm64-host`, `c74_buffer_index_gpu`, `c80_glyph_streaks_gpu`, `c37_pipeline6_gpu`, `c84_memory_space_mesh_gpu`, `c85_title_memory_lifetime_gpu`, `c84_gpu_write_overlap`, `test-metal-lib`, `test-shader`, `test-gpu-lib`, `test-hle-lib`, `test-host-bin`, `check-arm64-all-targets`, `check-windows-all-targets`, `diff-check`).
+
+**Key findings & negative results.**
+- `c86-final-translated-uav` survived the entire 540 s post-consent window with `0` guest crashes, `0` host refusals, `0` slow command buffers (`13,264` buffers, `max_ms = 66`), and `0` survivors. Visual inspection during Cycle 86 live testing also showed the first ~5 world light sources rendering on screen before the faulted pass.
+- However, `c86-final-translated-uav` still hit `MTLCommandBufferErrorDomain code=3` (`kIOGPUCommandBufferCallbackErrorPageFault`, `10,726` total errors, `2` signatures) starting at `sub=4513` in `pass=6 kind=render pipe=13104 shader=e52fc000212c4ac4` (Mesh+Fragment, `root2:3/3:heaps=bound,bound:required=0x3`). Notably, the same pipeline `13104` (`e52fc000212c4ac4`) **completed cleanly** in `pass=0`, `pass=3`, and `pass=4` of that very command buffer (and `pipe=13433` `dd5883c2b7346e64` completed in `pass=1, 2, 5`) before `pass=6` faulted, followed by `code=4 Ignored` at `sub=4604`.
+
+**Open gates.**
+0. **Strict world gate:** not met (540 s post-consent survival achieved, but `pipe=13104` `shader=e52fc000212c4ac4` page fault at `sub=4513` triggers `code=4` ignored submissions and blocks the full 20+ pass lit 3D world).
+1. **Post-consent GPU Page Fault (`sub=4513`, `pass=6`, `pipe=13104`, `shader=e52fc000212c4ac4`):** primary Cycle 87 target — determine why pass 6 faults when passes 0/3/4 with the same pipeline succeed in the same command buffer.
+2. **UI text streaks (`9518..9535`, `slot 3`, stride 16, `±32765` / `+32764` corners):** secondary Cycle 87 target (`streak_bands == 0`).
+
+Evidence: `.swarm/logs/c86-{final-retry,final-translated-uav}/`, `.swarm/logs/c86-continuation-*.log`.

@@ -6239,3 +6239,7 @@ conditions as a conjunction chain until a guard needs the diagram. In the
 guest, the cold boot now spends its whole window presenting a static loading
 screen, so the next question is what the title waits on after the pipelines are
 made — a streamer or fence wait, not translation.
+
+---
+
+> **Continued in [`docs/TFG-ENGINEERING-CHRONICLE.md`](TFG-ENGINEERING-CHRONICLE.md):** Cycles 60 onward (ARM64 shader-translation offload, Wave64 two-slot control flow, wire v3, `MEMORY_SPACE`, and post-consent 3D world bring-up) are documented in the TFG Engineering Chronicle.
