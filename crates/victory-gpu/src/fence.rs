@@ -133,6 +133,10 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
 /// may run now (`crate::hold`).
 extern "system" fn signal(this: This, value: u64) -> HRESULT {
     let hr = set(this, value);
+    #[cfg(any(windows, test, target_os = "macos"))]
+    if crate::backend::metal_selected() {
+        crate::native_metal::queue::pump_native_held_if_free();
+    }
     crate::queue::pump_held(crate::queue::Why::Fence);
     hr
 }

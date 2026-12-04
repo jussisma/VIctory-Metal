@@ -360,6 +360,138 @@ impl<S> Held<S> {
         }
         forced
     }
+
+    pub(crate) fn front_diagnostics(
+        &self,
+        read: &dyn Fn(u64, u8) -> Option<u64>,
+        fence: &dyn Fn(usize) -> u64,
+    ) -> Vec<String> {
+        self.queues
+            .iter()
+            .filter_map(|(q, items)| {
+                let (head, since, _) = items.front()?;
+                let age_ms = since.elapsed().as_millis();
+                let desc = match head {
+                    Item::Segment(_, waits) => {
+                        let wait_details: Vec<_> = waits
+                            .iter()
+                            .map(|w| {
+                                (
+                                    format!("{:#x}", w.address),
+                                    w.bytes,
+                                    w.comparison,
+                                    w.reference,
+                                    read(w.address, w.bytes),
+                                )
+                            })
+                            .collect();
+                        format!(
+                            "q={q:#x} len={} age_ms={age_ms} Segment(waits={wait_details:?})",
+                            items.len()
+                        )
+                    }
+                    Item::FenceWait(f, want) => format!(
+                        "q={q:#x} len={} age_ms={age_ms} FenceWait(fence={f:#x},want={want},obs={})",
+                        items.len(),
+                        fence(*f)
+                    ),
+                    Item::Signal(f, val) => format!(
+                        "q={q:#x} len={} age_ms={age_ms} Signal(fence={f:#x},val={val})",
+                        items.len()
+                    ),
+                };
+                Some(desc)
+            })
+            .collect()
+    }
+
+    pub(crate) fn force_fence_waits_older_than(
+        &mut self,
+        limit: Duration,
+        fence: &dyn Fn(usize) -> u64,
+    ) -> Vec<(usize, usize, u64, u64)> {
+        let mut forced = Vec::new();
+        for (q, items) in &mut self.queues {
+            if let Some((Item::FenceWait(f, want), since, _)) = items.front()
+                && since.elapsed() >= limit
+            {
+                let obs = fence(*f);
+                forced.push((*q, *f, *want, obs));
+                items.pop_front();
+            }
+        }
+        self.queues.retain(|(_, items)| !items.is_empty());
+        forced
+    }
+
+    pub(crate) fn pop_next_ready(
+        &mut self,
+        read: &dyn Fn(u64, u8) -> Option<u64>,
+        fence: &dyn Fn(usize) -> u64,
+        skip_queues: &[usize],
+    ) -> Option<ReadyWork<S>> {
+        let mut ready_work = None;
+        for (queue, items) in &mut self.queues {
+            if skip_queues.contains(queue) {
+                continue;
+            }
+            let mut piece = Vec::new();
+            loop {
+                match items.front_mut() {
+                    None => break,
+                    Some((Item::Segment(_, waits), _, fresh)) => {
+                        let mut ok = true;
+                        for wait in waits.iter() {
+                            if wait.holds(read) == Some(false) {
+                                ok = false;
+                            }
+                        }
+                        if !ok {
+                            *fresh = false;
+                            break;
+                        }
+                        if let Some((Item::Segment(s, _), ..)) = items.pop_front() {
+                            piece.push(s);
+                        }
+                    }
+                    Some((Item::Signal(..), ..)) => {
+                        if !piece.is_empty() {
+                            break;
+                        }
+                        if let Some((Item::Signal(f, v), ..)) = items.pop_front() {
+                            ready_work = Some(ReadyWork::Signal(*queue, f, v));
+                        }
+                        break;
+                    }
+                    Some((Item::FenceWait(f, want), _, fresh)) => {
+                        if !piece.is_empty() {
+                            break;
+                        }
+                        if fence(*f) >= *want {
+                            items.pop_front();
+                        } else {
+                            *fresh = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            if ready_work.is_some() {
+                break;
+            }
+            if !piece.is_empty() {
+                ready_work = Some(ReadyWork::Segments(*queue, piece));
+                break;
+            }
+        }
+        self.queues.retain(|(_, items)| !items.is_empty());
+        ready_work
+    }
+}
+
+pub(crate) enum ReadyWork<S> {
+    Segments(usize, Vec<S>),
+    Signal(usize, usize, u64),
 }
 
 #[cfg(test)]

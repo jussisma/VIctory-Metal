@@ -122,7 +122,7 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         // The native path carries the lists' finished Wire v3 submissions to
         // the host over the native queue. Host D3D12 work is never enqueued
         // here, and there is no fallback to it (ADR-010).
-        crate::native_metal::queue::execute_native(count, lists);
+        crate::native_metal::queue::execute_native(this as usize, count, lists);
         return;
     }
     #[cfg(windows)]
@@ -393,7 +393,7 @@ extern "system" fn signal(this: This, fence: This, value: u64) -> HRESULT {
     if crate::backend::metal_selected() {
         // The value moves when the host has completed the submission it
         // follows: one atomic load of the shared page, no D3D12 fence.
-        crate::native_metal::queue::signal_native(fence, value);
+        crate::native_metal::queue::signal_native_on_queue(this as usize, fence, value);
         return S_OK;
     }
     #[cfg(windows)]
@@ -432,7 +432,7 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
         // blocking here until the shared page proves the waited value. Before
         // this, the wait was a no-op on the native path and the following
         // work could read (and the title recycle) memory the GPU still owned.
-        if !crate::native_metal::queue::wait_native(fence, value) {
+        if !crate::native_metal::queue::wait_native_on_queue(this as usize, fence, value) {
             tracing::warn!(
                 value,
                 observed = crate::fence::value(fence),
@@ -892,6 +892,7 @@ extern "system" fn copy_page_mappings(
         // submission this queue has already handed to the host: the release
         // record block this reaches lives in a placed heap whose pages these
         // copies remap.
+        crate::native_metal::queue::pump_native_held_if_free();
         crate::native_metal::queue::wait_for_last_submission();
     }
     #[cfg(windows)]

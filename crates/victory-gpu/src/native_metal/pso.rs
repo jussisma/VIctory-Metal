@@ -736,7 +736,7 @@ const MAX_PS_TRANSLATION_STATS_JSON_BYTES: usize = 2048;
 /// selection (where the console payload is in hand) and registration (where the
 /// pipeline id is known).
 #[cfg(any(windows, test))]
-const MAX_STAGE_TRANSLATION_MEMO: usize = 64;
+const MAX_STAGE_TRANSLATION_MEMO: usize = 1024;
 
 /// One graphics pipeline's vertex translation summary, in the per-pipeline
 /// shape the census already uses for clip-position provenance: the host
@@ -1336,12 +1336,41 @@ static STAGE_TRANSLATION_MEMO: Mutex<Vec<([u8; 32], StageTranslation)>> = Mutex:
 /// Records the facts of the console payload `selected` was chosen from.
 #[cfg(any(windows, test))]
 fn remember_translation(selected: &[u8], console: &[u8], stage: PipelineStage) {
+    if !matches!(stage, PipelineStage::Vertex | PipelineStage::Pixel) {
+        return;
+    }
+    if let Some(facts) = crate::pipeline::census::translation_of(selected) {
+        let stage_matches = match stage {
+            PipelineStage::Vertex => facts.stage == "vs",
+            PipelineStage::Pixel => facts.stage == "ps",
+            _ => false,
+        };
+        if stage_matches {
+            return;
+        }
+    }
+    let key = *blake3::hash(selected).as_bytes();
+    {
+        let memo = STAGE_TRANSLATION_MEMO
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let already = memo.iter().any(|(known, entry)| {
+            *known == key
+                && matches!(
+                    (entry, stage),
+                    (StageTranslation::Vertex(_), PipelineStage::Vertex)
+                        | (StageTranslation::Pixel(_), PipelineStage::Pixel)
+                )
+        });
+        if already {
+            return;
+        }
+    }
     let translation = match stage {
         PipelineStage::Vertex => StageTranslation::Vertex(VsTranslationOutcome::of(console)),
         PipelineStage::Pixel => StageTranslation::Pixel(PsTranslationOutcome::of(console)),
         _ => return,
     };
-    let key = *blake3::hash(selected).as_bytes();
     let mut memo = STAGE_TRANSLATION_MEMO
         .lock()
         .unwrap_or_else(|error| error.into_inner());
@@ -3785,6 +3814,34 @@ pub fn select_stage_program(
     raw: &[u8],
     translated: Option<&[u8]>,
 ) -> Result<StageProgram, PipelineError> {
+    select_stage_program_inner(stage, raw, translated, None)
+}
+
+/// [`select_stage_program`] reusing an already-decoded [`HostShader`]
+/// so stage selection does not re-probe the host shader cache for user-data
+/// declarations.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn select_stage_program_with_translated(
+    stage: PipelineStage,
+    raw: &[u8],
+    lowered: Option<&victory_shader::emit::HostShader>,
+) -> Result<StageProgram, PipelineError> {
+    let translated = lowered.map(|host| host.dxil.as_slice());
+    let precomputed = lowered.map(|host| {
+        (
+            constants_layout_from_user_data(&host.user_data),
+            host.user_data_dwords(),
+        )
+    });
+    select_stage_program_inner(stage, raw, translated, precomputed)
+}
+
+fn select_stage_program_inner(
+    stage: PipelineStage,
+    raw: &[u8],
+    translated: Option<&[u8]>,
+    precomputed_emitted: Option<(Vec<ConstantsSlot>, u32)>,
+) -> Result<StageProgram, PipelineError> {
     let helper_class = victory_shader::xbox_helpers::needs_console_isa(raw);
     let prefer_translation =
         helper_class && translated.is_some_and(|bytes| carries_usable_dxil(bytes));
@@ -3824,7 +3881,8 @@ pub fn select_stage_program(
     // table. The emitted artifact's `HostShader` records the ranges it actually
     // reads, including a title slot the console table omits (the `p6` shape),
     // so it fills the gaps and the block size is carried beside the layout.
-    let (emitted, emitted_dwords) = emitted_declaration(raw);
+    let (emitted, emitted_dwords) =
+        precomputed_emitted.unwrap_or_else(|| emitted_declaration(raw));
     remember_stage_constants(
         &program,
         merge_constants_layout(console_constants_layout(raw), emitted),
@@ -9762,5 +9820,25 @@ mod tests {
             embed_translated_root_signature(&container, &[]).expect("no witness"),
             container
         );
+    }
+
+    #[test]
+    fn c92_remember_translation_skips_when_emitted_cached() {
+        let selected = b"c92-selected-ps-dxil-unique";
+        remember_translation(selected, &fragment_payload(), PipelineStage::Pixel);
+        let first = remembered_translation(selected, PipelineStage::Pixel)
+            .expect("first translation remembered");
+        let first_ok = match &first {
+            StageTranslation::Pixel(outcome) => outcome.stats.is_some(),
+            StageTranslation::Vertex(_) => false,
+        };
+        assert!(first_ok, "expected valid cached pixel stats: {first:?}");
+
+        // Second call with bogus console bytes must keep the cached memoized
+        // entry instead of re-parsing the console shader payload.
+        remember_translation(selected, b"not-a-shader-container", PipelineStage::Pixel);
+        let second = remembered_translation(selected, PipelineStage::Pixel)
+            .expect("memoized entry remains");
+        assert_eq!(second, first);
     }
 }

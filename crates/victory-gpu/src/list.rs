@@ -1631,6 +1631,25 @@ pub(crate) fn take_submissions(
         .unwrap_or_default()
 }
 
+/// Ordered native segments (submissions, wait conditions, and bottom-of-pipe
+/// writes) of a list finished by `Close`, for the native queue FIFO.
+#[cfg(any(windows, test))]
+#[allow(dead_code)]
+pub(crate) fn take_native_segments(
+    this: This,
+) -> Vec<crate::native_metal::producer::NativeSegment> {
+    if this.is_null() {
+        return Vec::new();
+    }
+    // SAFETY: the title passes one of our lists.
+    let list = unsafe { &*this.cast::<List>() };
+    let mut metal = list.metal.lock().unwrap_or_else(|e| e.into_inner());
+    metal
+        .as_mut()
+        .map(|metal| metal.take_segments())
+        .unwrap_or_default()
+}
+
 /// Calls the native producer refused on this list so far.
 ///
 /// A refused list submits nothing: `Close` returns the first refusal's
@@ -4274,6 +4293,11 @@ pub(crate) extern "system" fn wait64(this: This, address: u64, comparison: u32, 
 
 fn wait(this: This, wait: crate::hold::ValueWait) {
     #[cfg(windows)]
+    if crate::backend::metal_selected() {
+        defer_native_wait(this, wait);
+        return;
+    }
+    #[cfg(windows)]
     {
         let Some(current) = host_list(this) else { return };
         if !current.is_empty() {
@@ -4289,7 +4313,30 @@ fn wait(this: This, wait: crate::hold::ValueWait) {
         current.defer_wait(wait);
     }
     #[cfg(not(windows))]
-    let _ = (this, wait);
+    {
+        let _ = (this, wait);
+    }
+}
+
+#[cfg(any(windows, test))]
+#[allow(dead_code)]
+pub(crate) fn defer_native_wait(this: This, wait: crate::hold::ValueWait) {
+    if this.is_null() {
+        return;
+    }
+    // SAFETY: the title passes one of our lists.
+    let list = unsafe { &*this.cast::<List>() };
+    let mut metal = list.metal.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(metal) = metal.as_mut() else {
+        return;
+    };
+    match metal.defer_wait(wait) {
+        Ok(true) => {
+            CUTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        Ok(false) => {}
+        Err(error) => metal.note_error(error),
+    }
 }
 
 /// Moves a title list's recording on to its next host list (made, or one
@@ -8438,13 +8485,11 @@ fn stage_native_write(this: This, address: u64, what: Written, bytes: usize) -> 
     }
     // SAFETY: the title passes one of our lists.
     let list = unsafe { &*this.cast::<List>() };
-    let metal = list.metal.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(metal) = metal.as_ref() else {
+    let mut metal = list.metal.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(metal) = metal.as_mut() else {
         return false;
     };
-    let list_id = metal.producer().identity().list_id;
-    drop(metal);
-    crate::native_metal::queue::defer_native_write(list_id, address, what, bytes)
+    metal.defer_write(address, what, bytes)
 }
 
 /// The list methods by their slot in older titles' lists (the 2020-era

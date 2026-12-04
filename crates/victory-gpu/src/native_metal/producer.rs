@@ -6105,6 +6105,46 @@ impl MetalProducer {
 
     // ------------------------------------------------------------- flush
 
+    /// Seals everything recorded so far into an ordered segment ahead of a
+    /// mid-list queue wait, keeping list-wide pipeline, pass-target, heap and
+    /// root-argument state for any commands that follow the wait.
+    pub(crate) fn cut_segment(&mut self) -> Result<Vec<SubmissionV3>, ProducerError> {
+        self.close_pass_split()?;
+        self.materialize_latent_clear()?;
+        self.flush_pending_clears()?;
+        if !self.commands.is_empty() {
+            let identity = self.identity_for_part(self.part)?;
+            let next = self
+                .part
+                .checked_add(1)
+                .ok_or(ProducerError::ListIdentitySpaceExhausted)?;
+            let commands = std::mem::take(&mut self.commands);
+            self.finished.push(SubmissionV3 {
+                sequence: UNASSIGNED_SEQUENCE,
+                list: Some(identity),
+                commands,
+            });
+            self.part = next;
+        }
+        self.emitted_compute_pipeline = None;
+        self.emitted_mesh_pipeline = None;
+        self.emitted_descriptor_heaps = None;
+        self.dirty = GraphicsDirty::all(&self.graphics);
+        Ok(std::mem::take(&mut self.finished))
+    }
+
+    pub(crate) fn finished_empty(&self) -> bool {
+        self.finished.is_empty()
+    }
+
+    pub(crate) fn pending_clears_empty(&self) -> bool {
+        self.pending_clears.is_empty()
+    }
+
+    pub(crate) const fn pass_open(&self) -> bool {
+        self.pass_open
+    }
+
     /// Finalizes the recording (closing the pass and encoding owed clears) and
     /// returns **every** submission it produced, in order.
     ///
@@ -6500,6 +6540,14 @@ impl MetalProducer {
         // A clear that no attachment consumed must execute before this pass's
         // work, never after it. This is self-reserving and may split.
         self.flush_pending_clears()?;
+        // Ensure active descriptor heaps are re-emitted at the start of a new
+        // segment (e.g., after `cut_segment` at a mid-list wait).
+        if self.emitted_descriptor_heaps != self.descriptor_heaps
+            && let Some(heaps) = self.descriptor_heaps
+        {
+            self.emit(CommandV3::SetDescriptorHeaps(heaps))?;
+            self.emitted_descriptor_heaps = Some(heaps);
+        }
         // Reserve the BeginRenderPass plus the slot the matching EndRenderPass
         // will need, so a pass always has room to close.
         self.make_room(2)?;
@@ -6737,9 +6785,19 @@ impl MetalProducer {
         // Build the whole preamble before reserving: a fallible build must not
         // leave a half-emitted state behind.
         let state = self.compute_state_commands()?;
-        // Room for the state, the pipeline (restated after a split), and the
-        // dispatch command the caller pushes next.
-        self.make_room(state.len().saturating_add(2))?;
+        let pending_heaps = if self.emitted_descriptor_heaps != self.descriptor_heaps {
+            self.descriptor_heaps
+        } else {
+            None
+        };
+        let extra_heaps = usize::from(pending_heaps.is_some());
+        // Room for the state, optional heaps (restated after a segment cut),
+        // the pipeline (restated after a split), and the dispatch command.
+        self.make_room(state.len().saturating_add(2 + extra_heaps))?;
+        if let Some(heaps) = pending_heaps {
+            self.commands.push(CommandV3::SetDescriptorHeaps(heaps));
+            self.emitted_descriptor_heaps = Some(heaps);
+        }
         if self.emitted_compute_pipeline != Some(pipeline_id) {
             self.commands
                 .push(CommandV3::SetComputePipeline(PipelineRef { pipeline_id }));
@@ -7044,6 +7102,19 @@ pub struct RecordedSubmission {
     pub root_arguments: Vec<RootArgument>,
 }
 
+/// One ordered native segment produced by a command list (separated by any
+/// `Wait32/64BitValueX` cuts), carrying its wire submissions, its entry memory
+/// waits, and the bottom-of-pipe writes recorded before the cut/close.
+#[derive(Debug)]
+pub struct NativeSegment {
+    /// Non-empty Wire v3 submissions of this segment, in recorded order.
+    pub submissions: Vec<RecordedSubmission>,
+    /// Guest-memory value waits that must hold before this segment runs.
+    pub(crate) waits: Vec<crate::hold::ValueWait>,
+    /// Bottom-of-pipe writes that take effect after this segment completes.
+    pub(crate) writes: Vec<crate::native_metal::queue::BottomOfPipeWrite>,
+}
+
 /// One recorded list on the native path: its producer and the submissions
 /// waiting for the bridge.
 ///
@@ -7100,7 +7171,9 @@ pub struct MetalList {
     list_id: u64,
     generation: u32,
     producer: MetalProducer,
-    pending: Vec<RecordedSubmission>,
+    pending_segments: Vec<NativeSegment>,
+    current_waits: Vec<crate::hold::ValueWait>,
+    current_writes: Vec<crate::native_metal::queue::BottomOfPipeWrite>,
     failed: Option<ProducerError>,
     failures: u64,
     /// Commands dropped since the list was created (cumulative, like
@@ -7129,7 +7202,9 @@ impl MetalList {
             list_id,
             generation: 1,
             producer: MetalProducer::new(list_id, 1)?,
-            pending: Vec::new(),
+            pending_segments: Vec::new(),
+            current_waits: Vec::new(),
+            current_writes: Vec::new(),
             failed: None,
             failures: 0,
             dropped: 0,
@@ -7237,6 +7312,81 @@ impl MetalList {
         }
     }
 
+    /// Records `wait` on the active segment, sealing anything already recorded
+    /// into its own earlier segment so mid-list waits preserve execution order.
+    /// Returns `true` when an earlier non-empty segment was sealed.
+    pub(crate) fn defer_wait(
+        &mut self,
+        wait: crate::hold::ValueWait,
+    ) -> Result<bool, ProducerError> {
+        let has_work = !self.producer.commands().is_empty()
+            || !self.producer.finished_empty()
+            || !self.producer.pending_clears_empty()
+            || self.producer.pass_open()
+            || !self.current_writes.is_empty();
+        let cut = if has_work {
+            let submissions = self.producer.cut_segment()?;
+            let plan = self.producer.plan_for_submission();
+            self.push_segment(submissions, plan);
+            true
+        } else {
+            false
+        };
+        self.current_waits.push(wait);
+        Ok(cut)
+    }
+
+    /// Stages a bottom-of-pipe write on the active segment so even a write-only
+    /// command list executes its writebacks behind completion.
+    pub(crate) fn defer_write(
+        &mut self,
+        address: u64,
+        what: crate::queue::Written,
+        bytes: usize,
+    ) -> bool {
+        if self.list_id == 0 || address == 0 || (bytes != 4 && bytes != 8) {
+            return false;
+        }
+        self.current_writes
+            .push(crate::native_metal::queue::BottomOfPipeWrite {
+                address,
+                what,
+                bytes,
+            });
+        true
+    }
+
+    fn push_segment(&mut self, submissions: Vec<SubmissionV3>, root_arguments: Vec<RootArgument>) -> usize {
+        let waits = std::mem::take(&mut self.current_waits);
+        let writes = std::mem::take(&mut self.current_writes);
+        let mut non_empty = Vec::new();
+        let mut submitted = 0usize;
+        for submission in submissions {
+            let count = submission.commands.len();
+            if count == 0 {
+                // An empty stream is not a frame: it holds no sequence.
+                continue;
+            }
+            debug_assert_eq!(
+                submission.sequence, UNASSIGNED_SEQUENCE,
+                "a list closes a submission before the transport assigns its sequence"
+            );
+            submitted += count;
+            non_empty.push(RecordedSubmission {
+                submission,
+                root_arguments: root_arguments.clone(),
+            });
+        }
+        if !non_empty.is_empty() || !waits.is_empty() || !writes.is_empty() {
+            self.pending_segments.push(NativeSegment {
+                submissions: non_empty,
+                waits,
+                writes,
+            });
+        }
+        submitted
+    }
+
     /// `Close`: flushes the commands that survived into the pending batch.
     ///
     /// A refused call appended no command, so it is dropped on its own and the
@@ -7248,8 +7398,9 @@ impl MetalList {
     /// per-close log line below. No command is invented and nothing is skipped
     /// silently.
     ///
-    /// An empty stream is not kept: it carries no commands and holds no
-    /// sequence, so dropping it cannot open a hole in the host's ledger.
+    /// An empty stream without waits or bottom-of-pipe writes is not kept: it
+    /// carries no work and holds no sequence, so dropping it cannot open a hole
+    /// in the host's ledger.
     ///
     /// A list longer than the wire bound is streamed into several submissions
     /// (see [`MetalProducer::split_submission`]); every one is kept, in order,
@@ -7269,6 +7420,8 @@ impl MetalList {
                 command_drop_census::note(&error, lost);
                 self.dropped += lost;
                 self.dropped_kinds[command_drop_census::class(&error)] += lost;
+                self.current_waits.clear();
+                self.current_writes.clear();
                 self.producer.abandon();
                 return Err(refusal.unwrap_or(error));
             }
@@ -7278,23 +7431,7 @@ impl MetalList {
         // the bridge, not here. Every continuation re-states the same list-wide
         // root bindings, so the plan is the same for all of them.
         let root_arguments = self.producer.plan_for_submission();
-        let mut submitted = 0usize;
-        for submission in submissions {
-            let count = submission.commands.len();
-            if count == 0 {
-                // An empty stream is not a frame: it holds no sequence.
-                continue;
-            }
-            debug_assert_eq!(
-                submission.sequence, UNASSIGNED_SEQUENCE,
-                "a list closes a submission before the transport assigns its sequence"
-            );
-            submitted += count;
-            self.pending.push(RecordedSubmission {
-                submission,
-                root_arguments: root_arguments.clone(),
-            });
-        }
+        let submitted = self.push_segment(submissions, root_arguments);
         if self.dropped != 0 && self.dropped.is_power_of_two() {
             tracing::warn!(
                 commands_dropped = self.dropped,
@@ -7326,19 +7463,22 @@ impl MetalList {
     /// the carry ends at the next explicit compute bind or
     /// `SetPipelineState(NULL)`.
     pub fn reset(&mut self) -> Result<(), ProducerError> {
-        if !self.pending.is_empty() {
+        if !self.pending_segments.is_empty() {
             tracing::debug!(
-                count = self.pending.len(),
-                "native submissions dropped by a list reset before the bridge took them"
+                count = self.pending_segments.len(),
+                "native segments dropped by a list reset before the bridge took them"
             );
             debug_assert!(
-                self.pending
+                self.pending_segments
                     .iter()
+                    .flat_map(|segment| &segment.submissions)
                     .all(|recorded| recorded.submission.sequence == UNASSIGNED_SEQUENCE),
                 "a pending submission is dropped before the transport assigned it a sequence"
             );
         }
-        self.pending.clear();
+        self.pending_segments.clear();
+        self.current_waits.clear();
+        self.current_writes.clear();
         self.failed = None;
         self.last_table_binds = [std::collections::BTreeMap::new(), std::collections::BTreeMap::new()];
         let generation = self.generation.wrapping_add(1).max(1);
@@ -7349,13 +7489,18 @@ impl MetalList {
         Ok(())
     }
 
+    /// Ordered segments finished by `Close` and not yet taken by the queue.
+    pub fn take_segments(&mut self) -> Vec<NativeSegment> {
+        std::mem::take(&mut self.pending_segments)
+    }
+
     /// Submissions finished by `Close` and not yet taken by the bridge.
     ///
     /// The root-argument plans are left behind: a caller that only needs the
     /// frames uses this, one that carries the plan uses
     /// [`take_with_root_arguments`](Self::take_with_root_arguments).
     pub fn take(&mut self) -> Vec<SubmissionV3> {
-        std::mem::take(&mut self.pending)
+        self.take_with_root_arguments()
             .into_iter()
             .map(|recorded| recorded.submission)
             .collect()
@@ -7364,7 +7509,10 @@ impl MetalList {
     /// Submissions finished by `Close` with the root-argument plan each one
     /// recorded, for the transport that carries it.
     pub fn take_with_root_arguments(&mut self) -> Vec<RecordedSubmission> {
-        std::mem::take(&mut self.pending)
+        std::mem::take(&mut self.pending_segments)
+            .into_iter()
+            .flat_map(|segment| segment.submissions)
+            .collect()
     }
 
     /// The list's current producer generation.

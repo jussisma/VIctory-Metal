@@ -295,7 +295,7 @@ pub(crate) mod census {
     /// Most translated stages whose facts are remembered: one per distinct DXIL
     /// artifact, a pipeline's stages included. Past it the oldest is dropped, so the
     /// ledger is bounded and a miss is a missing row, never a wrong one.
-    const MAX_REMEMBERED_TRANSLATIONS: usize = 64;
+    const MAX_REMEMBERED_TRANSLATIONS: usize = 1024;
 
     /// The remembered [`StageTranslation`]s, by the BLAKE3 of the artifact's DXIL.
     static TRANSLATIONS: Mutex<Vec<([u8; 32], StageTranslation)>> = Mutex::new(Vec::new());
@@ -1112,7 +1112,11 @@ fn native_stages(
         };
         let lowered = translated.and_then(|shader| shader.translated());
         let dxil = lowered.map(|t| t.host.dxil.as_slice());
-        let program = match pso::select_stage_program(stage, &raw, dxil) {
+        let program = match pso::select_stage_program_with_translated(
+            stage,
+            &raw,
+            lowered.map(|t| &t.host),
+        ) {
             Ok(program) => program,
             // A console container carries no real DXIL module (its bitcode is a
             // stub) and the local lowering of it refused: the selection's

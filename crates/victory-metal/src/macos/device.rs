@@ -54,6 +54,222 @@ use crate::wire_v3::{
 const V3_EXECUTED_LIST_CAPACITY: usize = 256;
 
 const APPLE_SILICON_NOCOPY_PAGE_SIZE: usize = 16 * 1024;
+const TRAILER_AUDIT_OFFSET: usize = 0xffe8;
+const TRAILER_AUDIT_STRIDE: usize = 0x1_0000;
+const TRAILER_AUDIT_MIN_BUFFER_LEN: usize = 0x10_0000;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TrailerSlotSnapshot {
+    buffer_id: u64,
+    buffer_len: usize,
+    offset: usize,
+    before: [u8; 24],
+}
+
+fn host_trailer_audit_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        matches!(
+            std::env::var("VICTORY_METAL_HOST_TRAILER_AUDIT").ok().as_deref(),
+            Some("1") | Some("true") | Some("TRUE") | Some("yes")
+        )
+    })
+}
+
+fn looks_like_live_trailer_node(bytes: &[u8; 24]) -> bool {
+    let w0 = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
+    let w1 = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
+    let w2 = u64::from_le_bytes(bytes[16..24].try_into().unwrap());
+    if w0 == 0 && w1 == 0 && w2 == 0 {
+        return false;
+    }
+    if (w0 >> 47) != 0 || (w1 >> 47) != 0 || (w2 >> 47) != 0 {
+        return false;
+    }
+    let is_guest_va = |w: u64| (0x1_0000..=0x7fff_ffff_ffff).contains(&w);
+    is_guest_va(w0) || is_guest_va(w1)
+}
+
+fn trailer_contains_fp16_7e00(bytes: &[u8; 24]) -> bool {
+    bytes
+        .chunks_exact(2)
+        .any(|chunk| u16::from_le_bytes([chunk[0], chunk[1]]) == 0x7e00)
+}
+
+fn is_trailer_overwrite_corrupt(before: &[u8; 24], after: &[u8; 24]) -> bool {
+    before != after
+        && looks_like_live_trailer_node(before)
+        && !after.iter().all(|&b| b == 0)
+        && (trailer_contains_fp16_7e00(after) || !looks_like_live_trailer_node(after))
+}
+
+fn format_hex24(bytes: &[u8; 24]) -> String {
+    let mut out = String::with_capacity(48);
+    for &byte in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+fn trailer_audit_command_summary(commands: &[CommandV3]) -> String {
+    let mut pipelines = Vec::new();
+    let mut draws = 0usize;
+    let mut dispatches = 0usize;
+    let mut copies = 0usize;
+    for command in commands {
+        match command {
+            CommandV3::SetPipeline(pipeline) => {
+                if pipelines.len() < 8 && !pipelines.contains(&pipeline.pipeline_id) {
+                    pipelines.push(pipeline.pipeline_id);
+                }
+            }
+            CommandV3::SetComputePipeline(pipeline)
+            | CommandV3::SetGraphicsPipeline(pipeline)
+            | CommandV3::SetMeshPipeline(pipeline) => {
+                if pipelines.len() < 8 && !pipelines.contains(&pipeline.pipeline_id) {
+                    pipelines.push(pipeline.pipeline_id);
+                }
+            }
+            CommandV3::Draw(_)
+            | CommandV3::DrawIndexed(_)
+            | CommandV3::DrawInstanced(_)
+            | CommandV3::DrawIndexedInstanced(_)
+            | CommandV3::ExecuteIndirectDraw(_)
+            | CommandV3::ExecuteIndirectDrawIndexed(_)
+            | CommandV3::DispatchMesh(_)
+            | CommandV3::ExecuteIndirectDispatchMesh(_) => draws += 1,
+            CommandV3::Dispatch1d(_)
+            | CommandV3::Dispatch3d(_)
+            | CommandV3::ExecuteIndirectDispatch(_) => dispatches += 1,
+            CommandV3::CopyBuffer(_) | CommandV3::CopyTexture(_) => copies += 1,
+            _ => {}
+        }
+    }
+    format!(
+        "cmds={} draws={} dispatches={} copies={} pipelines={:?}",
+        commands.len(),
+        draws,
+        dispatches,
+        copies,
+        pipelines
+    )
+}
+
+fn snapshot_live_trailers(buffers: &HashMap<u64, RegisteredBuffer>) -> Vec<TrailerSlotSnapshot> {
+    let mut snapshots = Vec::new();
+    for (&buffer_id, registered) in buffers {
+        if registered.len < TRAILER_AUDIT_MIN_BUFFER_LEN {
+            continue;
+        }
+        let raw = registered.buffer.as_raw();
+        if raw.is_null() {
+            continue;
+        }
+        let metal_len = unsafe { objc::msg_send_usize_0(raw, objc::sel(c"length")) };
+        let len = registered.len.min(metal_len);
+        let contents = unsafe { objc::msg_send_ptr_0(raw, objc::sel(c"contents")) };
+        if contents.is_null() {
+            continue;
+        }
+        let mut offset = TRAILER_AUDIT_OFFSET;
+        while offset.saturating_add(24) <= len {
+            let mut before = [0u8; 24];
+            // SAFETY: `contents` covers `len` CPU-visible shared bytes for `raw`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    contents.cast::<u8>().add(offset),
+                    before.as_mut_ptr(),
+                    24,
+                );
+            }
+            if looks_like_live_trailer_node(&before) {
+                snapshots.push(TrailerSlotSnapshot {
+                    buffer_id,
+                    buffer_len: len,
+                    offset,
+                    before,
+                });
+            }
+            offset = match offset.checked_add(TRAILER_AUDIT_STRIDE) {
+                Some(next) => next,
+                None => break,
+            };
+        }
+    }
+    snapshots
+}
+
+fn audit_live_trailers_after_commit(
+    buffers: &HashMap<u64, RegisteredBuffer>,
+    snapshots: &[TrailerSlotSnapshot],
+    sequence: u32,
+    list_key: Option<(u64, u32)>,
+    site: (&'static str, usize),
+    summary: &str,
+) {
+    let mut logged = 0usize;
+    for snap in snapshots {
+        let Some(registered) = buffers.get(&snap.buffer_id) else {
+            continue;
+        };
+        let raw = registered.buffer.as_raw();
+        if raw.is_null() {
+            continue;
+        }
+        let metal_len = unsafe { objc::msg_send_usize_0(raw, objc::sel(c"length")) };
+        let len = registered.len.min(metal_len);
+        if snap.offset.saturating_add(24) > len {
+            continue;
+        }
+        let contents = unsafe { objc::msg_send_ptr_0(raw, objc::sel(c"contents")) };
+        if contents.is_null() {
+            continue;
+        }
+        let mut after = [0u8; 24];
+        // SAFETY: `contents` covers `len` bytes and waitUntilCompleted has returned.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                contents.cast::<u8>().add(snap.offset),
+                after.as_mut_ptr(),
+                24,
+            );
+        }
+        if is_trailer_overwrite_corrupt(&snap.before, &after) {
+            let before_hex = format_hex24(&snap.before);
+            let after_hex = format_hex24(&after);
+            eprintln!(
+                "host_trailer_corrupt sequence={} list={:?} site={}:{} buffer_id={} buffer_len={} offset={:#x} before={} after={} {}",
+                sequence,
+                list_key,
+                site.0,
+                site.1,
+                snap.buffer_id,
+                snap.buffer_len,
+                snap.offset,
+                before_hex,
+                after_hex,
+                summary
+            );
+            tracing::error!(
+                sequence,
+                ?list_key,
+                site = %format_args!("{}:{}", site.0, site.1),
+                buffer_id = snap.buffer_id,
+                buffer_len = snap.buffer_len,
+                offset = snap.offset,
+                %before_hex,
+                %after_hex,
+                %summary,
+                "host_trailer_corrupt"
+            );
+            logged += 1;
+            if logged >= 8 {
+                break;
+            }
+        }
+    }
+}
 /// Hard bound on cached pass-target snapshot scratch textures.
 ///
 /// A 4K boot samples its own attachments every frame; without a bound the
@@ -24305,6 +24521,13 @@ impl DirectMetalTransport {
             order
         };
 
+        let trailer_audit = host_trailer_audit_enabled();
+        let trailer_snapshots = if trailer_audit {
+            let state = self.lock_state()?;
+            snapshot_live_trailers(&state.buffers)
+        } else {
+            Vec::new()
+        };
         let prepared =
             match self.prepare_v3_locked(submission, allocations, root_plan, &plan, &mut claim)? {
                 V3Outcome::Reply(reply, stats) => return Ok((reply, stats)),
@@ -24322,11 +24545,23 @@ impl DirectMetalTransport {
                 prepared.encoded,
                 submission.sequence,
                 prepared.site,
-                prepared.trace_wait,
+                prepared.trace_wait || trailer_audit,
                 prepared.visibility,
                 prepared.rect_list_rewrites,
             )?
         };
+        if trailer_audit && !trailer_snapshots.is_empty() {
+            let summary = trailer_audit_command_summary(&submission.commands);
+            let state = self.lock_state()?;
+            audit_live_trailers_after_commit(
+                &state.buffers,
+                &trailer_snapshots,
+                submission.sequence,
+                list_key,
+                prepared.site,
+                &summary,
+            );
+        }
 
         // Phase 5 (brief state lock): bind the heap replicas to the committed
         // fence. The commit-order guard has been held since before the prepare,
@@ -34817,5 +35052,34 @@ mod compiling_keys_tests {
         });
         assert_eq!(peak.load(Ordering::SeqCst), 1);
         assert_eq!(keys.in_flight(), 0);
+    }
+
+    #[test]
+    fn c92_host_trailer_audit_detects_fp16_overwrite_of_live_node() {
+        let mut live = [0u8; 24];
+        live[0..8].copy_from_slice(&0x0000_0040_1234_5000_u64.to_le_bytes());
+        live[8..16].copy_from_slice(&0x0000_0040_1234_6000_u64.to_le_bytes());
+        live[16..24].copy_from_slice(&0x0000_0000_0000_0040_u64.to_le_bytes());
+        assert!(super::looks_like_live_trailer_node(&live));
+
+        // Corrupt overwrite containing FP16 0x7e00 / IEEE float32 words.
+        let mut fp16_corrupt = [0u8; 24];
+        fp16_corrupt[0..2].copy_from_slice(&0x7e00_u16.to_le_bytes());
+        fp16_corrupt[4..8].copy_from_slice(&0x3f73_3333_u32.to_le_bytes());
+        assert!(super::is_trailer_overwrite_corrupt(&live, &fp16_corrupt));
+
+        // Corrupt overwrite matching c86..c91 float32 pattern (bytes [3]/[7] = 0x3f/0xc0).
+        let f32_corrupt: [u8; 24] = [
+            0x00, 0x00, 0x00, 0x3f, 0x33, 0x33, 0x73, 0x3f,
+            0x50, 0x39, 0x8f, 0xc0, 0x36, 0xe7, 0x9f, 0xc0,
+            0x00, 0x00, 0x80, 0x3f, 0x00, 0x00, 0x80, 0x40,
+        ];
+        assert!(super::is_trailer_overwrite_corrupt(&live, &f32_corrupt));
+
+        // Clean zeroing or valid linked-list pointer update must not trigger.
+        assert!(!super::is_trailer_overwrite_corrupt(&live, &[0u8; 24]));
+        let mut valid_next = live;
+        valid_next[0..8].copy_from_slice(&0x0000_0040_1234_7000_u64.to_le_bytes());
+        assert!(!super::is_trailer_overwrite_corrupt(&live, &valid_next));
     }
 }

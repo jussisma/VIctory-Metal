@@ -499,6 +499,15 @@ impl<S: V3Sink> NativeQueue<S> {
         submissions: &[SubmissionV3],
         plans: &[&[bindings::RootArgument]],
     ) -> Result<usize, NativeQueueError> {
+        self.enqueue_with_root_arguments_and_writes(submissions, plans, Vec::new())
+    }
+
+    pub(crate) fn enqueue_with_root_arguments_and_writes(
+        &mut self,
+        submissions: &[SubmissionV3],
+        plans: &[&[bindings::RootArgument]],
+        writes: Vec<BottomOfPipeWrite>,
+    ) -> Result<usize, NativeQueueError> {
         if submissions.is_empty() {
             return Err(NativeQueueError::Empty(
                 "ExecuteCommandLists carried no submission",
@@ -603,6 +612,11 @@ impl<S: V3Sink> NativeQueue<S> {
         // carry now travel with them. A frame kept by a transport failure
         // keeps them for the retry.
         attach_staged_writes_to_frames(&mut encoded);
+        if !writes.is_empty()
+            && let Some(last) = encoded.last_mut()
+        {
+            last.writes.extend(writes);
+        }
         let count = encoded.len();
         self.outbound.extend(encoded);
         Ok(count)
@@ -728,8 +742,17 @@ impl<S: V3Sink> NativeQueue<S> {
         submissions: &[SubmissionV3],
         plans: &[&[bindings::RootArgument]],
     ) -> Result<(ReplyStatus, SubmitTiming), NativeQueueError> {
+        self.submit_measured_with_root_arguments_and_writes(submissions, plans, Vec::new())
+    }
+
+    pub(crate) fn submit_measured_with_root_arguments_and_writes(
+        &mut self,
+        submissions: &[SubmissionV3],
+        plans: &[&[bindings::RootArgument]],
+        writes: Vec<BottomOfPipeWrite>,
+    ) -> Result<(ReplyStatus, SubmitTiming), NativeQueueError> {
         let started = Instant::now();
-        self.enqueue_with_root_arguments(submissions, plans)?;
+        self.enqueue_with_root_arguments_and_writes(submissions, plans, writes)?;
         let encode_us = micros(started.elapsed());
 
         let started = Instant::now();
@@ -933,10 +956,22 @@ pub fn dispatch_measured_with_root_arguments<S: V3Sink>(
     submissions: &[SubmissionV3],
     plans: &[&[bindings::RootArgument]],
 ) -> Result<(NativeDispatch, Option<SubmitTiming>), NativeQueueError> {
+    dispatch_measured_with_root_arguments_and_writes(backend, queue, submissions, plans, Vec::new())
+}
+
+#[cfg(any(windows, test, target_os = "macos"))]
+pub(crate) fn dispatch_measured_with_root_arguments_and_writes<S: V3Sink>(
+    backend: GpuBackend,
+    queue: &mut NativeQueue<S>,
+    submissions: &[SubmissionV3],
+    plans: &[&[bindings::RootArgument]],
+    writes: Vec<BottomOfPipeWrite>,
+) -> Result<(NativeDispatch, Option<SubmitTiming>), NativeQueueError> {
     match backend {
         GpuBackend::D3d12 => Ok((NativeDispatch::Host, None)),
         GpuBackend::Metal => {
-            let (status, timing) = queue.submit_measured_with_root_arguments(submissions, plans)?;
+            let (status, timing) =
+                queue.submit_measured_with_root_arguments_and_writes(submissions, plans, writes)?;
             Ok((
                 NativeDispatch::Native {
                     status,
@@ -1093,11 +1128,11 @@ fn pending_signals() -> std::sync::MutexGuard<'static, Vec<PendingSignal>> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct BottomOfPipeWrite {
     /// Guest address (unified memory with the host).
-    address: u64,
+    pub(crate) address: u64,
     /// What to store, resolved when the write executes.
-    what: crate::queue::Written,
+    pub(crate) what: crate::queue::Written,
     /// 4 or 8 bytes.
-    bytes: usize,
+    pub(crate) bytes: usize,
 }
 
 /// Writes recorded by a list generation and not yet attached to a submission
@@ -1127,6 +1162,7 @@ fn armed_writes() -> std::sync::MutexGuard<'static, BTreeMap<u64, Vec<BottomOfPi
 /// Returns `false` when the caller must not defer (no list identity or a null
 /// address), so the existing immediate-write fallback stays in charge.
 #[cfg(any(windows, test, target_os = "macos"))]
+#[allow(dead_code)]
 pub(crate) fn defer_native_write(
     list_id: u64,
     address: u64,
@@ -1212,6 +1248,22 @@ fn discard_batch_native_writes(submissions: &[SubmissionV3]) {
     }
 }
 
+#[cfg(any(windows, test, target_os = "macos"))]
+fn apply_bottom_of_pipe_writes(writes: Vec<BottomOfPipeWrite>) {
+    for write in writes {
+        if write.address != 0 {
+            write.what.write(write.address as *mut u8, write.bytes);
+            // C81: a bottom-of-pipe store into a watched block tail is
+            // named by the sequence that proved the list retired.
+            crate::descriptor::tail_watch::note_write(
+                "write_buffer_immediate",
+                write.address,
+                write.bytes as u64,
+            );
+        }
+    }
+}
+
 /// Applies the writes whose submission the completion page proved.
 ///
 /// `completed` is the same contiguous value [`poll_native_fence`] retires
@@ -1227,18 +1279,7 @@ fn apply_native_writes(completed: u64) {
     let ready: Vec<u64> = armed.range(..=completed).map(|(&sequence, _)| sequence).collect();
     for sequence in ready {
         if let Some(writes) = armed.remove(&sequence) {
-            for write in writes {
-                if write.address != 0 {
-                    write.what.write(write.address as *mut u8, write.bytes);
-                    // C81: a bottom-of-pipe store into a watched block tail is
-                    // named by the sequence that proved the list retired.
-                    crate::descriptor::tail_watch::note_write(
-                        "write_buffer_immediate",
-                        write.address,
-                        write.bytes as u64,
-                    );
-                }
-            }
+            apply_bottom_of_pipe_writes(writes);
         }
     }
 }
@@ -1310,7 +1351,338 @@ fn signal_native_for_test_without_poll(fence: crate::object::This, value: u64) {
 /// frames are carried, so publishing the newest sequence now would tell the
 /// title the work retired before it even reached the host.
 #[cfg(any(windows, test, target_os = "macos"))]
-pub fn signal_native(fence: crate::object::This, value: u64) {
+struct NativeHeldState {
+    held: crate::hold::Held<producer::NativeSegment>,
+    in_flight: Vec<usize>,
+}
+
+#[cfg(any(windows, test, target_os = "macos"))]
+impl NativeHeldState {
+    const fn new() -> Self {
+        Self {
+            held: crate::hold::Held::new(),
+            in_flight: Vec::new(),
+        }
+    }
+
+    fn is_busy(&self, queue_id: usize) -> bool {
+        self.held.holds_work(queue_id) || self.in_flight.contains(&queue_id)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.held.is_empty() && self.in_flight.is_empty()
+    }
+}
+
+#[cfg(any(windows, test, target_os = "macos"))]
+static NATIVE_HELD: std::sync::Mutex<NativeHeldState> =
+    std::sync::Mutex::new(NativeHeldState::new());
+
+#[cfg(any(windows, test, target_os = "macos"))]
+fn native_held() -> std::sync::MutexGuard<'static, NativeHeldState> {
+    NATIVE_HELD.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+#[cfg(any(windows, test, target_os = "macos"))]
+fn try_native_held() -> Option<std::sync::MutexGuard<'static, NativeHeldState>> {
+    NATIVE_HELD.try_lock().ok()
+}
+
+#[cfg(any(windows, test, target_os = "macos"))]
+pub fn native_held_is_empty() -> bool {
+    match try_native_held() {
+        Some(state) => state.is_empty(),
+        None => false,
+    }
+}
+
+static NATIVE_HELD_SEGMENTS: AtomicU64 = AtomicU64::new(0);
+static NATIVE_HELD_WAITED: AtomicU64 = AtomicU64::new(0);
+static NATIVE_HELD_FORCED: AtomicU64 = AtomicU64::new(0);
+static NATIVE_WRITE_ONLY_SEGMENTS: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(any(windows, test, target_os = "macos"))]
+const NATIVE_HELD_VALVE: Duration = Duration::from_secs(10);
+
+#[cfg(any(windows, test, target_os = "macos"))]
+fn read_native_value(address: u64, bytes: u8) -> Option<u64> {
+    if address == 0 {
+        return None;
+    }
+    let len = usize::from(bytes.min(8));
+    let mut value = [0u8; 8];
+    #[cfg(windows)]
+    {
+        crate::host::read_into(address as *const u8, &mut value[..len])
+            .then(|| u64::from_le_bytes(value))
+    }
+    #[cfg(not(windows))]
+    {
+        // SAFETY: host/macOS tests pass valid pointers into test buffers.
+        unsafe {
+            std::ptr::copy_nonoverlapping(address as *const u8, value.as_mut_ptr(), len);
+        }
+        Some(u64::from_le_bytes(value))
+    }
+}
+
+#[cfg(any(windows, test, target_os = "macos"))]
+fn submit_write_only_writes(writes: Vec<BottomOfPipeWrite>) {
+    if writes.is_empty() {
+        return;
+    }
+    NATIVE_WRITE_ONLY_SEGMENTS.fetch_add(1, Ordering::Relaxed);
+    let (target, completed, live_sequence) = {
+        let queue = native_queue();
+        let target = LAST_SEQUENCE.load(Ordering::Acquire);
+        let completed = queue.sink().client_completed_fence();
+        let live_sequence = queue.sink().last_wire_sequence();
+        (target, completed, live_sequence)
+    };
+    if target == 0 || (completed.is_none() && live_sequence.is_none()) {
+        apply_bottom_of_pipe_writes(writes);
+        return;
+    }
+    armed_writes()
+        .entry(target)
+        .or_default()
+        .extend(writes);
+    poll_native_fence_inner();
+    if has_armed_native_writes() {
+        #[cfg(windows)]
+        ensure_completion_watcher();
+    }
+}
+
+#[cfg(any(windows, test, target_os = "macos"))]
+fn submit_native_segment(segment: producer::NativeSegment) {
+    let producer::NativeSegment {
+        submissions: recorded,
+        waits: _,
+        writes,
+    } = segment;
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let (mut submissions, mut plans): (Vec<_>, Vec<_>) = recorded
+        .into_iter()
+        .map(|entry| (entry.submission, entry.root_arguments))
+        .unzip();
+    if !carries_a_frame(&submissions) {
+        submit_write_only_writes(writes);
+        return;
+    }
+    #[cfg(windows)]
+    let (heap_order, heap_changes) = {
+        use crate::descriptor::native_heap;
+        let started = Instant::now();
+        let mut execution = native_heap::ExecuteCapture::default();
+        let guard = native_heap::SUBMIT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let updates = native_heap::updates(&submissions, &mut execution);
+        EXEC_HEAP_US.fetch_add(micros(started.elapsed()), Ordering::Relaxed);
+        let heap_changes = !updates.is_empty();
+        if heap_changes {
+            let small = updates.iter().all(|command| {
+                matches!(command, CommandV3::UpdateDescriptorHeap(update) if update.slots.len() <= 2048)
+            });
+            if small
+                && submissions[0].commands.len() + updates.len()
+                    <= victory_metal::wire_v3::MAX_COMMANDS_V3
+            {
+                submissions[0].commands.splice(0..0, updates);
+            } else {
+                let count = updates.len();
+                submissions.splice(
+                    0..0,
+                    updates.into_iter().map(|command| SubmissionV3 {
+                        sequence: producer::UNASSIGNED_SEQUENCE,
+                        list: None,
+                        commands: vec![command],
+                    }),
+                );
+                plans.splice(0..0, std::iter::repeat_with(Vec::new).take(count));
+            }
+        }
+        (Some(guard), heap_changes)
+    };
+    #[cfg(not(windows))]
+    let (heap_order, heap_changes): (Option<()>, bool) = (None, false);
+
+    let plan_slices: Vec<&[bindings::RootArgument]> = plans.iter().map(Vec::as_slice).collect();
+    let submit_started = Instant::now();
+    let submitted =
+        submit_list_batch_with_root_arguments_and_writes(&submissions, &plan_slices, writes, 0);
+    EXEC_SUBMIT_US.fetch_add(micros(submit_started.elapsed()), Ordering::Relaxed);
+    let _ = heap_order;
+    match submitted {
+        Ok(None) => {}
+        Ok(Some(NativeDispatch::Native {
+            status,
+            submissions: carried,
+        })) => {
+            let list = submissions.first().and_then(|submission| submission.list);
+            if status == ReplyStatus::Ok {
+                tracing::trace!(carried, ?list, "native queue carried a list segment");
+            } else {
+                tracing::warn!(
+                    carried,
+                    ?list,
+                    ?status,
+                    "VICTORY_BACKEND=metal: the host did not execute a submitted list"
+                );
+            }
+        }
+        Ok(Some(NativeDispatch::Host)) => {}
+        Err(NativeQueueError::Empty(_)) => {
+            tracing::debug!(
+                "VICTORY_BACKEND=metal: a submitted list carried no native submission"
+            );
+        }
+        Err(error) => {
+            #[cfg(windows)]
+            if heap_changes
+                && matches!(
+                    error,
+                    NativeQueueError::Encode(_)
+                        | NativeQueueError::Plan(_)
+                        | NativeQueueError::Transport(_)
+                )
+            {
+                crate::descriptor::native_heap::reset_after_send_failure();
+            }
+            let _ = heap_changes;
+            let warning = refusal_warning(&error);
+            let host_refused = counts_as_refused_submission(&error);
+            tracing::warn!(
+                reason = %warning,
+                host_refused,
+                "VICTORY_BACKEND=metal: the native queue refused a submission"
+            );
+        }
+    }
+}
+
+#[cfg(any(windows, test, target_os = "macos"))]
+struct InFlightQueueGuard(usize);
+
+#[cfg(any(windows, test, target_os = "macos"))]
+impl Drop for InFlightQueueGuard {
+    fn drop(&mut self) {
+        let mut state = native_held();
+        if let Some(pos) = state.in_flight.iter().position(|&q| q == self.0) {
+            state.in_flight.remove(pos);
+        }
+    }
+}
+
+#[cfg(any(windows, test, target_os = "macos"))]
+pub fn pump_native_held() {
+    let read = |address: u64, bytes: u8| read_native_value(address, bytes);
+    let fence = |f: usize| crate::fence::value(f as crate::object::This);
+    loop {
+        let next = {
+            let mut state = native_held();
+            for (queue, waits) in state.held.force_older_than(NATIVE_HELD_VALVE) {
+                NATIVE_HELD_FORCED.fetch_add(1, Ordering::Relaxed);
+                tracing::warn!(
+                    queue,
+                    ?waits,
+                    "native held work runs without its waits after {:?} (safety valve)",
+                    NATIVE_HELD_VALVE
+                );
+            }
+            for (queue, fence_ptr, wanted, observed) in state
+                .held
+                .force_fence_waits_older_than(NATIVE_HELD_VALVE, &fence)
+            {
+                NATIVE_HELD_FORCED.fetch_add(1, Ordering::Relaxed);
+                tracing::warn!(
+                    queue,
+                    fence_ptr,
+                    wanted,
+                    observed,
+                    "native held FenceWait timed out after {:?} (safety valve)",
+                    NATIVE_HELD_VALVE
+                );
+            }
+            let work = {
+                let state_ref = &mut *state;
+                state_ref
+                    .held
+                    .pop_next_ready(&read, &fence, &state_ref.in_flight)
+            };
+            if let Some(ref work) = work {
+                let queue_id = match work {
+                    crate::hold::ReadyWork::Segments(q, _)
+                    | crate::hold::ReadyWork::Signal(q, _, _) => *q,
+                };
+                state.in_flight.push(queue_id);
+            }
+            work
+        };
+        let Some(work) = next else {
+            break;
+        };
+        match work {
+            crate::hold::ReadyWork::Segments(queue_id, segments) => {
+                let _guard = InFlightQueueGuard(queue_id);
+                for segment in segments {
+                    submit_native_segment(segment);
+                }
+            }
+            crate::hold::ReadyWork::Signal(queue_id, f, value) => {
+                let _guard = InFlightQueueGuard(queue_id);
+                let fence_ptr = f as crate::object::This;
+                signal_native_inner(fence_ptr, value, poll_native_fence_inner);
+                crate::fence::let_go(fence_ptr);
+            }
+        }
+    }
+}
+
+#[cfg(any(windows, test, target_os = "macos"))]
+pub fn pump_native_held_if_free() {
+    if !native_held_is_empty() {
+        pump_native_held();
+    }
+}
+
+#[cfg(any(windows, test, target_os = "macos"))]
+pub(crate) fn enqueue_native_segments(
+    queue_id: usize,
+    segments: Vec<producer::NativeSegment>,
+) {
+    let mut pushed_any = false;
+    for segment in segments {
+        let mut state = native_held();
+        if segment.waits.is_empty() && !state.is_busy(queue_id) {
+            drop(state);
+            submit_native_segment(segment);
+            continue;
+        }
+        NATIVE_HELD_SEGMENTS.fetch_add(1, Ordering::Relaxed);
+        if !segment.waits.is_empty() {
+            NATIVE_HELD_WAITED.fetch_add(1, Ordering::Relaxed);
+        }
+        let waits = segment.waits.clone();
+        state
+            .held
+            .push(queue_id, crate::hold::Item::Segment(segment, waits));
+        pushed_any = true;
+    }
+    if pushed_any {
+        #[cfg(windows)]
+        ensure_completion_watcher();
+        pump_native_held();
+    }
+}
+
+#[cfg(any(windows, test, target_os = "macos"))]
+fn signal_native_inner(
+    fence: crate::object::This,
+    value: u64,
+    poll: fn(),
+) {
     {
         // Snapshot admission and enqueue the signal under the same queue lock.
         // Another thread may be sending a dependency whose reply has not arrived.
@@ -1331,9 +1703,32 @@ pub fn signal_native(fence: crate::object::This, value: u64) {
             after_frame,
         });
     }
-    poll_native_fence();
+    poll();
     #[cfg(windows)]
     ensure_completion_watcher();
+}
+
+#[cfg(any(windows, test, target_os = "macos"))]
+pub fn signal_native(fence: crate::object::This, value: u64) {
+    signal_native_inner(fence, value, poll_native_fence);
+}
+
+#[cfg(any(windows, test, target_os = "macos"))]
+pub fn signal_native_on_queue(queue_id: usize, fence: crate::object::This, value: u64) {
+    let mut state = native_held();
+    if state.is_busy(queue_id) {
+        crate::fence::keep(fence);
+        state
+            .held
+            .push(queue_id, crate::hold::Item::Signal(fence as usize, value));
+        drop(state);
+        #[cfg(windows)]
+        ensure_completion_watcher();
+        pump_native_held();
+        return;
+    }
+    drop(state);
+    signal_native(fence, value);
 }
 
 /// Resolves every deferred signal whose frames have all been carried.
@@ -1370,6 +1765,12 @@ fn resolve_deferred_signals(sent: u64) {
 /// once instead of being silently reported as completion.
 #[cfg(any(windows, test, target_os = "macos"))]
 pub fn poll_native_fence() {
+    poll_native_fence_inner();
+    pump_native_held_if_free();
+}
+
+#[cfg(any(windows, test, target_os = "macos"))]
+fn poll_native_fence_inner() {
     POLLS.fetch_add(1, Ordering::Relaxed);
     // Cycle 76: the session queue is held across a whole submission round
     // trip, so a fence poll that locked it waited behind every in-flight
@@ -1531,7 +1932,9 @@ pub fn ensure_completion_watcher() {
                 no_present_sentinel();
                 execute_profile();
                 let waiting = WATCHER_ACTIVE.load(Ordering::Relaxed)
-                    && (!pending_signals().is_empty() || has_armed_native_writes());
+                    && (!pending_signals().is_empty()
+                        || has_armed_native_writes()
+                        || !native_held_is_empty());
                 if waiting {
                     let before = crate::fence::events_set();
                     poll_native_fence();
@@ -1582,6 +1985,27 @@ fn no_present_sentinel() {
     let completed = completion_page().as_ref().map(|page| page.completed());
     let registration = crate::native_metal::pso::registration_snapshot();
     let (polls, busy_polls, retired) = fence_poll_counts();
+    let armed_writes = has_armed_native_writes();
+    let (native_held_summary, in_flight_queues) = match try_native_held() {
+        Some(state) => {
+            let items = state.held.front_diagnostics(
+                &|addr, bytes| read_native_value(addr, bytes),
+                &|f| crate::fence::value(f as crate::object::This),
+            );
+            let summary = if items.is_empty() {
+                "empty".to_string()
+            } else {
+                items.join("; ")
+            };
+            let in_flight = state
+                .in_flight
+                .iter()
+                .map(|q| format!("{q:#x}"))
+                .collect::<Vec<_>>();
+            (summary, in_flight)
+        }
+        None => ("locked".to_string(), Vec::new()),
+    };
     tracing::warn!(
         frame = frames,
         stalled_ms,
@@ -1591,6 +2015,9 @@ fn no_present_sentinel() {
         last_sequence = LAST_SEQUENCE.load(Ordering::Acquire),
         parked_events = crate::fence::parked_events(),
         queue_busy,
+        armed_writes,
+        native_held = %native_held_summary,
+        in_flight = ?in_flight_queues,
         registration_epoch = registration.epoch,
         registrations_in_flight = registration.in_flight,
         speculative_in_flight = crate::native_metal::pso::speculative_registrations_in_flight(),
@@ -1636,6 +2063,10 @@ fn execute_profile() {
         heap_scan_mib = bytes >> 20,
         heap_scan_ms = scan_us / 1000,
         heap_in_place = in_place,
+        held_segments = NATIVE_HELD_SEGMENTS.load(Ordering::Relaxed),
+        held_waited = NATIVE_HELD_WAITED.load(Ordering::Relaxed),
+        held_forced = NATIVE_HELD_FORCED.load(Ordering::Relaxed),
+        write_only_segments = NATIVE_WRITE_ONLY_SEGMENTS.load(Ordering::Relaxed),
         "execute profile"
     );
 }
@@ -1661,6 +2092,23 @@ const WATCH_IDLE: Duration = Duration::from_millis(4);
 /// `false`, so a lost completion channel is a named diagnostic rather than an
 /// unbounded stall. The caller is expected to warn (never silently continue)
 /// on `false`.
+#[cfg(any(windows, test, target_os = "macos"))]
+pub fn wait_native_on_queue(queue_id: usize, fence: crate::object::This, value: u64) -> bool {
+    let mut state = native_held();
+    if state.is_busy(queue_id) {
+        state
+            .held
+            .push(queue_id, crate::hold::Item::FenceWait(fence as usize, value));
+        drop(state);
+        #[cfg(windows)]
+        ensure_completion_watcher();
+        pump_native_held();
+        return true;
+    }
+    drop(state);
+    wait_native(fence, value)
+}
+
 #[cfg(any(windows, test, target_os = "macos"))]
 pub fn wait_native(fence: crate::object::This, value: u64) -> bool {
     if value == 0 || crate::fence::value(fence) >= value {
@@ -1840,6 +2288,11 @@ pub fn native_queue_reset() {
     drop(abandoned);
     staged_writes().clear();
     discard_armed_native_writes();
+    *native_held() = NativeHeldState::new();
+    NATIVE_HELD_SEGMENTS.store(0, Ordering::Relaxed);
+    NATIVE_HELD_WAITED.store(0, Ordering::Relaxed);
+    NATIVE_HELD_FORCED.store(0, Ordering::Relaxed);
+    NATIVE_WRITE_ONLY_SEGMENTS.store(0, Ordering::Relaxed);
     release_retained_on_restart();
     deferred_batches_reset();
     reset_terminal_counting();
@@ -4057,6 +4510,16 @@ pub fn submit_recorded_batch_with_root_arguments(
     plans: &[&[bindings::RootArgument]],
     record_us: u64,
 ) -> Result<NativeDispatch, NativeQueueError> {
+    submit_recorded_batch_with_root_arguments_and_writes(submissions, plans, Vec::new(), record_us)
+}
+
+#[cfg(any(windows, test, target_os = "macos"))]
+pub(crate) fn submit_recorded_batch_with_root_arguments_and_writes(
+    submissions: &[SubmissionV3],
+    plans: &[&[bindings::RootArgument]],
+    writes: Vec<BottomOfPipeWrite>,
+    record_us: u64,
+) -> Result<NativeDispatch, NativeQueueError> {
     // An empty stream is not a frame: nothing reaches the host, nothing is
     // counted and nothing consumes a sequence. Counting it as a refused
     // submission is exactly the unnamed per-boot refusal this guards against.
@@ -4109,8 +4572,13 @@ pub fn submit_recorded_batch_with_root_arguments(
     };
 
     let mut queue = native_queue();
-    let outcome =
-        dispatch_measured_with_root_arguments(GpuBackend::Metal, &mut queue, submissions, plans);
+    let outcome = dispatch_measured_with_root_arguments_and_writes(
+        GpuBackend::Metal,
+        &mut queue,
+        submissions,
+        plans,
+        writes,
+    );
     // The sequences were assigned at enqueue, so the callers' submissions may
     // still be unassigned here; the queue knows the last one it handed out.
     let highest_sequence = queue.highest_sequence();
@@ -4365,6 +4833,17 @@ pub(crate) fn submit_list_batch_with_root_arguments(
     plans: &[&[bindings::RootArgument]],
     record_us: u64,
 ) -> Result<Option<NativeDispatch>, NativeQueueError> {
+    submit_list_batch_with_root_arguments_and_writes(submissions, plans, Vec::new(), record_us)
+}
+
+#[cfg(any(windows, test, target_os = "macos"))]
+#[allow(dead_code)]
+pub(crate) fn submit_list_batch_with_root_arguments_and_writes(
+    submissions: &[SubmissionV3],
+    plans: &[&[bindings::RootArgument]],
+    writes: Vec<BottomOfPipeWrite>,
+    record_us: u64,
+) -> Result<Option<NativeDispatch>, NativeQueueError> {
     if !carries_a_frame(submissions) {
         tracing::debug!(
             submissions = submissions.len(),
@@ -4372,7 +4851,8 @@ pub(crate) fn submit_list_batch_with_root_arguments(
         );
         return Ok(None);
     }
-    submit_recorded_batch_with_root_arguments(submissions, plans, record_us).map(Some)
+    submit_recorded_batch_with_root_arguments_and_writes(submissions, plans, writes, record_us)
+        .map(Some)
 }
 
 /// Only shader work consumes heap memory. Keep the other list state on the
@@ -4408,24 +4888,22 @@ pub(crate) fn reads_shader_descriptors(commands: &[CommandV3]) -> bool {
 /// connects the session when `VICTORY_METAL_ENDPOINT`/`VICTORY_METAL_SECRET`
 /// are set.
 #[cfg(windows)]
-pub fn execute_native(count: u32, lists: *const crate::object::This) {
+pub fn execute_native(queue_id: usize, count: u32, lists: *const crate::object::This) {
     if count == 0 || lists.is_null() {
         return;
     }
     // SAFETY: the title passes `count` lists, as `queue::execute` documents.
     let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
-    use crate::descriptor::native_heap;
-    let mut execution = native_heap::ExecuteCapture::default();
-    let mut heap_order = None;
+    let mut all_segments = Vec::new();
     for &list in lists {
         #[cfg(all(windows, feature = "diagnostics"))]
         crate::native_metal::late_audit::check(list as usize);
         let started = Instant::now();
-        let batch = crate::list::take_submissions(list);
-        // Guest time spent draining the finished list, reported as the frame's
-        // record phase: the title's own recording happens in the list calls.
+        let segments = crate::list::take_native_segments(list);
         let record_us = micros(started.elapsed());
-        if batch.is_empty() {
+        EXEC_TAKE_US.fetch_add(record_us, Ordering::Relaxed);
+        EXEC_LISTS.fetch_add(1, Ordering::Relaxed);
+        if segments.is_empty() {
             let failures = crate::list::metal_failures(list);
             if failures > 0 {
                 tracing::debug!(
@@ -4434,101 +4912,12 @@ pub fn execute_native(count: u32, lists: *const crate::object::This) {
                      refusal the title will see at Close"
                 );
             }
+            continue;
         }
-        // The root-argument plan travels with its submission: a title
-        // root-parameter index is not a translated slot, so the host needs the
-        // register identity the plan recorded.
-        let (mut submissions, mut plans): (Vec<_>, Vec<_>) = batch
-            .into_iter()
-            .map(|recorded| (recorded.submission, recorded.root_arguments))
-            .unzip();
-        let heap_started = Instant::now();
-        if !submissions.is_empty() {
-            // An ExecuteCommandLists call supplies one ordered batch. Keep
-            // another caller from interleaving heap deltas between its lists.
-            heap_order.get_or_insert_with(|| {
-                native_heap::SUBMIT.lock().unwrap_or_else(|e| e.into_inner())
-            });
-        }
-        let updates = native_heap::updates(&submissions, &mut execution);
-        EXEC_HEAP_US.fetch_add(micros(heap_started.elapsed()), Ordering::Relaxed);
-        let heap_changes = !updates.is_empty();
-        if heap_changes {
-            // Reserve room in an ordinary list when the dirty batch is small.
-            // Larger changes use ordered metadata-only frames with their own
-            // size bound before the list that consumes them.
-            let small = updates.iter().all(|command| {
-                matches!(command, CommandV3::UpdateDescriptorHeap(update) if update.slots.len() <= 2048)
-            });
-            if small
-                && submissions[0].commands.len() + updates.len()
-                    <= victory_metal::wire_v3::MAX_COMMANDS_V3
-            {
-                submissions[0].commands.splice(0..0, updates);
-            } else {
-                let count = updates.len();
-                submissions.splice(
-                    0..0,
-                    updates.into_iter().map(|command| SubmissionV3 {
-                        sequence: producer::UNASSIGNED_SEQUENCE,
-                        list: None,
-                        commands: vec![command],
-                    }),
-                );
-                plans.splice(0..0, std::iter::repeat_with(Vec::new).take(count));
-            }
-        }
-        let plans: Vec<&[crate::native_metal::bindings::RootArgument]> =
-            plans.iter().map(Vec::as_slice).collect();
-        EXEC_TAKE_US.fetch_add(record_us, Ordering::Relaxed);
-        EXEC_LISTS.fetch_add(1, Ordering::Relaxed);
-        let submit_started = Instant::now();
-        let submitted = submit_list_batch_with_root_arguments(&submissions, &plans, record_us);
-        EXEC_SUBMIT_US.fetch_add(micros(submit_started.elapsed()), Ordering::Relaxed);
-        match submitted {
-            Ok(None) => {}
-            Ok(Some(NativeDispatch::Native {
-                status,
-                submissions: carried,
-            })) => {
-                let list = submissions.first().and_then(|submission| submission.list);
-                if status == ReplyStatus::Ok {
-                    tracing::trace!(carried, ?list, "native queue carried a list");
-                } else {
-                    tracing::warn!(
-                        carried,
-                        ?list,
-                        ?status,
-                        "VICTORY_BACKEND=metal: the host did not execute a submitted list"
-                    );
-                }
-            }
-            Ok(Some(NativeDispatch::Host)) => {}
-            Err(NativeQueueError::Empty(_)) => {
-                tracing::debug!(
-                    "VICTORY_BACKEND=metal: a submitted list carried no native submission"
-                );
-            }
-            Err(error) => {
-                if heap_changes
-                    && matches!(
-                        error,
-                        NativeQueueError::Encode(_)
-                            | NativeQueueError::Plan(_)
-                            | NativeQueueError::Transport(_)
-                    )
-                {
-                    native_heap::reset_after_send_failure();
-                }
-                let warning = refusal_warning(&error);
-                let host_refused = counts_as_refused_submission(&error);
-                tracing::warn!(
-                    reason = %warning,
-                    host_refused,
-                    "VICTORY_BACKEND=metal: the native queue refused a submission"
-                );
-            }
-        }
+        all_segments.extend(segments);
+    }
+    if !all_segments.is_empty() {
+        enqueue_native_segments(queue_id, all_segments);
     }
 }
 
@@ -4628,6 +5017,7 @@ pub fn native_queue_has_presenter() -> bool {
 /// queue entry point turns that into a failure HRESULT and never reaches the
 /// D3D12 swapchain.
 pub fn present_registered() -> Result<PresentedSurface, NativeQueueError> {
+    pump_native_held_if_free();
     let mut slot = PRESENT.lock().unwrap_or_else(|e| e.into_inner());
     let result = match slot.as_mut() {
         Some(presenter) => {
@@ -9124,6 +9514,282 @@ mod tests {
         );
         assert_eq!(queue.pending(), 0, "a refused plan leaves no frame queued");
         assert!(queue.sink().frames.is_empty(), "nothing reached the sink");
+    }
+
+    #[test]
+    fn c92_wait32_holds_native_segment_until_bottom_of_pipe_write_completes() {
+        let _serial = serialized();
+        native_queue_reset();
+        reset_sequences(1);
+
+        let path = test_page("c92-wait32");
+        let (ready, ready_rx) = mpsc::channel();
+        let (sent_tx, sent_rx) = mpsc::channel::<u32>();
+        let (endpoint, handle) = page_host(ready, move |stream| {
+            // Serve up to 2 Wire v3 submissions cleanly with ReplyStatus::Ok.
+            for _ in 0..2 {
+                let (kind, payload) = read_frame(stream);
+                assert_eq!(kind, KIND_SUBMISSION_V3);
+                let seq = u32::from_le_bytes([payload[6], payload[7], payload[8], payload[9]]);
+                sent_tx.send(seq).expect("report sequence");
+                let reply = victory_metal::wire::encode_reply(&victory_metal::wire::Reply {
+                    sequence: seq,
+                    status: ReplyStatus::Ok,
+                })
+                .expect("encode reply");
+                write_frame(stream, KIND_SUBMISSION_V3, &reply);
+            }
+        });
+        let client = WireV3Client::connect_with_fence_page(
+            &endpoint,
+            &SECRET,
+            TEST_TIMEOUT,
+            Some(path.clone()),
+        )
+        .expect("connected client with fence page");
+        native_queue_install_client(client);
+        ready_rx.recv_timeout(TEST_TIMEOUT).expect("page registered");
+
+        let host_page = crate::native_metal::fence_page_guest::GuestFencePage::open(&path)
+            .expect("host mapping");
+
+        let mut gate_word = 0u32;
+        let gate_addr = (&mut gate_word as *mut u32) as u64;
+
+        // Queue A executes segment 1 (present + bottom-of-pipe write gate_word = 42).
+        let mut list_a = MetalList::new(0xC92_A1).expect("list A");
+        list_a.producer_mut().present(1, 0).expect("present A");
+        assert!(list_a.defer_write(gate_addr, crate::queue::Written::Value(42), 4));
+        list_a.close().expect("close A");
+        enqueue_native_segments(0x100, list_a.take_segments());
+
+        let seq_a = sent_rx.recv_timeout(TEST_TIMEOUT).expect("queue A submitted");
+        assert_eq!(seq_a, 1);
+        assert_eq!(gate_word, 0, "bottom-of-pipe write waits for host completion");
+
+        // Queue B waits on gate_word == 42 before running segment 2, and signals fence = 9 afterwards.
+        let mut list_b = MetalList::new(0xC92_B1).expect("list B");
+        assert!(!list_b
+            .defer_wait(crate::hold::ValueWait {
+                address: gate_addr,
+                bytes: 4,
+                comparison: 3, // EQUAL
+                reference: 42,
+                mask: u64::MAX,
+            })
+            .expect("wait at head of list B"));
+        list_b.producer_mut().present(2, 0).expect("present B");
+        list_b.close().expect("close B");
+
+        let mut fence = std::ptr::null();
+        assert_eq!(
+            crate::fence::create(
+                std::ptr::null(),
+                0,
+                0,
+                &crate::fence::FENCE_IIDS[0],
+                &mut fence,
+            ),
+            S_OK,
+        );
+
+        enqueue_native_segments(0x200, list_b.take_segments());
+        signal_native_on_queue(0x200, fence, 9);
+
+        // Queue B's segment must still be held in NATIVE_HELD and NOT sent to host yet.
+        assert!(!native_held_is_empty(), "queue B is held behind Wait32");
+        assert!(
+            sent_rx.recv_timeout(Duration::from_millis(50)).is_err(),
+            "queue B submitted before Wait32 was written"
+        );
+        assert_eq!(crate::fence::value(fence), 0);
+
+        // Retire sequence 1 on host: applies gate_word=42 BEFORE pumping queue B!
+        host_page.publish(1);
+        poll_native_fence();
+
+        let seq_b = sent_rx
+            .recv_timeout(TEST_TIMEOUT)
+            .expect("queue B submits once Wait32 is satisfied");
+        assert_eq!(seq_b, 2);
+        assert_eq!(gate_word, 42);
+        assert!(native_held_is_empty(), "queue B drained cleanly");
+        assert_eq!(
+            crate::fence::value(fence),
+            0,
+            "fence behind held segment waits for sequence 2 completion"
+        );
+
+        // Retire sequence 2 on host: now guest fence advances to 9.
+        host_page.publish(2);
+        poll_native_fence();
+        assert_eq!(crate::fence::value(fence), 9);
+
+        native_queue_reset();
+        handle.join().expect("server thread finished");
+        let _ = std::fs::remove_file(&path);
+        crate::fence::let_go(fence);
+    }
+
+    #[test]
+    fn c92_mid_list_wait_cuts_native_list_and_preserves_writes() {
+        let mut cell1 = 0u32;
+        let mut cell2 = 0u32;
+        let mut gate = 0u32;
+        let addr1 = (&mut cell1 as *mut u32) as u64;
+        let addr2 = (&mut cell2 as *mut u32) as u64;
+        let gate_addr = (&mut gate as *mut u32) as u64;
+
+        let mut list = MetalList::new(0xC92_C1).expect("list");
+        list.producer_mut().present(1, 0).expect("present 1");
+        assert!(list.defer_write(addr1, crate::queue::Written::Value(11), 4));
+        assert!(
+            list.defer_wait(crate::hold::ValueWait {
+                address: gate_addr,
+                bytes: 4,
+                comparison: 3, // EQUAL
+                reference: 99,
+                mask: u64::MAX,
+            })
+            .expect("mid-list wait cuts first segment")
+        );
+        list.producer_mut().present(2, 0).expect("present 2");
+        assert!(list.defer_write(addr2, crate::queue::Written::Value(22), 4));
+        list.close().expect("close cut list");
+
+        let segments = list.take_segments();
+        assert_eq!(segments.len(), 2, "mid-list wait produces two segments");
+        assert!(segments[0].waits.is_empty());
+        assert_eq!(segments[0].writes.len(), 1);
+        assert_eq!(segments[0].writes[0].address, addr1);
+        assert_eq!(segments[1].waits.len(), 1);
+        assert_eq!(segments[1].waits[0].address, gate_addr);
+        assert_eq!(segments[1].writes.len(), 1);
+        assert_eq!(segments[1].writes[0].address, addr2);
+        let id0 = segments[0].submissions[0].submission.list.expect("id 0");
+        let id1 = segments[1].submissions[0].submission.list.expect("id 1");
+        assert_ne!(id0, id1, "segments carry distinct part continuation identities");
+    }
+
+    #[test]
+    fn c92_write_only_native_list_applies_bottom_of_pipe_write() {
+        let _serial = serialized();
+        native_queue_reset();
+
+        // Case 1: write-only list before any host submission applies immediately.
+        let mut cell = 0u32;
+        let addr = (&mut cell as *mut u32) as u64;
+        let mut list = MetalList::new(0xC92_D1).expect("write-only list");
+        assert!(list.defer_write(addr, crate::queue::Written::Value(0x1234_5678), 4));
+        list.close().expect("close write-only list");
+        let segments = list.take_segments();
+        assert_eq!(segments.len(), 1);
+        assert!(segments[0].submissions.is_empty());
+        assert_eq!(segments[0].writes.len(), 1);
+
+        enqueue_native_segments(0x300, segments);
+        assert_eq!(cell, 0x1234_5678);
+        assert_eq!(super::NATIVE_WRITE_ONLY_SEGMENTS.load(Ordering::Relaxed), 1);
+
+        // Case 2: write-only list after a prior host submission arms on LAST_SEQUENCE.
+        let path = test_page("c92-write-only");
+        let (ready, ready_rx) = mpsc::channel();
+        let (endpoint, handle) = page_host(ready, |stream| {
+            let mut byte = [0u8; 1];
+            let _ = stream.read(&mut byte);
+        });
+        let client = WireV3Client::connect_with_fence_page(
+            &endpoint,
+            &SECRET,
+            TEST_TIMEOUT,
+            Some(path.clone()),
+        )
+        .expect("client");
+        native_queue_install_client(client);
+        ready_rx.recv_timeout(TEST_TIMEOUT).expect("page registered");
+        super::LAST_SEQUENCE.store(5, Ordering::Release);
+
+        let mut list2 = MetalList::new(0xC92_D2).expect("write-only list 2");
+        assert!(list2.defer_write(addr, crate::queue::Written::Value(0xDEAD_BEEF), 4));
+        list2.close().expect("close write-only list 2");
+        enqueue_native_segments(0x300, list2.take_segments());
+
+        assert_eq!(
+            cell, 0x1234_5678,
+            "write-only list waits for sequence 5 completion"
+        );
+        let host_page = crate::native_metal::fence_page_guest::GuestFencePage::open(&path)
+            .expect("host mapping");
+        host_page.publish(5);
+        poll_native_fence();
+        assert_eq!(cell, 0xDEAD_BEEF);
+
+        native_queue_reset();
+        drop(handle);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn c92_fence_wait_in_native_held_is_diagnosed_and_valved() {
+        let _serial = serialized();
+        native_queue_reset();
+
+        let mut fence_unmet = std::ptr::null();
+        assert_eq!(
+            crate::fence::create(
+                std::ptr::null(),
+                0,
+                0,
+                &crate::fence::FENCE_IIDS[0],
+                &mut fence_unmet,
+            ),
+            S_OK,
+        );
+        let mut fence_done = std::ptr::null();
+        assert_eq!(
+            crate::fence::create(
+                std::ptr::null(),
+                0,
+                0,
+                &crate::fence::FENCE_IIDS[0],
+                &mut fence_done,
+            ),
+            S_OK,
+        );
+
+        let mut state = super::native_held();
+        state.held.push(
+            0x400,
+            crate::hold::Item::FenceWait(fence_unmet as usize, 7),
+        );
+        crate::fence::keep(fence_done);
+        state
+            .held
+            .push(0x400, crate::hold::Item::Signal(fence_done as usize, 3));
+
+        let diag = state.held.front_diagnostics(
+            &|addr, bytes| super::read_native_value(addr, bytes),
+            &|f| crate::fence::value(f as crate::object::This),
+        );
+        assert_eq!(diag.len(), 1);
+        assert!(
+            diag[0].contains("FenceWait") && diag[0].contains("want=7,obs=0"),
+            "unexpected diag: {diag:?}"
+        );
+
+        let forced = state.held.force_fence_waits_older_than(Duration::ZERO, &|f| {
+            crate::fence::value(f as crate::object::This)
+        });
+        assert_eq!(forced, vec![(0x400, fence_unmet as usize, 7, 0)]);
+        drop(state);
+
+        super::pump_native_held();
+        assert!(super::native_held_is_empty());
+        assert_eq!(crate::fence::value(fence_done), 3);
+
+        native_queue_reset();
+        crate::fence::let_go(fence_unmet);
+        crate::fence::let_go(fence_done);
     }
 }
 
