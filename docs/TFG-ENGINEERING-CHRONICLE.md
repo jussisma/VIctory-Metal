@@ -1923,3 +1923,97 @@ server remained and the GPU lock was free.
 Evidence in `.swarm/logs/` includes `c94-diagnostic/`, `c94-stacks/`,
 `c94-validation.sh`, `c94-validation.log`, `c94-hardware-fence-regression.log`,
 `c94-final/`, `c94-final-streak-census.log`, and `c94-fixed-recheck/`.
+
+### Cycle 95 — Find the missing Wait64 writers at the post-consent transition
+
+In `c94-fixed-recheck`, the 18:41:11.798761Z sentinel at frame 1854 showed
+Metal completed sequence 9484, the last sequence submitted. There were no
+pending signals or armed writes. The queue still held these 64-bit waits:
+
+| Address | Observed | Reference | Status |
+|---|---:|---:|---|
+| `0x14797fe60` | 0 | 1856 | Unsatisfied |
+| `0x14797fe68` | 0 | 1856 | Unsatisfied |
+| `0x14797fef0` | 0 | 1856 | Unsatisfied |
+| `0x14797fef8` | 0 | 1856 | Unsatisfied |
+| `0x14797fee8` | 1856 | 1856 | Satisfied companion wait |
+| `0x14797ff68`, `0x14797ff78` | 1856 | 1857 | Unsatisfied |
+
+The first safety-valve release appeared at 18:41:13.044931Z. The last
+execute profile counted 294 held segments released by the valve. At
+18:41:29.501669Z, `0x14797fe60` and `0x14797fe68` were still zero against
+1858, while `0x14797fef0` and `0x14797fef8` had advanced to 1857. The
+structured `c94-final` log showed only the startup no-present sentinel.
+
+In `c95-trace-lifecycle`, list 535 generation 3 recorded explicit
+`Write64BitValueBottomOfPipeX` writes of 1862 to `0x14797fe60` and
+`0x14797fe68`. `Close` returned the compute root-view resolution failure
+at 18:57:21.234923Z. The list reset about two seconds later without an
+`ExecuteCommandLists` take or queue admission for either write. List 536
+generation 2 repeated the failure at 1863. List 534 generation 3 reached
+the queue with the `0x14797fef0` writer behind the missing `0x14797fe68`
+and the satisfied `0x14797fee8` wait. The `0x14797fee8` writer retired, and
+the `0x14797fef8` writer reached the graphics queue behind earlier work.
+
+`c95-trace-roots` reproduced the writer loss with relocated cells. The
+first root setter error on three affected list generations was a read-only
+view at `0x12dd70000`. The range was committed guest memory without Metal
+share backing. The same lists also recorded failures on null views. The
+two primary wait values come from the explicit list writes. The trace did
+not attribute either value to copies, query resolves, DirectStorage, or
+the compute shader `cabb87599722e59a` that still used a placeholder in the
+trace boots.
+
+In `deb1bb82`, a failed void compute root-view setter marks its slot unavailable and
+invalidates any previous view at that slot. Before encoding a dispatch, the
+producer checks the emitted shader layout. A dispatch fails with the original
+error if it needs the unavailable slot or lacks layout metadata. A later
+valid bind clears the error. This allows lists to close and submit their
+deferred writes when their dispatches never use the failed slot. Submitted
+writes still become visible in retirement order.
+
+The `c95_unavailable_compute_view_fails_only_a_dispatch_that_may_read_it`
+unit test covers stale bindings, known and unknown layouts, and a valid
+replacement. The serialized
+`c95_unused_compute_view_preserves_wait64_writer_on_gpu` test executes a
+real Metal dispatch and verifies that the dependent Wait64 becomes satisfied
+after the tracked submission retires. Both tests passed. The full validation
+passed 22 of 22 steps, including both diagnostics builds and
+`git diff --check`.
+
+The unlocked `c95-final` boot crossed consent (`BOOT_VALID=yes`) and exited
+with code 5 after 1,859 presents, before the configured 540-second window
+elapsed. At frame 1858,
+the 19:11:11.831837Z sentinel showed that sequences 9485 of 9485 had retired
+with no pending signals or armed writes. The four zero-valued addresses in
+the Cycle 94 table were zero again against reference 1860. The structured
+guest log recorded 136 safety-valve warning lines before the exit. Shader
+`cabb87599722e59a` still refused translation with a two-slot wave64 read.
+
+The host reported zero GPU faults, zero slow command buffers, zero submission
+refusals, 2,278 command buffers with a 28 ms maximum, and 417 ms of encoding.
+Host p99 was 3.433 ms versus 1.858 ms in `c94-final`. Frame 1800 stayed
+uniform and all seven screenshots had zero streak bands. The three
+post-consent PNGs were 36,772 to 36,808 bytes and were inspected. The runner
+rebuilt the guest and host before launch, so its before/after artifact hash
+comparison returned `BINARY_IDENTICAL=no`.
+
+A follow-up `c95-consumer` boot queried the emitted layout at each refusal.
+List 535 generation 3 attempted dispatches that required slot 3 with a null
+UAV and other dispatches that required slots 0 and 3 with nonzero addresses
+in unshared committed memory. The allocation ledger recorded 201,228 events
+and no covering range for three checked nonzero inputs (`0x12d1a0000`,
+`0x13b500000`, `0x143730000`). This trace exited with code 5 before logging a
+matching writer `Close`. It establishes that the affected list generation
+can have real dispatch dependencies, while the lifecycle trace establishes
+where the recorded writes were lost. The allocation owner and the correct
+backing for these required inputs remain open.
+
+Cycle 95 leaves the validated unused-binding fix on the integration branch.
+The live Wait64 and world-rendering gates failed, so `main`, the release tag,
+and the remote branches were left at their previous revisions.
+
+Evidence in `.swarm/logs/` includes `c95-trace-lifecycle/`,
+`c95-trace-roots/`, `c95-final/`, `c95-final.runner.log`,
+`c95-final-streak-census.log`, `c95-consumer/`, `c95-consumer-trace.patch`,
+`c95-validation.sh`, `c95-validation.log`, and `c95-focused-gpu.log`.
