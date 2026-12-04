@@ -54,7 +54,7 @@ use victory_metal::macos::vertex_layout::{
 };
 use victory_metal::wire::ReplyStatus;
 use victory_metal::wire_v3::{
-    BeginRenderPass, ColorAttachment, CommandV3, CullMode, DrawIndexedState, DrawState, FillMode,
+    BeginRenderPass, ColorAttachment, CommandV3, CullMode, DrawIndexedInstanced, DrawState, FillMode,
     FrontFaceWinding, IndexBufferBinding, IndexFormat, LoadOp, PipelineRef, PrimitiveTopology,
     RasterizerState, ScissorRect, StoreOp, SubmissionV3, VertexBuffer, VertexBufferSet, Viewport,
 };
@@ -554,10 +554,14 @@ fn the_rect_list_expansion_reads_the_declared_position_format() {
 /// Positive and negative controls for indexed float positions at a dynamic
 /// stride. A nearly maximum coordinate must reach the edge if the shader
 /// passes it through. An interior quad in the same format must stay inside.
+/// The indexed draw starts inside a bound view, as when a batch shares one
+/// index allocation across several draws.
 #[test]
 fn indexed_float_positions_at_dynamic_stride_match_the_streak_census() {
     const SLOT: u8 = 3;
+    const VERTEX_OFFSET: usize = 64;
     const INDEX_OFFSET: usize = 256;
+    const START_INDEX: u32 = 3;
     const INDICES: [u16; 6] = [0, 1, 2, 2, 1, 3];
     let dir = TempDir::new("indexed-float-positions");
     let source = UI_MSL.replace("float4(in.position,", "float4(in.position / 32768.0,");
@@ -591,7 +595,13 @@ fn indexed_float_positions_at_dynamic_stride_match_the_streak_census() {
         .create_render_target_2d(WIDTH, HEIGHT, PixelFormat::Rgba8Unorm)
         .expect("colour target");
     let target_id = transport.register_render_target(&target).unwrap();
-    let indices: Vec<_> = INDICES.into_iter().flat_map(u16::to_le_bytes).collect();
+    // The skipped prefix is a degenerate triangle, so fetching from the
+    // start of the view instead of START_INDEX leaves half the quad missing.
+    let indices: Vec<_> = [0; START_INDEX as usize]
+        .into_iter()
+        .chain(INDICES)
+        .flat_map(u16::to_le_bytes)
+        .collect();
     page.write(INDEX_OFFSET, &indices);
     // SAFETY: the aligned page outlives both submissions and is unregistered below.
     let vertex_id = unsafe { transport.register_zerocopy(page.raw(), 16 * 1024) }.unwrap();
@@ -609,7 +619,7 @@ fn indexed_float_positions_at_dynamic_stride_match_the_streak_census() {
         .into_iter()
         .enumerate()
         {
-            let at = index * STRIDE as usize;
+            let at = VERTEX_OFFSET + index * STRIDE as usize;
             page.write(at, &DRAWN);
             page.write(at + POSITION_OFFSET as usize, &x.to_le_bytes());
             page.write(at + POSITION_OFFSET as usize + 4, &y.to_le_bytes());
@@ -651,7 +661,7 @@ fn indexed_float_positions_at_dynamic_stride_match_the_streak_census() {
                 buffers: vec![VertexBuffer {
                     allocation_id: ALLOC_VERTICES,
                     generation: 1,
-                    offset: 0,
+                    offset: VERTEX_OFFSET as u64,
                     stride: STRIDE,
                     length: 4 * u64::from(STRIDE),
                 }],
@@ -663,10 +673,10 @@ fn indexed_float_positions_at_dynamic_stride_match_the_streak_census() {
                 length: indices.len() as u64,
                 format: IndexFormat::Uint16,
             }),
-            CommandV3::DrawIndexed(DrawIndexedState {
-                index_count: INDICES.len() as u32,
+            CommandV3::DrawIndexedInstanced(DrawIndexedInstanced {
+                index_count_per_instance: INDICES.len() as u32,
                 instance_count: 1,
-                start_index: 0,
+                start_index: START_INDEX,
                 base_vertex: 0,
                 start_instance: 0,
             }),
@@ -691,12 +701,19 @@ fn indexed_float_positions_at_dynamic_stride_match_the_streak_census() {
             expected_rows,
             "right position {right}: {rows:?}"
         );
-        assert_eq!(
-            pixel_at(&pixels, WIDTH as usize / 2, HEIGHT as usize / 2),
-            DRAWN
-        );
+        let expected_right = if expected_rows == 0 { 80 } else { WIDTH as usize };
+        for y in 0..HEIGHT as usize {
+            for x in 0..WIDTH as usize {
+                assert_eq!(
+                    pixel_at(&pixels, x, y) == DRAWN,
+                    (48..expected_right).contains(&x) && (24..40).contains(&y),
+                    "right position {right} at ({x}, {y})",
+                );
+            }
+        }
         eprintln!(
-            "c86 indexed float control right={right} stretched_rows={}",
+            "indexed float control start_index={START_INDEX} vertex_offset={VERTEX_OFFSET} \
+             right={right} stretched_rows={}",
             rows.len()
         );
     }
