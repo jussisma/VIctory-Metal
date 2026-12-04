@@ -95,7 +95,7 @@
 //!
 //! ```text
 //! gpu_write_watch_armed base=0xe300000 len=0x2600000
-//! gpu_write_overlap op=CopyBufferRegion at=0x... len=0x... tail=0x... page=13 block=0x... conservative=0 before=<48 hex> after=<48 hex> seq=4351 frame=99
+//! gpu_write_overlap op=CopyBufferRegion at=0x... len=0x... tail=0x... page=13 block=0x... conservative=0 primary=1 before=<48 hex> after=<48 hex> seq=4351 frame=99
 //! ```
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -117,6 +117,15 @@ pub const ARM_ENV: &str = "VICTORY_METAL_TAIL_WATCH";
 pub const GPU_ENV: &str = "VICTORY_GPU_WRITE_WATCH";
 /// GPU overlap lines printed per boot.
 pub const MAX_GPU_REPORTS: usize = 96;
+
+/// Separate report budget for overlaps of **primary** (placed-heap) tails.
+///
+/// Cycle 84: `c84-armed1` spent the whole shared [`MAX_GPU_REPORTS`] budget on
+/// 96 conservative render-target hits of secondary resource tails by frame
+/// 914, so a later placed-heap hit (the only kind that can explain the frame
+/// arena fault) would have been silenced. Primary hits now never compete with
+/// secondary ones.
+pub const MAX_PRIMARY_GPU_REPORTS: usize = 96;
 /// GPU overlaps waiting for the completion poll that reads their `after` bytes.
 const GPU_PENDING_LIMIT: usize = 256;
 
@@ -170,6 +179,8 @@ struct GpuHit {
     page: u64,
     /// The destination extent was shaped conservatively, not derived exactly.
     conservative: bool,
+    /// The overlapped tail belongs to a placed descriptor heap.
+    primary: bool,
     /// The tail's bytes when the write was recorded.
     before: [u8; TAIL as usize],
 }
@@ -190,6 +201,8 @@ struct State {
     gpu_seen: BTreeSet<(&'static str, u64)>,
     /// GPU overlap lines printed.
     gpu_reports: u64,
+    /// Of those, lines for primary (placed-heap) tails.
+    gpu_primary_reports: u64,
     /// GPU overlaps dropped at the pending/report caps.
     gpu_refused: u64,
     /// The most recent GPU overlap line (diagnostics and tests).
@@ -541,19 +554,26 @@ pub fn note_gpu_write_shaped(
         return 0;
     };
     let first = address.saturating_sub(TAIL - 1);
-    let overlaps: Vec<(u64, u64, [u8; TAIL as usize])> = state
+    let overlaps: Vec<(u64, u64, [u8; TAIL as usize], bool)> = state
         .tails
         .range(first..end)
         .filter(|(start, _)| **start < end && address < start.saturating_add(TAIL))
-        .map(|(&start, tail)| (start, tail.range_base, tail.snapshot))
+        .map(|(&start, tail)| (start, tail.range_base, tail.snapshot, tail.primary))
         .collect();
     let mut recorded = 0;
-    for (start, range_base, before) in overlaps {
+    for (start, range_base, before, primary) in overlaps {
         let page = start & !(BLOCK - 1);
         if !state.gpu_seen.insert((op, page)) {
             continue;
         }
-        if state.gpu_pending.len() >= GPU_PENDING_LIMIT {
+        // A primary hit may exceed the pending limit by its own report budget;
+        // a flood of secondary hits never crowds it out.
+        let limit = if primary {
+            GPU_PENDING_LIMIT + MAX_PRIMARY_GPU_REPORTS
+        } else {
+            GPU_PENDING_LIMIT
+        };
+        if state.gpu_pending.len() >= limit {
             state.gpu_refused = state.gpu_refused.saturating_add(1);
             continue;
         }
@@ -565,6 +585,7 @@ pub fn note_gpu_write_shaped(
             tail: start,
             page: index,
             conservative,
+            primary,
             before,
         });
         recorded += 1;
@@ -620,7 +641,12 @@ fn gpu_flush(sequence: u64) {
     let pending: Vec<GpuHit> = state.gpu_pending.drain(..).collect();
     let mut lines = Vec::new();
     for hit in pending {
-        if state.gpu_reports >= MAX_GPU_REPORTS as u64 {
+        let full = if hit.primary {
+            state.gpu_primary_reports >= MAX_PRIMARY_GPU_REPORTS as u64
+        } else {
+            state.gpu_reports - state.gpu_primary_reports >= MAX_GPU_REPORTS as u64
+        };
+        if full {
             state.gpu_refused = state.gpu_refused.saturating_add(1);
             continue;
         }
@@ -630,15 +656,19 @@ fn gpu_flush(sequence: u64) {
             hit.before
         };
         state.gpu_reports = state.gpu_reports.saturating_add(1);
+        if hit.primary {
+            state.gpu_primary_reports = state.gpu_primary_reports.saturating_add(1);
+        }
         let block = hit.tail & !(BLOCK - 1);
         let text = format!(
-            "gpu_write_overlap op={} at={:#x} len={:#x} tail={:#x} page={} block={block:#x} conservative={} before={} after={} seq={sequence} frame={frame}",
+            "gpu_write_overlap op={} at={:#x} len={:#x} tail={:#x} page={} block={block:#x} conservative={} primary={} before={} after={} seq={sequence} frame={frame}",
             hit.op,
             hit.address,
             hit.len,
             hit.tail,
             hit.page,
             u8::from(hit.conservative),
+            u8::from(hit.primary),
             hex(&hit.before),
             hex(&after),
         );

@@ -211,3 +211,37 @@ fn the_copy_path_arithmetic_names_the_overlapping_subrange() {
     assert!(line.contains("seq=9"), "{line}");
     assert!(line.contains(&format!("tail={tail:#x}")), "{line}");
 }
+
+/// (g) Cycle 84 `c84-armed1`: 96 conservative render-target hits on secondary
+/// resource tails exhausted the shared report budget by frame 914. A later
+/// placed-heap hit must still be reported, with `primary=1`, because only a
+/// placed-heap overlap can explain the frame-arena trailer fault.
+#[test]
+fn secondary_hits_cannot_exhaust_the_placed_heap_report_budget() {
+    let _serial = armed(true);
+    let blocks = tail_watch::MAX_GPU_REPORTS as u64 + 8;
+    let resource = Block::new(blocks);
+    tail_watch::register_resource(resource.base(), blocks * BLOCK);
+    // One whole-allocation render-target write overlaps every block's tail.
+    let noted =
+        tail_watch::note_gpu_write("OMSetRenderTargets.color", resource.base(), blocks * BLOCK);
+    assert_eq!(noted, blocks, "one pending hit per secondary block");
+    tail_watch::poll(1);
+    let (reports, _, refused) = tail_watch::gpu_summary();
+    assert_eq!(reports, tail_watch::MAX_GPU_REPORTS as u64, "secondary budget spent");
+    assert_eq!(refused, 8, "the surplus secondary hits are dropped");
+    let last = tail_watch::last_gpu_report().expect("secondary lines printed");
+    assert!(last.contains("primary=0"), "{last}");
+
+    let heap = Block::new(2);
+    tail_watch::register_placed(heap.base(), 2 * BLOCK);
+    let tail = heap.base() + BLOCK - TAIL;
+    assert_eq!(tail_watch::note_gpu_write("CopyBufferRegion", tail, 8), 1);
+    tail_watch::poll(2);
+    let line = tail_watch::last_gpu_report().expect("the placed-heap hit is reported");
+    assert!(line.contains("op=CopyBufferRegion"), "{line}");
+    assert!(line.contains(&format!("tail={tail:#x}")), "{line}");
+    assert!(line.contains("primary=1"), "{line}");
+    let (reports, _, _) = tail_watch::gpu_summary();
+    assert_eq!(reports, tail_watch::MAX_GPU_REPORTS as u64 + 1);
+}
