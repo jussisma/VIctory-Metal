@@ -1987,8 +1987,43 @@ fn check_generation(range: &GuestRange) -> Result<(), ResolveError> {
     Ok(())
 }
 
+/// Checks a known writable bind range against the opt-in placed-heap watch.
+pub fn guard_uav_range(
+    operation: &'static str,
+    address: u64,
+    length: u64,
+) -> Result<(), ResolveError> {
+    use crate::descriptor::tail_watch;
+    let overlap = tail_watch::gpu_write_guard(operation, address, length);
+    tail_watch::note_gpu_write_shaped(operation, address, length, true);
+    if overlap.is_some() {
+        return Err(ResolveError::Invalid("a UAV overlaps a placed-heap page trailer"));
+    }
+    Ok(())
+}
+
+/// Checks each resolved UAV buffer range, including table bindings reused by
+/// the recording cache. The wire length includes the resolver's clamp.
+pub(super) fn guard_uav_table(
+    entries: &[DescriptorEntry],
+    table: &DescriptorTableV3,
+) -> Result<(), ResolveError> {
+    if table.kind != DescriptorKind::Uav || !crate::descriptor::tail_watch::gpu_watch_enabled() {
+        return Ok(());
+    }
+    for (guest, wire) in entries.iter().zip(&table.bindings) {
+        if let (Some(guest), Some(wire)) = (guest.as_buffer(), wire.as_buffer()) {
+            guard_uav_range("UAV.descriptor", guest.address, wire.length)?;
+        }
+    }
+    Ok(())
+}
+
 /// The wire byte offset of `[address, address + len)` inside `range`.
 fn binding_offset(range: &GuestRange, address: u64, len: u64) -> Result<u64, ResolveError> {
+    address
+        .checked_add(len)
+        .ok_or(ResolveError::Invalid("the guest address range overflows"))?;
     let within = address & (PAGE - 1);
     let end = within
         .checked_add(len)
@@ -2000,8 +2035,9 @@ fn binding_offset(range: &GuestRange, address: u64, len: u64) -> Result<u64, Res
     }
     range
         .byte_offset
-        .checked_add(within)
-        .ok_or(ResolveError::Invalid("the guest range overflows"))
+        .checked_add(end)
+        .ok_or(ResolveError::Invalid("the share offset range overflows"))?;
+    Ok(range.byte_offset + within)
 }
 
 /// Resolves and pins the range a root CBV/SRV/UAV names.

@@ -17276,12 +17276,17 @@ fn bind_abi_root_view(
         .ok_or(MetalError::InvalidArg(
             "root buffer view address overflows u64",
         ))?;
+    let usage = if slot.kind() == RootParameterKind::UnorderedAccessView {
+        MTL_RESOURCE_USAGE_READ | MTL_RESOURCE_USAGE_WRITE
+    } else {
+        MTL_RESOURCE_USAGE_READ
+    };
     pending.set(PendingAbiBinding::RootView {
         slot,
         wire_slot: usize::from(view.slot),
         address,
         resource: buffer,
-        usage: MTL_RESOURCE_USAGE_READ | MTL_RESOURCE_USAGE_WRITE,
+        usage,
     });
     Ok(())
 }

@@ -489,6 +489,8 @@ pub fn record_bind_descriptor_table(
         && last.matches(handle, slot, run.kind, &run.entries)
     {
         let table = last.table.clone();
+        bindings::guard_uav_table(&run.entries, &table)
+            .map_err(|_| ProducerError::unsupported("a UAV overlaps a placed-heap page trailer"))?;
         let space = if table.kind == victory_metal::wire_v3::DescriptorKind::Sampler {
             victory_shader::emit::SAMPLER_SPACE as u16
         } else {
@@ -538,6 +540,10 @@ pub fn record_bind_descriptor_table(
         }
     };
     let table = binding.table();
+    if bindings::guard_uav_table(&run.entries, table).is_err() {
+        binding.release();
+        return Err(ProducerError::unsupported("a UAV overlaps a placed-heap page trailer"));
+    }
     if let Err(error) = bindings::require_registered_handles(
         table,
         queue::texture_registered,

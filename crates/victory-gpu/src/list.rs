@@ -1822,6 +1822,7 @@ fn resolve_root_view_address(
     resolver: &dyn crate::native_metal::bindings::GuestRangeResolver,
     slot: u16,
     address: u64,
+    uav_operation: Option<&'static str>,
 ) -> Result<
     crate::native_metal::bindings::Resolved<victory_metal::wire_v3::RootBufferView>,
     crate::native_metal::bindings::ResolveError,
@@ -1829,18 +1830,32 @@ fn resolve_root_view_address(
     use crate::native_metal::bindings::{self, DescriptorSlot, ResolveError};
 
     let _ = this;
-    if crate::descriptor::tagged(address) {
-        return match descriptor_view_slot(crate::descriptor::view(address)) {
+    let (address, length) = if crate::descriptor::tagged(address) {
+        match descriptor_view_slot(crate::descriptor::view(address)) {
             DescriptorSlot::Live(_, binding) if binding.address != 0 && binding.len != 0 => {
-                bindings::root_buffer_view(resolver, slot, binding.address, binding.len)
+                (binding.address, Some(binding.len))
             }
-            DescriptorSlot::Unresolvable(why) => Err(ResolveError::Invalid(why)),
-            _ => Err(ResolveError::Invalid(
+            DescriptorSlot::Unresolvable(why) => return Err(ResolveError::Invalid(why)),
+            _ => return Err(ResolveError::Invalid(
                 "a root view descriptor names no live buffer",
             )),
-        };
+        }
+    } else {
+        (address, None)
+    };
+    if let Some(operation) = uav_operation {
+        // A raw root descriptor carries only an address. Only its base
+        // is known to belong to the view, even when the backing page is larger.
+        bindings::guard_uav_range(operation, address, length.unwrap_or(1))?;
     }
-    bindings::root_buffer_view_page(resolver, slot, address)
+    let resolved = match length {
+        Some(length) => bindings::root_buffer_view(resolver, slot, address, length),
+        None => bindings::root_buffer_view_page(resolver, slot, address),
+    }?;
+    if let (Some(operation), None) = (uav_operation, length) {
+        note_gpu_write_shaped(operation, address, resolved.entry.length);
+    }
+    Ok(resolved)
 }
 
 /// Resolves and pins one compute root CBV/SRV/UAV and checks the host
@@ -1879,7 +1894,7 @@ fn resolve_compute_root_view(
 /// range or an allocation the host has not registered is `E_FAIL` with a named
 /// reason, and an empty range is refused by the producer with its opcode.
 #[cfg(windows)]
-fn bind_compute_root_view(this: This, slot: u32, address: u64) {
+fn bind_compute_root_view(this: This, slot: u32, address: u64, uav: bool) {
     use crate::native_metal::{bindings, queue};
     let Ok(slot) = u16::try_from(slot) else {
         with_metal(this, |p| {
@@ -1898,7 +1913,9 @@ fn bind_compute_root_view(this: This, slot: u32, address: u64) {
         );
         return;
     };
-    let resolved = match resolve_root_view_address(this, &*resolver, slot, address) {
+    let resolved = match resolve_root_view_address(
+        this, &*resolver, slot, address, uav.then_some("UAV.root.compute"),
+    ) {
         Ok(resolved) => resolved,
         Err(error) => {
             tracing::warn!(error = %error, "a compute root view could not be resolved");
@@ -1955,7 +1972,7 @@ fn bind_compute_root_view(this: This, slot: u32, address: u64) {
 /// address resolves into. The Wire root view's offset is the exact
 /// in-allocation byte offset of the address; the host binds that offset.
 #[cfg(windows)]
-fn bind_graphics_root_view(this: This, slot: u32, address: u64) {
+fn bind_graphics_root_view(this: This, slot: u32, address: u64, uav: bool) {
     use crate::native_metal::bindings;
     let Ok(slot) = u16::try_from(slot) else {
         crate::native_metal::telemetry::note_graphics_root_argument_dropped();
@@ -1975,7 +1992,9 @@ fn bind_graphics_root_view(this: This, slot: u32, address: u64) {
         );
         return;
     };
-    let resolved = match resolve_root_view_address(this, &*resolver, slot, address) {
+    let resolved = match resolve_root_view_address(
+        this, &*resolver, slot, address, uav.then_some("UAV.root.graphics"),
+    ) {
         Ok(resolved) => resolved,
         Err(error) => {
             crate::native_metal::telemetry::note_graphics_root_argument_dropped();
@@ -3883,16 +3902,6 @@ fn bind_graphics_descriptor_table_resolved(
             }
         }
     }
-    // A UAV table's buffer entries are destinations a following draw or
-    // dispatch may write. The report is conservative (a bind is not proof of
-    // a write) and names the operation `UAV.descriptor`.
-    if run.kind == victory_metal::wire_v3::DescriptorKind::Uav {
-        for entry in &run.entries {
-            if let Some(view) = entry.as_buffer() {
-                note_gpu_write_shaped("UAV.descriptor", view.address, view.len);
-            }
-        }
-    }
     let site = crate::native_metal::list_fast::RecordSite {
         handle: this as usize,
         uploads: (!this.is_null()).then(|| metal_uploads(this)),
@@ -4014,15 +4023,6 @@ fn bind_compute_descriptor_table_resolved(
             return;
         }
     };
-    // A compute UAV table's buffer entries are destinations the following
-    // dispatch may write (`UAV.descriptor`, conservative).
-    if run.kind == victory_metal::wire_v3::DescriptorKind::Uav {
-        for entry in &run.entries {
-            if let Some(view) = entry.as_buffer() {
-                note_gpu_write_shaped("UAV.descriptor", view.address, view.len);
-            }
-        }
-    }
     let site = crate::native_metal::list_fast::RecordSite {
         handle: this as usize,
         uploads: (!this.is_null()).then(|| metal_uploads(this)),
@@ -7541,16 +7541,30 @@ mod state {
         });
     }
     /// Root constant buffer, shader resource and unordered access views.
+    pub(super) extern "system" fn compute_uav(this: This, slot: u32, address: u64) {
+        if metal() {
+            super::bind_compute_root_view(this, slot, address, true);
+            return;
+        }
+        compute_view(this, slot, address);
+    }
     pub(super) extern "system" fn compute_view(this: This, slot: u32, address: u64) {
         if metal() {
-            super::bind_compute_root_view(this, slot, address);
+            super::bind_compute_root_view(this, slot, address, false);
             return;
         }
         with_state(this, |_, s| s.set_view(true, slot, address));
     }
+    pub(super) extern "system" fn graphics_uav(this: This, slot: u32, address: u64) {
+        if metal() {
+            super::bind_graphics_root_view(this, slot, address, true);
+            return;
+        }
+        graphics_view(this, slot, address);
+    }
     pub(super) extern "system" fn graphics_view(this: This, slot: u32, address: u64) {
         if metal() {
-            super::bind_graphics_root_view(this, slot, address);
+            super::bind_graphics_root_view(this, slot, address, false);
             return;
         }
         with_state(this, |_, s| s.set_view(false, slot, address));
@@ -7954,12 +7968,14 @@ mod state {
         compute_root_signature,
         compute_table,
         compute_view,
+        compute_uav,
         discard_resource,
         graphics_constant,
         graphics_constants,
         graphics_root_signature,
         graphics_table,
         graphics_view,
+        graphics_uav,
         heaps,
         index_buffer,
         pixel_depth_order,
@@ -8449,8 +8465,8 @@ const METHODS: [(usize, *const ()); 52] = [
     (42, state::graphics_view as *const ()),      // 0x150 CBV
     (43, state::compute_view as *const ()),       // 0x158 SRV
     (44, state::graphics_view as *const ()),      // 0x160 SRV
-    (45, state::compute_view as *const ()),       // 0x168 UAV
-    (46, state::graphics_view as *const ()),      // 0x170 UAV
+    (45, state::compute_uav as *const ()),       // 0x168 UAV
+    (46, state::graphics_uav as *const ()),      // 0x170 UAV
     (47, state::index_buffer as *const ()),       // 0x178
     (48, state::vertex_buffers as *const ()),     // 0x180
     (50, state::targets as *const ()),            // 0x190
