@@ -1317,12 +1317,9 @@ fn committed_readable(at: usize, stop: usize) -> bool {
         if info.State != MEM_COMMIT || !readable(info.Protect) {
             return false;
         }
-        // Virtual memory is page-granular: advance at least a page even if a
-        // host reports a region whose length is not rounded up.
-        let page_end = cursor.saturating_add(PAGE);
-        let end = (info.BaseAddress as usize)
-            .saturating_add(info.RegionSize)
-            .max(page_end);
+        // A Windows protection or commit boundary can occur within one
+        // 64 KiB XMem page. Only the queried host region was validated.
+        let end = (info.BaseAddress as usize).saturating_add(info.RegionSize);
         if end <= cursor {
             return false;
         }
@@ -1608,14 +1605,12 @@ fn not_contiguous_at(epoch: u64, at: usize, len: usize, cause: NotContiguous) ->
 pub(crate) enum TitleCommittedCause {
     /// No share directory was configured: no file could have been created.
     ProviderOff,
-    /// A commit inside a larger host reservation, not the base of its own
-    /// allocation. Releasing it to map a share view would release memory the
-    /// title still owns, so the fresh-commit backing deliberately declines it.
+    /// The queried committed region begins inside a host reservation.
+    /// This describes its layout and does not imply an XMem caller.
     SubCommit,
-    /// The base of its own committed allocation, so the region never passed
-    /// through an `XMem` entry point (the title's own `VirtualAlloc`): no share
-    /// file exists, and remapping it now would discard bytes the guest may
-    /// already have written.
+    /// The queried region begins at the reservation base. It can be an
+    /// external allocation, an existing reservation's committed prefix, or
+    /// an XMem allocation that the backing provider declined.
     OutsideXmem,
     /// The host query did not describe the page.
     Unclassified,
@@ -1658,13 +1653,12 @@ pub(crate) fn title_committed_refusals() -> [u64; TitleCommittedCause::NAMES.len
 fn classify_title_committed(
     provider_configured: bool,
     info: Option<MEMORY_BASIC_INFORMATION>,
-    at: usize,
 ) -> TitleCommittedCause {
     if !provider_configured {
         return TitleCommittedCause::ProviderOff;
     }
     match info {
-        Some(info) if info.BaseAddress as usize == at && info.AllocationBase as usize == at => {
+        Some(info) if info.BaseAddress == info.AllocationBase => {
             TitleCommittedCause::OutsideXmem
         }
         Some(_) => TitleCommittedCause::SubCommit,
@@ -1675,11 +1669,10 @@ fn classify_title_committed(
 /// Classifies and counts one `TitleCommitted` refusal at the first unshown
 /// page, then returns it unchanged.
 ///
-/// This never creates a share file and never remaps the page: it only names
-/// why the page has no backing, which is what tells "the title's own
-/// `VirtualAlloc`" from "a commit inside a reservation the backing declines".
+/// This classifies the queried layout. A backing decision requires the
+/// allocation's actual provenance and cannot be inferred at bind time.
 fn title_committed(at: usize) -> ResolveError {
-    let cause = classify_title_committed(directory().is_some(), query(at), at);
+    let cause = classify_title_committed(directory().is_some(), query(at));
     let index = match cause {
         TitleCommittedCause::ProviderOff => 0,
         TitleCommittedCause::SubCommit => 1,
@@ -1768,8 +1761,9 @@ pub(crate) fn resolve_guest_range(at: usize, len: usize) -> Result<Lease, Resolv
             // A page no view shows may still be committed guest memory (the
             // title's own allocator): name that precisely instead of reading
             // like an `xmem` miss. Still a refusal, never a fabricated range.
-            return Err(if committed_readable(page, stop) {
-                title_committed(page)
+            let first_unbacked_byte = page.max(at);
+            return Err(if committed_readable(first_unbacked_byte, end) {
+                title_committed(first_unbacked_byte)
             } else {
                 ResolveError::NotMapped
             });
@@ -2565,25 +2559,44 @@ mod tests {
         }
         let at = 0x10_0000usize;
         assert_eq!(
-            classify_title_committed(false, Some(description(at, at)), at),
+            classify_title_committed(false, Some(description(at, at))),
             TitleCommittedCause::ProviderOff,
             "no share directory: no file could exist"
         );
         assert_eq!(
-            classify_title_committed(true, Some(description(at, at)), at),
+            classify_title_committed(true, Some(description(at, at))),
             TitleCommittedCause::OutsideXmem,
             "its own committed allocation, not a share commit"
         );
         assert_eq!(
-            classify_title_committed(true, Some(description(at, at - PAGE)), at),
+            classify_title_committed(true, Some(description(at, at - PAGE))),
             TitleCommittedCause::SubCommit,
             "inside a larger committed allocation"
         );
         assert_eq!(
-            classify_title_committed(true, None, at),
+            classify_title_committed(true, None),
             TitleCommittedCause::Unclassified,
             "the host did not describe the page"
         );
+    }
+
+    #[test]
+    fn c89_committed_range_stops_at_host_page_boundary() {
+        let _serial = serial();
+        let _share = ShareDirectory::unconfigured();
+        // SAFETY: this test owns the reservation and commits only its prefix.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), PAGE, MEM_RESERVE, PAGE_NOACCESS) };
+        assert!(!base.is_null());
+        let committed = PAGE / 4;
+        let prefix = unsafe { VirtualAlloc(base, committed, MEM_COMMIT, PAGE_READWRITE) };
+        assert_eq!(prefix, base);
+        let at = base as usize + committed - 4;
+        let contained = resolve_guest_range(at, 4).unwrap_err();
+        let crossing = resolve_guest_range(at, 8).unwrap_err();
+        // SAFETY: releases the complete reservation created above.
+        assert_ne!(unsafe { super::VirtualFree(base, 0, MEM_RELEASE) }, 0);
+        assert_eq!(contained, ResolveError::TitleCommitted);
+        assert_eq!(crossing, ResolveError::NotMapped);
     }
 
     /// A provider-off session still refuses committed title memory, names the
