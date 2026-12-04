@@ -1771,3 +1771,39 @@ telemetry or world capture. The GPU lock was released, but a Wine server
 from the diagnostic and the final-run Wine process remained in macOS state
 `U` after `SIGKILL`. The survival, cleanliness and lit-world gates remain
 open; `main` and the release tag were not advanced.
+
+**December 4 post-reboot validation.** At `a658e287` (including `0c3a9803`),
+both full matrices finished at 21 passed / 1 failed. The only failure was
+the pre-existing frame-pacing test's wall-clock assumption: a zero-timeout
+poll can legally succeed if the next tick has already passed. The focused
+frame tests reproduced the failure. `7856a5fa` replaced the timing assumptions
+with test-only virtual time; production timing policy is unchanged. The
+focused frame tests passed 3/3, and the full matrix passed **22/22, 0 failed**,
+including both builds, `git diff --check`, the GPU library (755 passed, one
+ignored), the focused volume upload test (1/1), and the locked Metal copy
+round-trip target (7/7).
+
+**December 4 `c93-final`.** The binary hashes matched before and after the
+run. The macOS screen was locked, the consent driver recorded no crossing,
+and the capture loop produced zero PNGs. The launcher reported
+`presenting-timeout`, 15,734 presents, guest exit 143 (timeout), host exit 1,
+and zero host submission refusals. The runner correctly marked the boot
+invalid (`consent-never-crossed`). GPU time covered 15,734 command buffers
+with a 4 ms maximum and `slow=0`; host telemetry p50/p95/p99 was
+0.001/0.421/0.453 ms, and window pacing was 33.349/34.821/35.329 ms.
+Pipeline timing recorded 11,317 requests (533 ms maximum). The sparse probe
+CRC was unchanged from frame 180 through the final sample at frame 15,600.
+GPU fault tracing was not armed, so `errors` was not measured; without PNGs,
+`streak_bands` was not measured either.
+
+The structured guest scan found 53 execute profiles, one startup no-present
+sentinel at frame 70, and 23 sampled XMem committed-refusal warnings while the
+guest continued to present. The `+0x23cf683` exception marker was not seen, but
+the transition was not exercised. Its trigger remains unproven; there is no
+transition fix or `c93-final2` result. The GPU lock was released and no guest,
+host, or Wine server remained. Keep the screen unlocked for the next run and
+arm `VICTORY_METAL_GPU_FAULT_TRACE=1`; the post-consent survival, streak, and
+lit-world gates still block release.
+
+Evidence: `.swarm/logs/c93-post-reboot-validation{,-retry,-final}.log` and
+`.swarm/logs/c93-final/` with its sibling runner, driver, and shot-loop logs.
