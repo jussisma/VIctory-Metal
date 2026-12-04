@@ -499,6 +499,60 @@ fn the_test_format_matches_the_guest_code() {
 }
 
 #[test]
+fn narrow_rgba32_readbacks_write_only_the_requested_bytes() {
+    let mut destination = HostPage::zeroed(PAGE);
+    destination.write(0, &[0xcc; 512]);
+    let transport = DirectMetalTransport::new().expect("Metal device for readback proof");
+    // SAFETY: the aligned destination page outlives the transport and GPU work.
+    let destination_id =
+        unsafe { transport.register_zerocopy(destination.raw(), PAGE) }.expect("destination page");
+    let input: [u8; 80] = std::array::from_fn(|i| (3 * i + 1) as u8);
+    let copies = [(TEXTURE_HANDLE, 5, 0), (PRIVATE_TEXTURE_HANDLE, 1, 256)];
+    let mut commands = Vec::new();
+    for (handle, width, offset) in copies {
+        let desc = TextureDesc {
+            format: TextureFormat::Rgba32Float,
+            ..r16(width, 1)
+        };
+        transport.register_registry_texture(handle, desc).expect("RGBA32 texture");
+        let byte_count = width as usize * 16;
+        transport
+            .upload_registry_texture_region(
+                handle,
+                TextureSubresource::single(0, 0),
+                &input[..byte_count],
+                byte_count,
+                [0; 3],
+                [width, 1, 1],
+            )
+            .expect("upload the test texels");
+        commands.push(CommandV3::CopyTextureToBuffer(CopyTextureToBuffer {
+            source_allocation_id: handle,
+            source_generation: GENERATION,
+            destination_allocation_id: DESTINATION_HANDLE,
+            destination_generation: GENERATION,
+            offset,
+            bytes_per_row: 256,
+            bytes_per_image: 0,
+            extent: [width, 1, 1],
+            mip_level: 0,
+            slice: 0,
+            origin: [0; 3],
+        }));
+    }
+    let textures = copies.map(|(handle, _, _)| (handle, VmBufferId(handle)));
+    assert_eq!(
+        submit(&transport, 1, commands, &[(DESTINATION_HANDLE, destination_id)], &textures),
+        ReplyStatus::Ok
+    );
+    wait(&transport);
+    let mut expected = [0xcc; 512];
+    expected[..80].copy_from_slice(&input);
+    expected[256..272].copy_from_slice(&input[..16]);
+    assert_eq!(&destination.bytes()[..512], &expected);
+}
+
+#[test]
 fn a_compressed_readback_fits_two_pitched_block_rows_at_the_end_of_a_buffer() {
     const EXTENT: [u32; 3] = [8, 8, 1];
     const PITCH: usize = 32;

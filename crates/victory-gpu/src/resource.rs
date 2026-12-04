@@ -612,14 +612,33 @@ fn place<'a>(
 pub(crate) struct Memory {
     ptr: NonNull<u8>,
     layout: Layout,
-    /// Set when the memory came from the title's allocator, with the
-    /// allocation attributes and the routine that takes it back.
-    title: Option<(u64, FreeRoutine)>,
+    allocation: MemoryAllocation,
+}
+
+enum MemoryAllocation {
+    Runtime,
+    Title(u64, FreeRoutine),
+    #[cfg(windows)]
+    SharedReadback(u64, ReadbackFree),
 }
 
 pub type AllocRoutine = extern "system" fn(usize, u64) -> *mut c_void;
 pub type FreeRoutine = extern "system" fn(*mut c_void, u64);
 static ALLOCATOR: std::sync::OnceLock<(AllocRoutine, FreeRoutine)> = std::sync::OnceLock::new();
+
+#[cfg(windows)]
+type ReadbackAlloc = fn(size: usize, alignment: usize) -> Option<(NonNull<u8>, u64)>;
+#[cfg(windows)]
+type ReadbackFree = fn(NonNull<u8>, u64);
+#[cfg(windows)]
+static READBACK_ALLOCATOR: std::sync::OnceLock<(ReadbackAlloc, ReadbackFree)> =
+    std::sync::OnceLock::new();
+
+/// Installs the provider for newly created, resource-owned Metal readback buffers.
+#[cfg(windows)]
+pub fn use_readback_allocator(allocate: ReadbackAlloc, free: ReadbackFree) {
+    let _ = READBACK_ALLOCATOR.set((allocate, free));
+}
 
 /// Tests choose the allocator: `Some(None)` forces the host path,
 /// `Some(Some(pair))` installs one, `None` uses [`ALLOCATOR`].
@@ -696,6 +715,8 @@ fn allocation_attributes(info: AllocationInfo, memory: u64) -> u64 {
 const CACHEABLE: u64 = 3;
 /// The memory type field's write-combined value (GPU-only memory).
 const WRITE_COMBINED: u64 = 1;
+#[cfg(any(windows, test, target_os = "macos"))]
+const READBACK_HEAP: u32 = 3;
 
 fn resource_attributes(info: AllocationInfo, heap_kind: u32) -> u64 {
     const DEFAULT_HEAP: u32 = 1;
@@ -714,9 +735,13 @@ fn descriptor_attributes(info: AllocationInfo) -> u64 {
 }
 
 impl Memory {
-    /// A committed resource's memory: from the title's allocator if the
-    /// runtime named one, else our own; zeroed either way.
-    fn for_resource(info: AllocationInfo, heap_kind: u32) -> Result<Memory, HRESULT> {
+    /// Metal readback buffers own a fresh share mapping. Other committed
+    /// resources use the title allocator, or zeroed runtime memory if absent.
+    fn for_resource(info: AllocationInfo, heap_kind: u32, _dimension: u32) -> Result<Memory, HRESULT> {
+        #[cfg(windows)]
+        if let Some(memory) = Self::shared_readback(info, _dimension, heap_kind) {
+            return Ok(memory);
+        }
         let Some((alloc, free)) = allocator() else {
             return Memory::new(info);
         };
@@ -730,7 +755,30 @@ impl Memory {
         Ok(Memory {
             ptr,
             layout,
-            title: Some((attributes, free)),
+            allocation: MemoryAllocation::Title(attributes, free),
+        })
+    }
+
+    #[cfg(windows)]
+    fn shared_readback(info: AllocationInfo, dimension: u32, heap_kind: u32) -> Option<Self> {
+        if dimension != BUFFER
+            || heap_kind != READBACK_HEAP
+            || crate::backend::GpuBackend::from_env() != crate::backend::GpuBackend::Metal
+        {
+            return None;
+        }
+        let &(allocate, free) = READBACK_ALLOCATOR.get()?;
+        let layout =
+            Layout::from_size_align(info.size.try_into().ok()?, info.alignment.try_into().ok()?)
+                .ok()?;
+        if layout.size() == 0 {
+            return None;
+        }
+        let (ptr, id) = allocate(layout.size(), layout.align())?;
+        Some(Self {
+            ptr,
+            layout,
+            allocation: MemoryAllocation::SharedReadback(id, free),
         })
     }
 
@@ -769,7 +817,7 @@ impl Memory {
         Ok(Memory {
             ptr,
             layout,
-            title: Some((attributes, free)),
+            allocation: MemoryAllocation::Title(attributes, free),
         })
     }
 
@@ -780,7 +828,7 @@ impl Memory {
     /// Whether the memory came from the title's allocator (rather than the
     /// host fallback).
     pub(crate) fn from_title_allocator(&self) -> bool {
-        self.title.is_some()
+        matches!(self.allocation, MemoryAllocation::Title(..))
     }
 
     fn new(info: AllocationInfo) -> Result<Memory, HRESULT> {
@@ -803,7 +851,7 @@ impl Memory {
         Ok(Memory {
             ptr,
             layout,
-            title: None,
+            allocation: MemoryAllocation::Runtime,
         })
     }
 }
@@ -818,10 +866,12 @@ impl Drop for Memory {
             0,
             "gpu.memory.free",
         );
-        match self.title {
-            Some((attributes, free)) => free(self.ptr.as_ptr().cast(), attributes),
+        match self.allocation {
+            MemoryAllocation::Title(attributes, free) => free(self.ptr.as_ptr().cast(), attributes),
+            #[cfg(windows)]
+            MemoryAllocation::SharedReadback(id, free) => free(self.ptr, id),
             // SAFETY: allocated in `new` with this layout.
-            None => unsafe { dealloc(self.ptr.as_ptr(), self.layout) },
+            MemoryAllocation::Runtime => unsafe { dealloc(self.ptr.as_ptr(), self.layout) },
         }
     }
 }
@@ -1073,6 +1123,27 @@ enum Backing {
     },
     /// Memory the title mapped itself, at this address.
     Address(*mut u8),
+}
+
+/// The resource creation path and D3D12 heap type, captured while the
+/// resource object still owns its backing.
+#[cfg(windows)]
+fn resource_backing_provenance(resource: &Resource) -> (&'static str, u32) {
+    let origin = match &resource.backing {
+        Backing::Committed(memory) => match memory.allocation {
+            MemoryAllocation::Title(..) => "committed-xmem-allocator",
+            MemoryAllocation::Runtime => "committed-runtime-allocator",
+            MemoryAllocation::SharedReadback(..) => "committed-shared-readback",
+        },
+        Backing::Placed { .. } => "placed-heap",
+        Backing::Address(_) => "placed-address",
+    };
+    (origin, resource.heap.kind)
+}
+
+#[cfg(windows)]
+pub(crate) fn backing_provenance(this: This) -> (&'static str, u32) {
+    resource_backing_provenance(resource(this))
 }
 
 impl Drop for Backing {
@@ -3774,6 +3845,14 @@ fn register_native_buffer(resource: &Resource, desc: &ResourceDesc) -> HRESULT {
         Ok(range) => range,
         Err(error) => {
             telemetry::note_registration_failure();
+            let (origin, heap_kind) = resource_backing_provenance(resource);
+            tracing::warn!(
+                address = format_args!("{address:#x}"),
+                bytes = len,
+                origin,
+                heap_kind,
+                "buffer-registration-refused: resource backing provenance"
+            );
             // Name the branch that rejected the range: the heap table, the
             // title-mapped address table, or the share table. A heap this
             // backend created that has no host-visible backing says so by
@@ -4091,7 +4170,7 @@ fn create_committed_impl(
         heap = heap.kind,
         "committed resource"
     );
-    let memory = match Memory::for_resource(info, heap.kind) {
+    let memory = match Memory::for_resource(info, heap.kind, desc.dimension) {
         Ok(memory) => memory,
         Err(hr) => return hr,
     };
@@ -4632,7 +4711,11 @@ extern "system" fn gpu_address(this: This) -> u64 {
         static ONCE: [std::sync::Once; 2] = [std::sync::Once::new(), std::sync::Once::new()];
         let backing = match r.backing {
             Backing::Committed(ref m) => {
-                format!("committed, attributes {:?}", m.title.map(|(a, _)| a))
+                let attributes = match m.allocation {
+                    MemoryAllocation::Title(attributes, _) => Some(attributes),
+                    _ => None,
+                };
+                format!("committed, attributes {attributes:?}")
             }
             Backing::Placed { offset, .. } => format!("placed in a heap at {offset:#x}"),
             Backing::Address(_) => "at a title address".into(),
@@ -5282,7 +5365,6 @@ fn plan_subresource_upload(
 /// title write, and uploading them back would only replay the readback.
 #[cfg(any(windows, test, target_os = "macos"))]
 fn note_mapped_texture_write(this: This, subresource: u32, written: *const c_void) {
-    const READBACK_HEAP: u32 = 3;
     if !written.is_null() {
         // SAFETY: the title passes a `D3D12_RANGE` (two `usize`s) or null.
         let [begin, end] = unsafe { written.cast::<[usize; 2]>().read_unaligned() };

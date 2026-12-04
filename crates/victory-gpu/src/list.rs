@@ -1918,7 +1918,20 @@ fn bind_compute_root_view(this: This, slot: u32, address: u64, uav: bool) {
     ) {
         Ok(resolved) => resolved,
         Err(error) => {
-            tracing::warn!(error = %error, "a compute root view could not be resolved");
+            let backing_table = if address == 0 {
+                "none"
+            } else {
+                crate::resource::guest_range_branch(address, 1).name()
+            };
+            tracing::warn!(
+                address = format_args!("{address:#x}"),
+                uav,
+                slot,
+                backing_table,
+                allocation_event = ?crate::guest_va::allocation_event(address as usize),
+                error = %error,
+                "a compute root view could not be resolved"
+            );
             let refusal = ComputeBindingRefusal::Unresolved(error);
             with_metal(this, |_| {
                 Err(refusal.producer_error("a compute root view could not be resolved"))
@@ -5515,6 +5528,15 @@ extern "system" fn copy_texture_region(
                     plan.needed.max(1),
                 )
                 .map_err(|error| {
+                    let (origin, heap_kind) = crate::resource::backing_provenance(dst.resource);
+                    tracing::warn!(
+                        address = format_args!("{upload_address:#x}"),
+                        bytes = plan.needed,
+                        origin,
+                        heap_kind,
+                        allocation_event = ?crate::guest_va::allocation_event(upload_address as usize),
+                        "readback destination backing provenance"
+                    );
                     note_readback_footprint_refused(&dst, &src, [x, y, z], unsafe {
                         source_box.as_ref()
                     });

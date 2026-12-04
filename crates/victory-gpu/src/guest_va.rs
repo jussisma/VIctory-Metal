@@ -1100,6 +1100,16 @@ pub fn extent_at(at: usize) -> Option<usize> {
     ledger().extent_at(at).map(|(_, len)| len)
 }
 
+/// The newest tracked transition covering an address, when the opt-in
+/// ledger is armed. An absent transition does not establish provenance.
+#[cfg(windows)]
+pub fn allocation_event(at: usize) -> Option<Transition> {
+    if at == 0 || !enabled() {
+        return None;
+    }
+    ledger().page_last(at).filter(|event| event.contains(at))
+}
+
 /// The startup line: whether the trace is on and which address it will
 /// answer for. `None` when the trace is off, so a disarmed boot prints
 /// nothing.

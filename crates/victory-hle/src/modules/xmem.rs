@@ -47,6 +47,10 @@ pub(crate) fn install_share_resolver() {
     share::install_if_metal();
 }
 
+pub(crate) fn install_readback_allocator() {
+    victory_gpu::resource::use_readback_allocator(share::allocate_readback, share::free_readback);
+}
+
 const MIB: usize = 1 << 20;
 
 /// Whether we run under Wine (its ntdll exports `wine_get_version`).

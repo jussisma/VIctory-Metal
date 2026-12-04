@@ -20,6 +20,8 @@ extern "system" fn create_device(
     #[cfg(windows)]
     victory_gpu::resource::use_allocator(super::xmem::XMemAlloc, super::xmem::XMemFree);
     #[cfg(windows)]
+    super::xmem::install_readback_allocator();
+    #[cfg(windows)]
     victory_gpu::resource::use_page_mapper(super::xmem::map_alias);
     // The native backend resolves guest bindings through the share resolver.
     // It must exist before the device creates its first resource: a session

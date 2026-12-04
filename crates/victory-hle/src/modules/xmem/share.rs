@@ -81,6 +81,7 @@ use std::ffi::c_void;
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 #[cfg(not(test))]
@@ -89,7 +90,9 @@ use std::sync::OnceLock;
 use windows_sys::Win32::System::Memory::{
     MapViewOfFile3, MEMORY_BASIC_INFORMATION, MEM_COMMIT, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER,
     MEM_RESERVE, MEM_RESERVE_PLACEHOLDER, PAGE_GUARD, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc2,
-    VirtualFree, VirtualQueryEx,
+    VirtualFree, VirtualQueryEx, MEM_ADDRESS_REQUIREMENTS, MEM_EXTENDED_PARAMETER,
+    MEM_PRESERVE_PLACEHOLDER, MEMORY_MAPPED_VIEW_ADDRESS, MemExtendedParameterAddressRequirements,
+    UnmapViewOfFile2,
 };
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
@@ -973,6 +976,124 @@ pub(crate) fn configured() -> bool {
     directory().is_some()
 }
 
+/// Allocates a fresh view for a committed D3D12 readback buffer. The buffer
+/// owns the view and Metal writes directly to the same file-backed bytes.
+pub(super) fn allocate_readback(size: usize, alignment: usize) -> Option<(NonNull<u8>, u64)> {
+    let Ok(section) = section(size) else {
+        return None;
+    };
+    let (low, high) = super::address_range(super::GRAPHICS);
+    let mut requirements = MEM_ADDRESS_REQUIREMENTS {
+        LowestStartingAddress: low as *mut c_void,
+        HighestEndingAddress: high as *mut c_void,
+        Alignment: alignment.max(PAGE),
+    };
+    let mut parameter = MEM_EXTENDED_PARAMETER::default();
+    parameter.Anonymous1._bitfield = MemExtendedParameterAddressRequirements as u64;
+    parameter.Anonymous2.Pointer = (&raw mut requirements).cast();
+    // SAFETY: this reserves fresh address space, owned only by this call.
+    let placeholder = unsafe {
+        VirtualAlloc2(
+            GetCurrentProcess(),
+            std::ptr::null(),
+            section.map_size,
+            MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+            PAGE_NOACCESS,
+            &mut parameter,
+            1,
+        )
+    };
+    let Some(address) = NonNull::new(placeholder.cast::<u8>()) else {
+        discard(section);
+        return None;
+    };
+    let at = address.as_ptr() as usize;
+    if !map_section_placeholder(at, &section) {
+        // SAFETY: an unsuccessful map leaves the reservation owned here.
+        unsafe { VirtualFree(placeholder, 0, MEM_RELEASE) };
+        discard(section);
+        return None;
+    }
+
+    let id = section.share.as_ref().expect("a file-backed section").id;
+    let len = section.map_size;
+    victory_gpu::title_memory_remapped(at, len);
+    victory_gpu::guest_va::record_detail(
+        victory_gpu::guest_va::Op::Map,
+        at,
+        len,
+        PAGE_READWRITE,
+        "xmem.readback",
+        Arc::as_ptr(&section) as u64,
+    );
+    let mut physical = super::physical();
+    physical.views.insert(at, (len, super::Slice { section, index: 0 }));
+    physical.views_changed();
+    tracing::info!(
+        address = format_args!("{at:#x}"),
+        bytes = size,
+        allocation = id,
+        "allocated share-backed committed readback buffer"
+    );
+    Some((address, id))
+}
+
+/// Retires only the view originally allocated for this buffer. Its file ID
+/// stays unique for the session, including any outstanding host reference.
+pub(super) fn free_readback(address: NonNull<u8>, id: u64) {
+    let at = address.as_ptr() as usize;
+    let mut physical = super::physical();
+    let Some((len, slice)) = physical.views.get(&at) else {
+        return;
+    };
+    if slice.index != 0
+        || *len != slice.section.map_size
+        || slice.section.share.as_ref().is_none_or(|share| share.id != id)
+    {
+        return;
+    }
+    // SAFETY: this is the provider's original mapped view and the view table
+    // is locked until the reservation is released.
+    let unmapped = unsafe {
+        UnmapViewOfFile2(
+            GetCurrentProcess(),
+            MEMORY_MAPPED_VIEW_ADDRESS { Value: address.as_ptr().cast() },
+            MEM_PRESERVE_PLACEHOLDER,
+        )
+    };
+    if unmapped == 0 {
+        tracing::warn!(id, error = %io::Error::last_os_error(), "readback unmap failed");
+        return;
+    }
+    let len = *len;
+    physical.views.remove(&at);
+    physical.views_changed();
+    victory_gpu::title_memory_remapped(at, len);
+    // SAFETY: the unmap restored the reservation, which this buffer owns.
+    if unsafe { VirtualFree(address.as_ptr().cast(), 0, MEM_RELEASE) } == 0 {
+        tracing::warn!(id, error = %io::Error::last_os_error(), "readback reservation release failed");
+    }
+}
+
+/// Replaces a reservation owned by the caller with the section's full view.
+fn map_section_placeholder(at: usize, section: &Section) -> bool {
+    // SAFETY: the caller holds a fresh placeholder of this section's size.
+    let view = unsafe {
+        MapViewOfFile3(
+            section.handle,
+            GetCurrentProcess(),
+            at as *const c_void,
+            0,
+            section.map_size,
+            MEM_REPLACE_PLACEHOLDER,
+            PAGE_READWRITE,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    view.Value as usize == at
+}
+
 /// Backs a new physical-page section of `size` bytes with a file in the
 /// configured directory and maps it.
 ///
@@ -1240,21 +1361,7 @@ pub(crate) fn back_committed_region(
         discard(section);
         return restore_or_lost(at, map_size);
     }
-    // SAFETY: the placeholder above, replaced by a view of our own section.
-    let view = unsafe {
-        MapViewOfFile3(
-            section.handle,
-            GetCurrentProcess(),
-            at as *const c_void,
-            0,
-            map_size,
-            MEM_REPLACE_PLACEHOLDER,
-            PAGE_READWRITE,
-            std::ptr::null_mut(),
-            0,
-        )
-    };
-    if view.Value as usize != at {
+    if !map_section_placeholder(at, &section) {
         // SAFETY: the placeholder above; release it before restoring.
         unsafe { VirtualFree(at as *mut c_void, 0, MEM_RELEASE) };
         discard(section);
@@ -1672,7 +1779,8 @@ fn classify_title_committed(
 /// This classifies the queried layout. A backing decision requires the
 /// allocation's actual provenance and cannot be inferred at bind time.
 fn title_committed(at: usize) -> ResolveError {
-    let cause = classify_title_committed(directory().is_some(), query(at));
+    let region = query(at);
+    let cause = classify_title_committed(directory().is_some(), region);
     let index = match cause {
         TitleCommittedCause::ProviderOff => 0,
         TitleCommittedCause::SubCommit => 1,
@@ -1693,6 +1801,10 @@ fn title_committed(at: usize) -> ResolveError {
             counter = "xmem_title_committed_refusals",
             count,
             cause = TitleCommittedCause::NAMES[index],
+            address = format_args!("{at:#x}"),
+            allocation_base = format_args!("{:#x}", region.map_or(0, |info| info.AllocationBase as usize)),
+            region_base = format_args!("{:#x}", region.map_or(0, |info| info.BaseAddress as usize)),
+            allocation_event = ?victory_gpu::guest_va::allocation_event(at),
             "xmem share resolver: committed title memory has no share file"
         );
     }
@@ -2392,6 +2504,40 @@ mod tests {
         fn drop(&mut self) {
             DIRECTORY_OVERRIDE.with(|slot| *slot.borrow_mut() = self.0.take());
         }
+    }
+
+    #[test]
+    fn readback_buffers_share_exact_bytes_and_release_only_their_own_view() {
+        let _serial = serial();
+        let directory = tempfile::tempdir().expect("a temporary directory");
+        let _share = ShareDirectory::configured(directory.path());
+        let (guest, id) = allocate_readback(PAGE + 80, 2 * PAGE).expect("a readback view");
+        let at = guest.as_ptr() as usize;
+        assert_eq!(at % (2 * PAGE), 0);
+        assert!(((1usize << 32)..(1usize << 40)).contains(&at));
+        let lease = resolve_guest_range(at + PAGE, 80).expect("the last 80 bytes resolve");
+        assert_eq!(lease.range.id, id);
+        assert_eq!(lease.range.offset, PAGE as u64);
+        assert!(matches!(
+            resolve_guest_range(at + PAGE, 81),
+            Err(ResolveError::OutOfBounds)
+        ));
+        let alias = lease.section.whole().expect("a second mapping of the backing");
+        // SAFETY: both owned mappings cover this range and no other thread
+        // reads or writes their bytes during this test.
+        unsafe {
+            ((alias + PAGE) as *mut u8).write_bytes(0xb7, 80);
+            assert_eq!(std::slice::from_raw_parts(guest.as_ptr().add(PAGE - 1), 81), {
+                let mut expected = [0xb7; 81];
+                expected[0] = 0;
+                expected
+            });
+        }
+        free_readback(guest, id + 1);
+        assert_eq!(resolve_guest_range(at, 1).unwrap().range.id, id);
+        free_readback(guest, id);
+        assert!(matches!(resolve_guest_range(at, 1), Err(ResolveError::NotMapped)));
+        assert!(lease.path().is_file(), "the host can still open the unique file");
     }
 
     /// Every build, the diagnostics guest included, takes the share path when
