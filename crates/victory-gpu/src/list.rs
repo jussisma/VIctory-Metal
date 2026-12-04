@@ -3883,6 +3883,16 @@ fn bind_graphics_descriptor_table_resolved(
             }
         }
     }
+    // A UAV table's buffer entries are destinations a following draw or
+    // dispatch may write. The report is conservative (a bind is not proof of
+    // a write) and names the operation `UAV.descriptor`.
+    if run.kind == victory_metal::wire_v3::DescriptorKind::Uav {
+        for entry in &run.entries {
+            if let Some(view) = entry.as_buffer() {
+                note_gpu_write_shaped("UAV.descriptor", view.address, view.len);
+            }
+        }
+    }
     let site = crate::native_metal::list_fast::RecordSite {
         handle: this as usize,
         uploads: (!this.is_null()).then(|| metal_uploads(this)),
@@ -4004,6 +4014,15 @@ fn bind_compute_descriptor_table_resolved(
             return;
         }
     };
+    // A compute UAV table's buffer entries are destinations the following
+    // dispatch may write (`UAV.descriptor`, conservative).
+    if run.kind == victory_metal::wire_v3::DescriptorKind::Uav {
+        for entry in &run.entries {
+            if let Some(view) = entry.as_buffer() {
+                note_gpu_write_shaped("UAV.descriptor", view.address, view.len);
+            }
+        }
+    }
     let site = crate::native_metal::list_fast::RecordSite {
         handle: this as usize,
         uploads: (!this.is_null()).then(|| metal_uploads(this)),
@@ -4868,6 +4887,55 @@ fn buffer_range(buffer: This, offset: u64, len: u64) -> Option<*mut u8> {
     Some(unsafe { data.add(offset as usize) })
 }
 
+/// Notes one GPU write destination against the live page-tail registry.
+///
+/// Called after the producer accepted the command and before submission. The
+/// check is arithmetic over the registry (`VICTORY_GPU_WRITE_WATCH`); it does
+/// not read or wait for GPU work.
+#[cfg(windows)]
+fn note_gpu_write(op: &'static str, address: u64, len: u64) {
+    crate::descriptor::tail_watch::note_gpu_write(op, address, len);
+}
+
+/// [`note_gpu_write`] for a conservatively shaped texture destination.
+#[cfg(windows)]
+fn note_gpu_write_shaped(op: &'static str, address: u64, len: u64) {
+    crate::descriptor::tail_watch::note_gpu_write_shaped(op, address, len, true);
+}
+
+/// Refuses a GPU write destination that would touch a placed descriptor-heap
+/// page trailer (the frame-arena aliasing the live frame-arena fault shows).
+///
+/// Returns the overlapped tail for the refusal line; `None` when clear or when
+/// `VICTORY_GPU_WRITE_WATCH` is off.
+#[cfg(windows)]
+fn gpu_write_guard(op: &'static str, address: u64, len: u64) -> Option<u64> {
+    let tail = crate::descriptor::tail_watch::gpu_write_guard(op, address, len)?;
+    // Name the would-be writer before refusing it: the refusal is the fix, the
+    // overlap line is what proves which operation and range produced it.
+    note_gpu_write(op, address, len);
+    Some(tail)
+}
+
+/// A texture's whole guest allocation as `(base, byte length)`, for a
+/// conservative GPU-destination check. `None` for a buffer or a description
+/// the layout library cannot size.
+#[cfg(windows)]
+fn texture_write_range(this: This) -> Option<(u64, u64)> {
+    let (base, desc) = crate::resource::texture_memory(this)?;
+    let size = crate::resource::texture_layout(&desc)?.size.max(1);
+    Some((base as u64, size))
+}
+
+/// [`texture_write_range`] only while the GPU-write watch is armed, so the
+/// disarmed path pays one cached boolean and derives no layout.
+#[cfg(windows)]
+fn watched_texture_range(this: This) -> Option<(u64, u64)> {
+    crate::descriptor::tail_watch::gpu_watch_enabled()
+        .then(|| texture_write_range(this))
+        .flatten()
+}
+
 /// Buffer to buffer: both are host memory, copied at submission.
 extern "system" fn copy_buffer_region(
     this: This,
@@ -4938,7 +5006,18 @@ extern "system" fn copy_buffer_region(
             )?;
             let src = crate::native_metal::producer::ResourceId::from_range(&windows[0].range)?;
             let dst = crate::native_metal::producer::ResourceId::from_range(&windows[1].range)?;
-            producer.copy_buffer(src, windows[0].offset, dst, windows[1].offset, len)
+            let destination = (dst_address as u64).saturating_add(dst_offset);
+            if gpu_write_guard("CopyBufferRegion", destination, len).is_some() {
+                return producer.refuse(
+                    "CopyBufferRegion: the destination overlaps a placed descriptor-heap page trailer",
+                    Some(victory_metal::wire_v3::OP_COPY_BUFFER),
+                );
+            }
+            let result = producer.copy_buffer(src, windows[0].offset, dst, windows[1].offset, len);
+            if result.is_ok() {
+                note_gpu_write("CopyBufferRegion", destination, len);
+            }
+            result
         }) {
             MetalRun::Forwarded => {
                 census::note_copy_bytes(len);
@@ -5366,6 +5445,15 @@ extern "system" fn copy_texture_region(
                 if let Some(handle) = crate::resource::native_texture_handle(dst.resource) {
                     crate::resource::note_copy_destination(handle);
                 }
+                let destination_range = watched_texture_range(dst.resource);
+                if let Some((base, size)) = destination_range
+                    && gpu_write_guard("CopyTextureRegion.upload", base, size).is_some()
+                {
+                    return producer.refuse(
+                        "CopyTextureRegion: the destination texture overlaps a placed descriptor-heap page trailer",
+                        Some(victory_metal::wire_v3::OP_COPY_BUFFER_TO_TEXTURE),
+                    );
+                }
                 let result = producer.copy_buffer_to_texture(
                     source,
                     to,
@@ -5377,6 +5465,9 @@ extern "system" fn copy_texture_region(
                 if result.is_ok() {
                     copied = u64::from(copy.bytes_per_row)
                         .saturating_mul(u64::from(copy.extent[1]));
+                    if let Some((base, size)) = destination_range {
+                        note_gpu_write_shaped("CopyTextureRegion.upload", base, size);
+                    }
                 }
                 return result;
             }
@@ -5452,6 +5543,18 @@ extern "system" fn copy_texture_region(
                 if let (Some(handle), Some(slot)) = (source_texture, upload_slot) {
                     flush_dirty_texture_uploads(producer, &[handle], slot);
                 }
+                if gpu_write_guard(
+                    "CopyTextureRegion.readback",
+                    upload_address,
+                    plan.needed,
+                )
+                .is_some()
+                {
+                    return producer.refuse(
+                        "CopyTextureRegion: the readback destination overlaps a placed descriptor-heap page trailer",
+                        Some(victory_metal::wire_v3::OP_COPY_TEXTURE_TO_BUFFER),
+                    );
+                }
                 let result = producer.copy_texture_to_buffer(
                     from,
                     destination,
@@ -5463,6 +5566,11 @@ extern "system" fn copy_texture_region(
                 );
                 if result.is_ok() {
                     copied = texel_box_bytes(plan.extent, format);
+                    note_gpu_write(
+                        "CopyTextureRegion.readback",
+                        upload_address,
+                        plan.needed,
+                    );
                 }
                 return result;
             }
@@ -5522,6 +5630,15 @@ extern "system" fn copy_texture_region(
             if let (Some(handle), Some(slot)) = (source_texture, upload_slot) {
                 flush_dirty_texture_uploads(producer, &[handle], slot);
             }
+            let destination_range = watched_texture_range(dst.resource);
+            if let Some((base, size)) = destination_range
+                && gpu_write_guard("CopyTextureRegion", base, size).is_some()
+            {
+                return producer.refuse(
+                    "CopyTextureRegion: the destination texture overlaps a placed descriptor-heap page trailer",
+                    Some(victory_metal::wire_v3::OP_COPY_TEXTURE_REGION),
+                );
+            }
             let result = producer.copy_texture_region(
                 from,
                 to,
@@ -5531,6 +5648,9 @@ extern "system" fn copy_texture_region(
             );
             if result.is_ok() {
                 copied = texel_box_bytes(region.size, format);
+                if let Some((base, size)) = destination_range {
+                    note_gpu_write_shaped("CopyTextureRegion", base, size);
+                }
             }
             result
         }) {
@@ -5815,7 +5935,22 @@ extern "system" fn resolve(
             if let (Some(handle), Some(slot)) = (source_handle, upload_slot) {
                 flush_dirty_texture_uploads(producer, &[handle], slot);
             }
-            producer.resolve_subresource(from, to)
+            let destination_range = watched_texture_range(dst);
+            if let Some((base, size)) = destination_range
+                && gpu_write_guard("ResolveSubresource", base, size).is_some()
+            {
+                return producer.refuse(
+                    "ResolveSubresource: the destination texture overlaps a placed descriptor-heap page trailer",
+                    None,
+                );
+            }
+            let result = producer.resolve_subresource(from, to);
+            if result.is_ok()
+                && let Some((base, size)) = destination_range
+            {
+                note_gpu_write_shaped("ResolveSubresource", base, size);
+            }
+            result
         }) {
             MetalRun::Forwarded => entry.forwarded(),
             MetalRun::Refused => entry.refused(),
@@ -5936,12 +6071,42 @@ extern "system" fn clear_rtv(
                 register_attachment_host,
             )?;
             let subresource = attachment_view_subresource(&record)?;
-            Ok((resource, subresource, record.color_view_format()))
+            Ok((
+                resource,
+                subresource,
+                record.color_view_format(),
+                record.resource,
+            ))
         })();
         let result = match resolved {
-            Ok((resource, subresource, view_format)) => with_metal(this, |producer| {
-                producer.clear_render_target_subresource(resource, subresource, view_format, color)
-            }),
+            Ok((resource, subresource, view_format, target)) => {
+                let destination_range = watched_texture_range(target);
+                if let Some((base, size)) = destination_range
+                    && gpu_write_guard("ClearRenderTargetView", base, size).is_some()
+                {
+                    with_metal(this, |producer| {
+                        producer.refuse(
+                            "ClearRenderTargetView: the target overlaps a placed descriptor-heap page trailer",
+                            Some(victory_metal::wire_v3::OP_BEGIN_RENDER_PASS),
+                        )
+                    })
+                } else {
+                    let result = with_metal(this, |producer| {
+                        producer.clear_render_target_subresource(
+                            resource,
+                            subresource,
+                            view_format,
+                            color,
+                        )
+                    });
+                    if matches!(result, MetalRun::Forwarded)
+                        && let Some((base, size)) = destination_range
+                    {
+                        note_gpu_write_shaped("ClearRenderTargetView", base, size);
+                    }
+                    result
+                }
+            }
             Err(error) => with_metal(this, |_| Err(error)),
         };
         match result {
@@ -6049,19 +6214,40 @@ extern "system" fn clear_dsv(
                 crate::native_metal::queue::texture_registered,
                 register_attachment_host,
             )?;
-            Ok((resource, attachment_view_subresource(&record)?))
+            let subresource = attachment_view_subresource(&record)?;
+            Ok((resource, subresource, record.resource))
         })();
         let result = match resolved {
-            Ok((resource, subresource)) => with_metal(this, |producer| {
-                producer.clear_depth_stencil_subresource(
-                    resource,
-                    subresource,
-                    flags & 1 != 0,
-                    depth,
-                    flags & 2 != 0,
-                    stencil,
-                )
-            }),
+            Ok((resource, subresource, target)) => {
+                let destination_range = watched_texture_range(target);
+                if let Some((base, size)) = destination_range
+                    && gpu_write_guard("ClearDepthStencilView", base, size).is_some()
+                {
+                    with_metal(this, |producer| {
+                        producer.refuse(
+                            "ClearDepthStencilView: the target overlaps a placed descriptor-heap page trailer",
+                            Some(victory_metal::wire_v3::OP_BEGIN_RENDER_PASS),
+                        )
+                    })
+                } else {
+                    let result = with_metal(this, |producer| {
+                        producer.clear_depth_stencil_subresource(
+                            resource,
+                            subresource,
+                            flags & 1 != 0,
+                            depth,
+                            flags & 2 != 0,
+                            stencil,
+                        )
+                    });
+                    if matches!(result, MetalRun::Forwarded)
+                        && let Some((base, size)) = destination_range
+                    {
+                        note_gpu_write_shaped("ClearDepthStencilView", base, size);
+                    }
+                    result
+                }
+            }
             Err(error) => with_metal(this, |_| Err(error)),
         };
         match result {
@@ -6127,7 +6313,17 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
                             error,
                         )
                     })?;
-            lower_copy_memory(producer, &source, src, &destination, dst, len)
+            if gpu_write_guard("CopyMemoryToMemoryX", dst, len).is_some() {
+                return producer.refuse(
+                    "CopyMemoryToMemoryX: the destination overlaps a placed descriptor-heap page trailer",
+                    Some(victory_metal::wire_v3::OP_COPY_BUFFER),
+                );
+            }
+            let result = lower_copy_memory(producer, &source, src, &destination, dst, len);
+            if result.is_ok() {
+                note_gpu_write("CopyMemoryToMemoryX", dst, len);
+            }
+            result
         }) {
             MetalRun::Forwarded => {
                 census::note_copy_bytes(len);
@@ -7448,15 +7644,35 @@ mod state {
                         super::register_attachment_host,
                     )?;
                     let (mip_level, slice) = super::attachment_view_subresource(&record)?;
-                    Ok(RenderTarget {
-                        mip_level,
-                        slice,
-                        view_format: record.color_view_format(),
-                        ..RenderTarget::new(resource)
-                    })
+                    Ok((
+                        RenderTarget {
+                            mip_level,
+                            slice,
+                            view_format: record.color_view_format(),
+                            ..RenderTarget::new(resource)
+                        },
+                        record.resource,
+                    ))
                 })();
                 match resolved {
-                    Ok(target) => colors.push(target),
+                    Ok((target, resource)) => {
+                        let destination_range = super::watched_texture_range(resource);
+                        if let Some((base, size)) = destination_range
+                            && super::gpu_write_guard("OMSetRenderTargets.color", base, size).is_some()
+                        {
+                            with_metal(this, |producer| {
+                                producer.refuse(
+                                    "OMSetRenderTargets: a colour target overlaps a placed descriptor-heap page trailer",
+                                    Some(victory_metal::wire_v3::OP_BEGIN_RENDER_PASS),
+                                )
+                            });
+                            return;
+                        }
+                        if let Some((base, size)) = destination_range {
+                            super::note_gpu_write_shaped("OMSetRenderTargets.color", base, size);
+                        }
+                        colors.push(target);
+                    }
                     Err(error) => {
                         with_metal(this, |_| Err(error));
                         return;
@@ -7480,14 +7696,34 @@ mod state {
                         super::register_attachment_host,
                     )?;
                     let (mip_level, slice) = super::attachment_view_subresource(&record)?;
-                    Ok(DepthTarget {
-                        mip_level,
-                        slice,
-                        ..DepthTarget::new(resource)
-                    })
+                    Ok((
+                        DepthTarget {
+                            mip_level,
+                            slice,
+                            ..DepthTarget::new(resource)
+                        },
+                        record.resource,
+                    ))
                 })();
                 match resolved {
-                    Ok(target) => Some(target),
+                    Ok((target, resource)) => {
+                        let destination_range = super::watched_texture_range(resource);
+                        if let Some((base, size)) = destination_range
+                            && super::gpu_write_guard("OMSetRenderTargets.depth", base, size).is_some()
+                        {
+                            with_metal(this, |producer| {
+                                producer.refuse(
+                                    "OMSetRenderTargets: a depth target overlaps a placed descriptor-heap page trailer",
+                                    Some(victory_metal::wire_v3::OP_BEGIN_RENDER_PASS),
+                                )
+                            });
+                            return;
+                        }
+                        if let Some((base, size)) = destination_range {
+                            super::note_gpu_write_shaped("OMSetRenderTargets.depth", base, size);
+                        }
+                        Some(target)
+                    }
                     Err(error) => {
                         with_metal(this, |_| Err(error));
                         return;

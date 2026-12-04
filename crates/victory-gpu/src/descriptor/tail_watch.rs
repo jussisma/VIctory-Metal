@@ -73,8 +73,32 @@
 //! tail_write_trap at=0x00000000108dffe8 rip=0x0000000000401234 ret=0x0000000000401200 thread=42 seq=21546 before=<48 hex> after=<48 hex>
 //! tail_write_trap_fault at=0x00000000108d0000 armed=16 hits=3 false=812 re_arms=815 dropped=0 refused=0 ring=3
 //! ```
+//!
+//! # C84: the GPU-write overlap watch
+//!
+//! A `PAGE_READONLY` trap cannot see a GPU store. `VICTORY_GPU_WRITE_WATCH=1`
+//! (independent of [`ARM_ENV`] and of the C82 trap) checks every GPU write
+//! destination the title records against the same remembered tails:
+//! `CopyBufferRegion`, `CopyMemoryToMemoryX`, `CopyTextureRegion` upload and
+//! readback (a texture destination is its whole allocation, marked
+//! `conservative=1`), `ResolveSubresource`, both clears, render-target
+//! attachments at `OMSetRenderTargets`, and `Uav` descriptor-table buffers.
+//! One line per distinct `(operation, destination page)`, bounded by
+//! [`MAX_GPU_REPORTS`]; the `before` bytes come from the registry snapshot and
+//! the `after` bytes are read at the next completion poll. Textures are checked
+//! by their whole allocation, so their lines are candidates, not byte proof.
+//!
+//! [`gpu_write_guard`] applies the fix: a destination covering a **placed**
+//! heap tail is refused by name (descriptor-heap backing is CPU-written, and
+//! the frame-arena page trailer is not a GPU write target). Secondary
+//! title-address resource tails are reported but not refused.
+//!
+//! ```text
+//! gpu_write_watch_armed base=0xe300000 len=0x2600000
+//! gpu_write_overlap op=CopyBufferRegion at=0x... len=0x... tail=0x... page=13 block=0x... conservative=0 before=<48 hex> after=<48 hex> seq=4351 frame=99
+//! ```
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicI8, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
@@ -88,6 +112,13 @@ pub const MAX_TAILS: usize = 4096;
 pub const MAX_REPORTS: usize = 96;
 /// Whether the watch is on (`VICTORY_METAL_TAIL_WATCH` set and not `0`).
 pub const ARM_ENV: &str = "VICTORY_METAL_TAIL_WATCH";
+/// Whether the GPU-write overlap watch is on (`VICTORY_GPU_WRITE_WATCH` set
+/// and not `0`). Independent of [`ARM_ENV`] and of the CPU write trap.
+pub const GPU_ENV: &str = "VICTORY_GPU_WRITE_WATCH";
+/// GPU overlap lines printed per boot.
+pub const MAX_GPU_REPORTS: usize = 96;
+/// GPU overlaps waiting for the completion poll that reads their `after` bytes.
+const GPU_PENDING_LIMIT: usize = 256;
 
 /// A guest address is treated as a pointer while its high dword is this small
 /// (every address this process maps is below 4 TiB).
@@ -97,6 +128,8 @@ const ADDRESS_HIGH_LIMIT: u64 = 0x100;
 struct Tail {
     /// Whether the tail came from a placed heap (never evicted).
     primary: bool,
+    /// The base of the placed range this tail belongs to, for its page index.
+    range_base: u64,
     /// The bytes the last accepted snapshot saw.
     snapshot: [u8; TAIL as usize],
     /// The first host site seen overlapping this tail, if any.
@@ -110,9 +143,10 @@ struct Tail {
 }
 
 impl Tail {
-    fn new(primary: bool, snapshot: [u8; TAIL as usize]) -> Self {
+    fn new(primary: bool, range_base: u64, snapshot: [u8; TAIL as usize]) -> Self {
         Self {
             primary,
+            range_base,
             snapshot,
             pending: None,
             frame: 0,
@@ -120,6 +154,24 @@ impl Tail {
             reported: false,
         }
     }
+}
+
+/// One GPU write destination that overlapped a remembered tail at record time.
+struct GpuHit {
+    /// The D3D12 call that recorded the write.
+    op: &'static str,
+    /// The destination guest address.
+    address: u64,
+    /// The destination byte length.
+    len: u64,
+    /// The overlapped tail's start.
+    tail: u64,
+    /// The tail's block index inside its placed range.
+    page: u64,
+    /// The destination extent was shaped conservatively, not derived exactly.
+    conservative: bool,
+    /// The tail's bytes when the write was recorded.
+    before: [u8; TAIL as usize],
 }
 
 #[derive(Default)]
@@ -132,12 +184,26 @@ struct State {
     last_seq: u64,
     /// The most recent report line (diagnostics and tests).
     last: Option<String>,
+    /// GPU overlaps waiting for the completion poll that reads their `after`.
+    gpu_pending: VecDeque<GpuHit>,
+    /// `(operation, destination page)` pairs already reported.
+    gpu_seen: BTreeSet<(&'static str, u64)>,
+    /// GPU overlap lines printed.
+    gpu_reports: u64,
+    /// GPU overlaps dropped at the pending/report caps.
+    gpu_refused: u64,
+    /// The most recent GPU overlap line (diagnostics and tests).
+    gpu_last: Option<String>,
 }
 
 /// The armed switch, parsed once unless a test forces it.
 static ARMED: OnceLock<bool> = OnceLock::new();
 /// Test override: -1 follows the environment, 0 off, 1 on.
 static FORCED: AtomicI8 = AtomicI8::new(-1);
+/// The GPU-write watch switch, parsed once unless a test forces it.
+static GPU_ARMED: OnceLock<bool> = OnceLock::new();
+/// GPU test override: -1 follows the environment, 0 off, 1 on.
+static GPU_FORCED: AtomicI8 = AtomicI8::new(-1);
 /// The watch's state; allocated on the first armed registration/poll.
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 
@@ -155,8 +221,31 @@ pub fn enabled() -> bool {
     }
 }
 
+/// Whether the GPU-write overlap watch is armed for this process.
+///
+/// Independent of [`enabled`] and of the CPU write trap: it only needs the
+/// remembered tails, which [`register_range`] adds while either watch is on.
+/// The disarmed answer is one cached `bool`.
+pub fn gpu_watch_enabled() -> bool {
+    match GPU_FORCED.load(Ordering::Relaxed) {
+        0 => false,
+        1 => true,
+        _ => *GPU_ARMED.get_or_init(|| {
+            std::env::var_os(GPU_ENV).is_some_and(|value| {
+                let value = value.to_string_lossy();
+                !value.is_empty() && value != "0"
+            })
+        }),
+    }
+}
+
 fn state() -> MutexGuard<'static, Option<State>> {
     STATE.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+/// Whether either watch needs the remembered tails.
+fn any_enabled() -> bool {
+    enabled() || gpu_watch_enabled()
 }
 
 /// Reads a tail's 24 bytes. The tail belongs to a mapped placed range (or to
@@ -219,7 +308,7 @@ pub fn register_range(base: u64, len: u64, primary: bool) {
     // The trap is independent of the watch: a live-dump address can be armed
     // even when only `VICTORY_TAIL_WRITE_TRAP` is set.
     trap_apply_explicit();
-    if !enabled() || len < TAIL {
+    if !any_enabled() || len < TAIL {
         return;
     }
     let Some(end) = base.checked_add(len) else {
@@ -284,7 +373,7 @@ pub fn register_range(base: u64, len: u64, primary: bool) {
             // A record that is already linked when its range appears.
             trap_arm(start);
         }
-        state.tails.insert(start, Tail::new(primary, snapshot));
+        state.tails.insert(start, Tail::new(primary, base, snapshot));
         state.registered = state.registered.saturating_add(1);
     }
 }
@@ -305,6 +394,19 @@ pub fn register_placed(base: u64, len: u64) {
             );
         });
     }
+    // The GPU-write watch has its own one-line proof so an armed boot grep
+    // finds it without the CPU watch being on.
+    if gpu_watch_enabled() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            tracing::info!(
+                target: "victory_tail_watch",
+                base = format_args!("{base:#x}"),
+                len,
+                "gpu_write_watch_armed"
+            );
+        });
+    }
     register_range(base, len, true);
 }
 
@@ -316,7 +418,7 @@ pub fn register_resource(base: u64, len: u64) {
 /// Forgets every tail inside `[base, base + len)` when its backing goes away,
 /// so a completion poll never reads a released range.
 pub fn unregister(base: u64, len: u64) {
-    if !enabled() || len == 0 {
+    if !any_enabled() || len == 0 {
         return;
     }
     let Some(end) = base.checked_add(len) else {
@@ -404,6 +506,169 @@ pub fn note_write(site: &'static str, address: u64, len: u64) {
     }
 }
 
+/// Reports a GPU write destination that overlaps a remembered tail.
+///
+/// Called **before** the write is submitted (the GPU has not run it yet), so
+/// the report is completed at the next completion poll, where the `after`
+/// bytes are readable. The destination is the guest-address range the operation
+/// will write; `op` names the D3D12 call.
+///
+/// Once per distinct `(op, destination page)`, bounded by
+/// [`MAX_GPU_REPORTS`]; nothing is allocated or locked when the watch is off.
+/// Returns the number of distinct page overlaps newly recorded.
+pub fn note_gpu_write(op: &'static str, address: u64, len: u64) -> u64 {
+    note_gpu_write_shaped(op, address, len, false)
+}
+
+/// [`note_gpu_write`] with an explicit `conservative` flag: the destination
+/// extent was shaped from the resource's format and pitch rather than derived
+/// exactly (a texture box), so the overlap is a *candidate*, not proof of a
+/// byte-level touch.
+pub fn note_gpu_write_shaped(
+    op: &'static str,
+    address: u64,
+    len: u64,
+    conservative: bool,
+) -> u64 {
+    if !gpu_watch_enabled() || len == 0 {
+        return 0;
+    }
+    let Some(end) = address.checked_add(len) else {
+        return 0;
+    };
+    let mut guard = state();
+    let Some(state) = guard.as_mut() else {
+        return 0;
+    };
+    let first = address.saturating_sub(TAIL - 1);
+    let overlaps: Vec<(u64, u64, [u8; TAIL as usize])> = state
+        .tails
+        .range(first..end)
+        .filter(|(start, _)| **start < end && address < start.saturating_add(TAIL))
+        .map(|(&start, tail)| (start, tail.range_base, tail.snapshot))
+        .collect();
+    let mut recorded = 0;
+    for (start, range_base, before) in overlaps {
+        let page = start & !(BLOCK - 1);
+        if !state.gpu_seen.insert((op, page)) {
+            continue;
+        }
+        if state.gpu_pending.len() >= GPU_PENDING_LIMIT {
+            state.gpu_refused = state.gpu_refused.saturating_add(1);
+            continue;
+        }
+        let index = (start - range_base) / BLOCK;
+        state.gpu_pending.push_back(GpuHit {
+            op,
+            address,
+            len,
+            tail: start,
+            page: index,
+            conservative,
+            before,
+        });
+        recorded += 1;
+    }
+    recorded
+}
+
+/// Whether a GPU write must be refused because it would touch a placed
+/// descriptor-heap page trailer.
+///
+/// Descriptor-heap backing is CPU-written descriptor storage and the title's
+/// frame-arena pages; no GPU operation is supposed to write it. A destination
+/// that overlaps a **primary** (placed-heap) tail is the aliasing shape the
+/// live frame-arena corruption shows, so the caller refuses it by name instead of
+/// submitting the write. Secondary (title-address resource) tails are reported
+/// by [`note_gpu_write`] but not refused: a resource may legitimately span its
+/// own 64 KiB blocks.
+///
+/// Returns the overlapped tail address, or `None` when clear or disarmed. The
+/// disarmed path is one cached `bool` and no allocation.
+pub fn gpu_write_guard(_op: &'static str, address: u64, len: u64) -> Option<u64> {
+    if !gpu_watch_enabled() || len == 0 {
+        return None;
+    }
+    let end = address.checked_add(len)?;
+    let guard = state();
+    let state = guard.as_ref()?;
+    let first = address.saturating_sub(TAIL - 1);
+    state
+        .tails
+        .range(first..end)
+        .find(|(start, tail)| {
+            tail.primary && **start < end && address < start.saturating_add(TAIL)
+        })
+        .map(|(&start, _)| start)
+}
+
+/// Completes the GPU overlaps recorded since the last poll and prints them.
+///
+/// Runs inside the same completion poll the CPU watch uses; independent of
+/// [`enabled`], so `VICTORY_GPU_WRITE_WATCH=1` alone reports. `sequence` is the
+/// completion value that proves the submissions recorded so far retired.
+fn gpu_flush(sequence: u64) {
+    if !gpu_watch_enabled() {
+        return;
+    }
+    let frame = crate::frame::current();
+    let mut guard = state();
+    let Some(state) = guard.as_mut() else {
+        return;
+    };
+    state.last_seq = sequence;
+    let pending: Vec<GpuHit> = state.gpu_pending.drain(..).collect();
+    let mut lines = Vec::new();
+    for hit in pending {
+        if state.gpu_reports >= MAX_GPU_REPORTS as u64 {
+            state.gpu_refused = state.gpu_refused.saturating_add(1);
+            continue;
+        }
+        let after = if state.tails.contains_key(&hit.tail) {
+            read_tail(hit.tail)
+        } else {
+            hit.before
+        };
+        state.gpu_reports = state.gpu_reports.saturating_add(1);
+        let block = hit.tail & !(BLOCK - 1);
+        let text = format!(
+            "gpu_write_overlap op={} at={:#x} len={:#x} tail={:#x} page={} block={block:#x} conservative={} before={} after={} seq={sequence} frame={frame}",
+            hit.op,
+            hit.address,
+            hit.len,
+            hit.tail,
+            hit.page,
+            u8::from(hit.conservative),
+            hex(&hit.before),
+            hex(&after),
+        );
+        state.gpu_last = Some(text.clone());
+        lines.push(text);
+    }
+    drop(guard);
+    for line in lines {
+        emit(line);
+    }
+}
+
+/// The most recent GPU overlap line, if any (diagnostics and tests).
+pub fn last_gpu_report() -> Option<String> {
+    state().as_ref().and_then(|state| state.gpu_last.clone())
+}
+
+/// `(reports, pending, refused)` for the GPU-write watch (tests/diagnostics).
+pub fn gpu_summary() -> (u64, u64, u64) {
+    let mut guard = state();
+    match guard.as_mut() {
+        Some(state) => (
+            state.gpu_reports,
+            state.gpu_pending.len() as u64,
+            state.gpu_refused,
+        ),
+        None => (0, 0, 0),
+    }
+}
+
 /// Re-reads every remembered tail at a completion poll.
 ///
 /// A change with no host site is the title's own write: an ordinary record
@@ -411,6 +676,7 @@ pub fn note_write(site: &'static str, address: u64, len: u64) {
 /// does not. `sequence` is the completion value that proves what ran.
 pub fn poll(sequence: u64) {
     trap_apply_explicit();
+    gpu_flush(sequence);
     if !enabled() {
         return;
     }
@@ -507,6 +773,12 @@ pub fn poll(sequence: u64) {
 pub fn fault_dump(at: u64) {
     // The trap's ring answers first, even when the watch alone is off.
     trap_fault_dump(at);
+    // The GPU watch's pending overlaps are completed even when the CPU watch
+    // is off, so an armed GPU-only boot still names its writer at the fault.
+    if gpu_watch_enabled() {
+        let sequence = state().as_ref().map_or(0, |state| state.last_seq);
+        gpu_flush(sequence);
+    }
     if !enabled() {
         return;
     }
@@ -635,6 +907,13 @@ pub fn reset() {
 pub(crate) fn reset_for_tests(on: bool) {
     FORCED.store(if on { 1 } else { 0 }, Ordering::Relaxed);
     reset();
+}
+
+/// Forces the GPU-write watch on or off (tests and diagnostics; the
+/// environment form is [`GPU_ENV`]). Call [`reset`] to forget the tails.
+#[doc(hidden)]
+pub fn gpu_force(on: bool) {
+    GPU_FORCED.store(if on { 1 } else { 0 }, Ordering::Relaxed);
 }
 
 // --- C82: the opt-in write trap -------------------------------------------

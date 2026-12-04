@@ -1,0 +1,213 @@
+//! Cycle 84: the opt-in GPU-write overlap watch names a GPU destination that
+//! covers a live placed-heap page trailer.
+//!
+//! The CPU `PAGE_READONLY` trap (Cycle 82) cannot see a GPU store. This watch
+//! (`VICTORY_GPU_WRITE_WATCH=1`) compares every recorded GPU write destination
+//! against the tail registry the tail watch already owns, reports one line per
+//! `(operation, destination page)`, and refuses a write whose destination
+//! covers a placed descriptor-heap trailer (the frame-arena aliasing shape the
+//! live frame-arena fault shows).
+//!
+//! Run one process at a time (the registry is process-global):
+//!
+//! ```text
+//! cargo test --locked -p victory-gpu --target aarch64-apple-darwin \
+//!   --test c84_gpu_write_overlap -- --test-threads=1
+//! ```
+
+use std::alloc::{Layout, alloc_zeroed, dealloc};
+
+use victory_gpu::descriptor::tail_watch::{self, BLOCK, TAIL};
+
+/// A zeroed buffer whose first byte is 64 KiB-aligned.
+struct Block {
+    ptr: *mut u8,
+    layout: Layout,
+}
+
+impl Block {
+    fn new(blocks: u64) -> Self {
+        let layout = Layout::from_size_align((blocks * BLOCK) as usize, BLOCK as usize)
+            .expect("a block layout");
+        // SAFETY: the layout has a nonzero size.
+        let ptr = unsafe { alloc_zeroed(layout) };
+        assert!(!ptr.is_null(), "a 64 KiB-aligned buffer");
+        Self { ptr, layout }
+    }
+
+    fn base(&self) -> u64 {
+        self.ptr as u64
+    }
+}
+
+impl Drop for Block {
+    fn drop(&mut self) {
+        // SAFETY: allocated with this layout in `new`.
+        unsafe { dealloc(self.ptr, self.layout) };
+    }
+}
+
+/// The registry is process-global; serialise and reset it per test.
+fn armed(on: bool) -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let guard = LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    tail_watch::gpu_force(on);
+    tail_watch::reset();
+    assert_eq!(tail_watch::gpu_watch_enabled(), on);
+    guard
+}
+
+/// (a) A write ending exactly at the trailer's first byte touches no trailer
+/// byte and is not reported.
+#[test]
+fn a_write_ending_at_the_trailer_boundary_is_not_reported() {
+    let _serial = armed(true);
+    let memory = Block::new(2);
+    let base = memory.base();
+    tail_watch::register_placed(base, 2 * BLOCK);
+
+    // The whole data area of block 0, ending at `base + BLOCK - TAIL`.
+    assert_eq!(
+        tail_watch::note_gpu_write("CopyBufferRegion", base, BLOCK - TAIL),
+        0,
+        "the trailer's first byte is not written"
+    );
+    tail_watch::poll(1);
+    assert!(
+        tail_watch::last_gpu_report().is_none(),
+        "a boundary-exact write is not an overlap"
+    );
+}
+
+/// (b) A write over the last 0x18 bytes is reported with the exact
+/// destination, length, tail and page.
+#[test]
+fn a_write_over_the_last_bytes_is_reported_with_exact_ranges() {
+    let _serial = armed(true);
+    let memory = Block::new(1);
+    let base = memory.base();
+    tail_watch::register_placed(base, BLOCK);
+    let tail = base + BLOCK - TAIL;
+    let at = tail - 4;
+    let len = TAIL + 8;
+
+    assert_eq!(
+        tail_watch::note_gpu_write("CopyBufferRegion", at, len),
+        1,
+        "one destination page overlaps its tail"
+    );
+    tail_watch::poll(42);
+    let line = tail_watch::last_gpu_report().expect("a GPU overlap line");
+    assert!(line.contains("op=CopyBufferRegion"), "{line}");
+    assert!(line.contains(&format!("at={at:#x}")), "{line}");
+    assert!(line.contains(&format!("len={len:#x}")), "{line}");
+    assert!(line.contains(&format!("tail={tail:#x}")), "{line}");
+    assert!(line.contains("page=0"), "{line}");
+    assert!(line.contains("seq=42"), "{line}");
+    assert_eq!(tail_watch::gpu_summary().0, 1);
+
+    // Once per (operation, destination page): no second line.
+    assert_eq!(tail_watch::note_gpu_write("CopyBufferRegion", at, len), 0);
+    tail_watch::poll(43);
+    assert_eq!(tail_watch::gpu_summary().0, 1, "deduplicated");
+}
+
+/// (c) A write in one page is not attributed to another page's trailer.
+#[test]
+fn a_write_in_another_page_is_not_reported() {
+    let _serial = armed(true);
+    let memory = Block::new(2);
+    let base = memory.base();
+    tail_watch::register_placed(base, 2 * BLOCK);
+
+    // Well inside block 0's data, far from both trailers.
+    assert_eq!(tail_watch::note_gpu_write("CopyBufferRegion", base + 8, 8), 0);
+
+    let tail = base + 2 * BLOCK - TAIL;
+    assert_eq!(tail_watch::note_gpu_write("CopyBufferRegion", tail, TAIL), 1);
+    tail_watch::poll(1);
+    let line = tail_watch::last_gpu_report().expect("a GPU overlap line");
+    assert!(line.contains(&format!("tail={tail:#x}")), "{line}");
+    assert!(line.contains("page=1"), "the second block: {line}");
+}
+
+/// (d) The disarmed path records nothing, reports nothing and refuses nothing.
+#[test]
+fn a_disarmed_watch_stays_silent() {
+    let _serial = armed(false);
+    let memory = Block::new(1);
+    let base = memory.base();
+    tail_watch::register_placed(base, BLOCK);
+    let tail = base + BLOCK - TAIL;
+
+    assert_eq!(
+        tail_watch::note_gpu_write("CopyBufferRegion", tail, TAIL),
+        0
+    );
+    assert_eq!(
+        tail_watch::gpu_write_guard("CopyBufferRegion", tail, TAIL),
+        None
+    );
+    tail_watch::poll(1);
+    assert!(tail_watch::last_gpu_report().is_none());
+    assert_eq!(tail_watch::gpu_summary(), (0, 0, 0));
+}
+
+/// (e) The fix: a destination that covers a placed-heap trailer is refused,
+/// while the same operation wholly before it (and in an unplaced range) is
+/// allowed.
+#[test]
+fn the_fix_refuses_a_write_over_a_placed_page_trailer() {
+    let _serial = armed(true);
+    let memory = Block::new(2);
+    let base = memory.base();
+    tail_watch::register_placed(base, 2 * BLOCK);
+    let tail = base + BLOCK - TAIL;
+
+    // A 16-byte destination straddling the trailer is refused by the guard.
+    assert_eq!(
+        tail_watch::gpu_write_guard("CopyBufferRegion", tail - 8, 16),
+        Some(tail),
+        "the defective write is rejected"
+    );
+    // The whole data area before it is allowed.
+    assert_eq!(
+        tail_watch::gpu_write_guard("CopyBufferRegion", base, BLOCK - TAIL),
+        None
+    );
+    // A range outside every placed tail is allowed.
+    let other = Block::new(1);
+    assert_eq!(
+        tail_watch::gpu_write_guard("CopyBufferRegion", other.base(), 16),
+        None
+    );
+}
+
+/// The copy path's own arithmetic feeds the guard the same destination: a
+/// `CopyBufferRegion` at `BLOCK - TAIL - 8` for 16 bytes is the defective
+/// shape, and the completion poll completes its line.
+#[test]
+fn the_copy_path_arithmetic_names_the_overlapping_subrange() {
+    let _serial = armed(true);
+    let memory = Block::new(1);
+    let base = memory.base();
+    tail_watch::register_placed(base, BLOCK);
+    let tail = base + BLOCK - TAIL;
+
+    let (address, len) =
+        victory_gpu::native_metal::queue::buffer_region(base, BLOCK, BLOCK - TAIL - 8, 16)
+            .expect("the copy subrange is inside the buffer");
+    assert_eq!(address, tail - 8);
+    assert_eq!(
+        tail_watch::gpu_write_guard("CopyBufferRegion", address, len),
+        Some(tail)
+    );
+    assert_eq!(
+        tail_watch::note_gpu_write("CopyBufferRegion", address, len),
+        1
+    );
+    tail_watch::poll(9);
+    let line = tail_watch::last_gpu_report().expect("a GPU overlap line");
+    assert!(line.contains("seq=9"), "{line}");
+    assert!(line.contains(&format!("tail={tail:#x}")), "{line}");
+}
