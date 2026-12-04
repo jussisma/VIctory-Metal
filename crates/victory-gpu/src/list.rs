@@ -3446,6 +3446,24 @@ pub(crate) fn publish_translated_tables_locked(
         clear_translated_dirty(this, domain);
         return;
     }
+    #[cfg(all(windows, feature = "diagnostics"))]
+    if crate::native_metal::late_audit::armed() {
+        for request in &requests {
+            crate::native_metal::late_audit::note(
+                this as usize,
+                if domain == crate::native_metal::producer::RootSignatureStage::Graphics {
+                    "graphics_entry"
+                } else {
+                    "compute_entry"
+                },
+                request.root,
+                request.index,
+                request.mask,
+                request.address,
+                1,
+            );
+        }
+    }
     let upload_slot = uploads;
     let heaps = list.producer().descriptor_heaps().copied();
     let stage = match domain {
@@ -3794,6 +3812,8 @@ fn bind_graphics_descriptor_table_resolved(
     handle: u64,
     resolver: &std::sync::Arc<dyn crate::native_metal::bindings::GuestRangeResolver>,
 ) {
+    #[cfg(all(windows, feature = "diagnostics"))]
+    crate::native_metal::late_audit::note(this as usize, "graphics_bind", slot, 0, 0, handle, 8);
     let heaps = active_descriptor_heaps(this);
     let run = match {
         let _enumerate =
@@ -3968,6 +3988,8 @@ fn bind_compute_descriptor_table_resolved(
     handle: u64,
     resolver: &std::sync::Arc<dyn crate::native_metal::bindings::GuestRangeResolver>,
 ) {
+    #[cfg(all(windows, feature = "diagnostics"))]
+    crate::native_metal::late_audit::note(this as usize, "compute_bind", slot, 0, 0, handle, 8);
     let heaps = active_descriptor_heaps(this);
     let run = match enumerate_table_run(handle, "compute", heaps) {
         Ok(run) => run,

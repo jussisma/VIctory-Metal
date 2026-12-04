@@ -4436,6 +4436,8 @@ pub fn execute_native(count: u32, lists: *const crate::object::This) {
     let mut execution = native_heap::ExecuteCapture::default();
     let mut heap_order = None;
     for &list in lists {
+        #[cfg(all(windows, feature = "diagnostics"))]
+        crate::native_metal::late_audit::check(list as usize);
         let started = Instant::now();
         let batch = crate::list::take_submissions(list);
         // Guest time spent draining the finished list, reported as the frame's
