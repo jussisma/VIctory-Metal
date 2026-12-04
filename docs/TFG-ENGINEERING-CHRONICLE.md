@@ -45,6 +45,7 @@ Every engineering cycle follows an evidence-driven loop:
 | Cycle 79 | `52e8eb35`, `d33ba216`, `c9a77e37`, `4c2b4183`, `51b6ba3b`, `0881c07d`, `addbab19`, `25b6121e`, `d091710a` | Concurrent graphics and mesh first binds, fence-keyed encode trails, full-size view-tracking buffers, direct mesh token resolution, presented-texture capture | `c79-armed4` reached the world command stream and stalled at fence 10437. `c79-armed6` presented 15,736 frames through its 540 s window. `c79-armed7` aborted at Metal startup. | 0 in `c79-armed6` | Five stalled pipeline identities matched to cached DXIL and Metal AIR | — | 12 distinct compiles entered the M4 Max gate together. `c79-armed6` recorded 0 GPU errors and 0 sample failures during first-run UI. Final world acceptance awaits recovery of IOSurface and a repeat boot. |
 | Cycle 80 | `9e8e1276`, `2928d809`, `a90a49fc` | Per-page guest-VA ownership index with an armable physical/section/share fault dump; format-aware rect-list fourth corner and a 2 KiB live glyph capture | `c80-world1` binary-identical to `902e6101`, consent crossed at f1800, 2,175 presents, `0` GPU faults, `0` failed samples, `0` refused submissions, `gpu_time slow=0`; the guest still faults at `+0x4e9b54a` | `0` | 13,998 / 13,998 encoded, 0 refused | `0` indexed | The GPU hang is gone. The crash is intermittent and now shows three corruption signatures (null object, garbage object, garbage `next`); the rect-list defect is fixed and proven, the live 14 bands are localised to the indexed text pipeline's projection reach. Lit-world gate open. |
 | Cycle 81 | `797c7f4e`, `6d5c4463`, `741a66f8`, `7b39a629`, `beba2ddf`, `0d93b9d9`, `20a24270` | Root-view `vVIE` record resolution; deferred signals, monotonic completion and ordered waits/page mappings; staged bottom-of-pipe writes and session fence rebase; bounded placed-heap tail watch; per-stage descriptor-table ownership | `c81-final` binary-identical, consent f1200, 1,902 presents, `0` GPU faults, `0` failed samples, `0` refusals, `gpu_time slow=0`; `+0x4e9b54a` persists and the tail watch names the title as the 64 KiB block reuser | `0` | 201,487 encoded, 0 refused, ~21,400 placeholders | `0` | 65/65 validation steps; legal-page thin text streaks unchanged (13); world gate open at 4 scene passes |
+| Cycle 82 | `4f0b256e`, `3e8dbea4`, `a74a6770` (reverted at `25a01603`) | Opt-in placed-heap tail write trap (`PAGE_READONLY` + VEH, Rosetta poll re-arm) naming 8,287 guest write RIPs; fault-recorder recent-encoder binding/draw attribution and `offset > length` refusal; per-stage translated-heap plane proven then reverted | `c82-final2` binary-identical, consent f1200, 1,831 presents | 0 | 0 (17,562 encoded) | 0 | 71/71 validation steps on `25a01603`; `gpu_time slow=0`, `errors=0`, legal-page streaks unchanged (13); still crashes at `+0x4e9b54a`; one control f1800 frame enumerated 34 passes but no lit world |
 
 ---
 
@@ -1148,3 +1149,104 @@ memo and mask fast path at `20a24270` restores it to `3.6–4.3x`.
 4. `compute_dispatch_placeholder` remains ~21,000 per boot, with 686 unresolved
    compute root views and the residual no-compute-pipeline refusals from
    Cycle 77.
+
+### Cycle 82 — The tail write trap, the fault-encoder evidence, and the reverted heap plane
+
+Cycle 82 attacked the three leads Cycle 81 left: the exact instruction that
+overwrites a still-linked 64 KiB placed-heap tail in `+0x4e9b54a`, the
+post-consent GPU address fault that follows when that guest fault is survived,
+and the 13 thin text streaks on the legal page. It shipped two hardware-proven
+diagnostics and reverted a correct-but-unbeneficial core change; none of the
+three strict gates is fully met.
+
+#### Architecture decisions and integration commits
+
+- **ADR-C82-2 — The tail write trap (`4f0b256e`).** `VICTORY_TAIL_WRITE_TRAP=1`
+  arms up to 256 placed-heap tails whose snapshot is a live linked node, one per
+  4 KiB page, and makes each page `PAGE_READONLY`. A VEH handler records
+  `(rip, accessed address, thread, sequence, before/after)`, gives the page
+  write access and continues; the completion poll re-arms. Disarmed is a cached
+  boolean. A dispatched armed boot (`c82-trap-validate`) captured 8,287
+  `tail_write_trap` lines with real RIPs, binary-identical, consent crossed,
+  clean. Recurrent writer RVAs were `0x18849c`, `0x4e9b4e2`, `0x2474afc`; the
+  crash reproduced at `+0x4e9b54a` (tail `0xf69ffe8`, node word1 zeroed,
+  corruption `word0=0x7e00ffff`) with stack RVAs
+  `0x4e9b54a, 0x4e9b4bf, 0x4a4a, 0x4d9f49c, 0x4d9f3ea, 0x4d9f234, 0x4d9f089, 0x321d8`.
+- **ADR-C82-3 — The fault recorder names the faulted encoder's resources
+  (`3e8dbea4`).** A bounded recent-encoder ring (16 encoders, 8+8 bindings, 4
+  draws) is retained past encode-trail overflow; the production v3 bind path
+  records every accepted bind and refuses `offset > live length` by name
+  (`render buffer offset exceeds the buffer length`). Both live boots recorded
+  `host_refused_submissions=0`, so the refusal changed no title submission.
+- **ADR-C82-4 — Rosetta cannot single-step the trap (`4f0b256e`).** The
+  `PAGE_READONLY` + VEH trap fires, but a trap-flag resume never delivers
+  `EXCEPTION_SINGLE_STEP` (`re_arms=0`), so the poll re-arm is the working
+  mechanism. The exact corrupting store can still land between re-arms or
+  through an alias mapping; full coverage needs every placed-heap tail plus the
+  XMem `Physical::shown` alias addresses.
+- **ADR-C82-1 / ADR-C82-5 / ADR-C82-6 — The per-stage heap plane was proven and
+  reverted (`a74a6770`, revert `25a01603`).** `translated_heap_index` reserved
+  `MAX_DESCRIPTOR_BINDINGS_V3 * 5` per slot, the producer encoded the absolute
+  cell `plane*MAX + entry`, and the host decoded the plane from the stage mask.
+  `c82_stage_heap_planes_gpu` proved `vertex_cell=32 fragment_cell=64
+  left=[255,128,0,255] right=[0,0,0,255]` and failed on the base. But it removed
+  no live streak (`shot-0060` stayed `18/14/14/13`), and the only head carrying
+  it produced a 22 s GPU slow buffer (`gpu_time slow=2 max_ms=22081`) while
+  every pre-T3 boot, including the immediately preceding control, recorded
+  `slow=0` (max 56 ms). The framegraph is not a T3 regression: `c81-final2` and
+  `c82-final` both sampled 2 passes at f1800, so the control's 34-pass frame is
+  a trajectory difference. The merge was reverted as a precaution.
+
+#### Live measurements
+
+| boot | source | window | presents | consent | GPU errors | failed samples | refusals | `slow`/max ms | streaks | outcome |
+|---|---|---:|---|---:|---:|---:|---:|---|---|---|
+| `c81-final2` | `20a24270` | 540 s | 1,806 | f1200 | 0 | 0 | 0 | 0 / 14 | 13 | `+0x4e9b54a` |
+| `c82-final` (with T3) | `36f6be8d` | 540 s | 1,875 | f1200 | 0 | 0 | 0 | 2 / 22,081 | 13 | `+0x23cf683` |
+| `c82-control-pret3` (same tree) | `9d1ab967` | 540 s | 1,812 | f1200 | 0 | 0 | 0 | 0 / 56 | 13 | `+0x4e9b54a` |
+| `c82-final2` (shipped head) | `25a01603` | 540 s | 1,831 | f1200 | 0 | 0 | 0 | 0 / 51 | 13 | `+0x4e9b54a` |
+
+`c82-final2` recorded `gpu_fault_summary errors=0 ring_overflow=44415`,
+`gpu_time buffers=4306 total_ms=3424 max_ms=51 slow=0`,
+`pass_sample_failures=0`, `host_refused_submissions=0`, `d3dmetal_loaded=False`,
+compute `17,562 encoded / 0 refused`, 8,660 draws and 39,656 indexed draws
+encoded, 0 refused. The legal page `shot-0060` is `18/14/14/13`. The dbghelp
+`+0x1d549` line is the crash handler; the real first-chance fault is
+`+0x4e9b54a` (`read 0xc`). One sampled control frame enumerated 34 passes /
+411 draws at f1800 (`scene_nonzero_pixels=4096 scene_max_rgba=128,128,127,127`)
+but the sampled pixels are not a lit world; other boots sampled 2 passes at
+f1800, so this is a trajectory observation, not a gate pass.
+
+#### Hardware observations
+
+The serialized matrix on `36f6be8d` passed **72 of 72 steps**; the shipped head
+`25a01603` passed **71 of 71** (the T3-only target is gone). Both cover the
+optimized builds, the four lib suites, every checked-in Metal `*_gpu` target for
+Cycles 66–82, the mesh/xmem targets, ARM64 and Windows all-targets checks for
+metal/gpu/hle/loader, and `git diff --check`, with every Metal target under
+`MTL_DEBUG_LAYER=1`, one at a time, inside the GPU lock. An armed boot
+(`c82-trap-validate`) logged 8,287 `tail_write_trap` lines with real RIPs.
+
+#### Negative results
+
+* The write trap proves the title writes the tails and names recurrent writer
+  RVAs and the `+0x4e9b54a` crash stack, but the exact corrupting store landed
+  between re-arms; the overwriter is not yet named.
+* The per-stage heap plane is a correct invariant that removes no live streak;
+  the live residual is pipeline 8853's own selected root-1 table naming the
+  registry page (`+0x160 = 0x45495676, 0x0003407f, 0x1, 0`), not a cross-plane
+  overwrite. It was reverted.
+* The c81-tail2 GPU fault is linked to the title block reuse (same `0x7e00ffff`
+  shape) but the old logs cannot reconstruct the faulted address.
+
+#### Open gates
+
+0. Strict world gate (20+ scene passes, lit world, `errors==0`, `slow==0`): the
+   shipped tree runs clean (`slow=0`, `errors=0`) but still crashes at
+   `+0x4e9b54a` and no lit world frame is captured.
+1. The 13 live text streaks: unchanged; the plane invariant is reverted; the
+   residual is pipeline 8853's own registry-page table binding.
+2. `+0x4e9b54a`: title-side block reuse reconfirmed; exact writer RVA not yet
+   captured.
+3. The post-consent GPU address fault: attribution now possible; not fixed.
+4. `compute_dispatch_placeholder` remains ~21,000/boot.
