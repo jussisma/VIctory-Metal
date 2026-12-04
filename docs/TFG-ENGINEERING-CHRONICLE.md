@@ -1858,3 +1858,68 @@ lock was free.
 
 Evidence: `.swarm/logs/c93-final-unlocked/`,
 `.swarm/logs/c93-watchdog-predicate/`, and `.swarm/logs/c93-watchdog-edge/`.
+
+### Cycle 94 — Break the native queue deadlock at the post-consent transition
+
+The Cycle 93 baseline reproduced the `+0x23cf683` termination on two
+post-consent boots at 1,876 and 1,930 presents. Three one-second stack samples
+after the transition in `c94-stacks` found the fence watcher blocked in an
+address wait and the guest main thread waiting on an object. All 16
+DirectStorage workers were idle in those samples.
+
+The watchdog imports the host's `QueryPerformanceCounter` and derives seconds
+from `1.0 / QueryPerformanceFrequency`. Both checkouts use host passthrough
+for those imports. The `+0x2215bdc` path compares the age of an active
+per-thread scope against 300 seconds. A separate path reaches the same
+callback when a frame heartbeat stays unchanged for 30 one-second checks.
+The diagnostic armed `+0x2215bdc` and recorded zero taken edges. On
+`c94-diagnostic` the host shut down 31.83 s after the last shader refusal.
+That timing fits the heartbeat countdown. The exact branch and any expired
+scope remain unverified.
+
+`fa7966e0` removes a lock cycle introduced with held native segments.
+`submit_native_segment` held the descriptor heap submission mutex while
+its post-submit poll published completed writes and pumped held queues.
+A write could make another queue ready, causing the same thread to
+reenter submission and wait for its own mutex. Completion polling still
+applies writes and publishes fences in retirement order. The outer queue
+pump submits newly ready segments after the protected submission returns.
+Descriptor capture and send-failure recovery remain serialized.
+
+Both diagnostics builds succeeded. The full validation passed 22 of 22 steps
+and `git diff --check` passed. The new `c94_post_submit_retires_writes_without_pumping_another_queue`
+regression verified that a completed write satisfies a cross-queue Wait32
+and that the dependent submission reaches the host only through the outer
+pump. Both cases in the serialized Metal fence-order regression passed.
+
+| Fixed run | Presents | GPU buffers / max ms / slow | Encode ms | Host p50 / p95 / p99 ms | Outcome |
+|---|---:|---|---:|---|---|
+| `c94-final` (540 s configured) | 1,875 | 1,981 / 22 / 0 | 344 | 0.003 / 1.040 / 1.858 | Guest exit 5, invalid pointer read at `+0x40206` |
+| `c94-fixed-recheck` (180 s configured) | 1,856 | 2,543 / 42 / 0 | 467 | 0.003 / 1.762 / 4.230 | Guest exit 5, multiple read faults after held waits timed out |
+
+Both fixed boots crossed consent, reported `BOOT_VALID=yes` and
+`BINARY_IDENTICAL=yes`, and recorded zero GPU fault errors and zero host
+submission refusals. Neither emitted the old `+0x23cf683` marker.
+`c94-final` logged eight execute profiles, one startup no-present sentinel,
+zero `WriteToSubresource` refusal warnings, and 18 null-CBV warning lines
+before the fault. The frame 1800 probe and both post-consent captures were a
+clear surface. Every capture from the run had zero streak bands. Both
+post-consent PNGs were 36,772 B and were inspected. The screenshot loop was
+stopped after the guest exited. Captures it took during the recheck were
+archived outside the final run's shot set.
+
+The recheck still refused compute shader `cabb87599722e59a` and used the
+counted placeholder. The active fence watcher reported that the completion
+page had caught up to the last submitted sequence, with no pending signals,
+while several Wait64 words were still below their reference values. The last
+execute profile counted 294 held segments released by the existing safety
+valve. The source of those missing values and their relationship to the
+placeholder or the subsequent invalid reads remain open.
+
+Both guests ended early. The 540 s survival and lit-world gates remain open.
+Cycle 94 has no fast-forward, tag, or push. No guest, native host, or Wine
+server remained and the GPU lock was free.
+
+Evidence in `.swarm/logs/` includes `c94-diagnostic/`, `c94-stacks/`,
+`c94-validation.sh`, `c94-validation.log`, `c94-hardware-fence-regression.log`,
+`c94-final/`, `c94-final-streak-census.log`, and `c94-fixed-recheck/`.
