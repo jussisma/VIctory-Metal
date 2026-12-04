@@ -51,6 +51,19 @@ pub const MAX_ENCODER_INFOS: usize = 64;
 pub const MAX_SIGNATURES: usize = 8;
 /// Hard cap on bound buffers reported for the faulted encoder.
 pub const MAX_FAULTED_BUFFERS: usize = 8;
+/// Hard cap on the most recent encoders kept independently of the encode ring.
+///
+/// A long boot overflows the encode ring, but the encoder that faulted is
+/// always among the last few executed. Keeping the most recent encoders in
+/// their own bounded ring means a global trail overflow can never discard the
+/// faulted encoder's pipeline, bindings or draw.
+pub const MAX_RECENT_ENCODERS: usize = 16;
+/// Hard cap on captured non-argument buffer bindings for one encoder.
+pub const MAX_CAPTURED_BINDINGS: usize = 8;
+/// Hard cap on captured argument-buffer/heap bindings for one encoder.
+pub const MAX_CAPTURED_ARGUMENTS: usize = 8;
+/// Hard cap on captured draws for one encoder.
+pub const MAX_CAPTURED_DRAWS: usize = 4;
 /// Hard cap on the command-buffer -> sequence attribution map.
 const MAX_SUBMISSIONS: usize = 4096;
 /// Hard cap on the encoder -> trail attribution map.
@@ -227,6 +240,106 @@ struct BufferBinding {
     length: usize,
 }
 
+/// One buffer binding captured for a recent encoder (Cycle 82).
+///
+/// The ring's [`BufferBinding`] only carries the address and length that a
+/// fault line has always printed. A fault line also needs the *offset* the
+/// encoder actually bound and whether the binding was an argument buffer/heap,
+/// because a slice placed at a cell no live binding owns is exactly an
+/// `offset + length` question.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CapturedBinding {
+    /// Base GPU address of the Metal allocation.
+    pub gpu_address: u64,
+    /// Declared byte length of that allocation.
+    pub length: usize,
+    /// Byte offset the encoder passed to `set*Buffer:offset:atIndex:`.
+    pub offset: usize,
+    /// True for the converted top-level argument buffer and heap bindings.
+    pub argument: bool,
+    /// True when `offset` is already past the allocation (`offset > length`).
+    pub over_range: bool,
+}
+
+/// One draw captured for a recent encoder (Cycle 82).
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CapturedDraw {
+    /// `MTLPrimitiveType` raw value.
+    pub primitive: u64,
+    /// True for an indexed draw.
+    pub indexed: bool,
+    /// First vertex for a non-indexed draw.
+    pub vertex_start: usize,
+    /// Vertex count for a non-indexed draw.
+    pub vertex_count: usize,
+    /// Index count for an indexed draw.
+    pub index_count: usize,
+    /// Byte offset of the index window.
+    pub index_offset: usize,
+    /// Instance count.
+    pub instance_count: usize,
+    /// Base vertex added to every fetched index.
+    pub base_vertex: isize,
+    /// Base instance.
+    pub base_instance: usize,
+}
+
+/// Bounded snapshot of one recent encoder, including every resource it bound.
+#[doc(hidden)]
+#[derive(Debug, Clone, Default)]
+pub struct CapturedEncoder {
+    /// Recorder submission sequence (0 when the command buffer was unlabelled).
+    pub sequence: u64,
+    /// Frame the command buffer was created for.
+    pub frame: u64,
+    /// `render` / `compute` / `blit` / `present`.
+    pub kind: &'static str,
+    /// Encoder index within the command buffer.
+    pub index: usize,
+    /// Wire pipeline id, or 0 when unknown.
+    pub pipeline_id: u64,
+    /// Stable shader identity, or 0 when unknown.
+    pub shader: u64,
+    /// Up to [`MAX_CAPTURED_BINDINGS`] non-argument buffer bindings.
+    pub bindings: Vec<CapturedBinding>,
+    /// Up to [`MAX_CAPTURED_ARGUMENTS`] argument-buffer/heap bindings.
+    pub arguments: Vec<CapturedBinding>,
+    /// Up to [`MAX_CAPTURED_DRAWS`] draws.
+    pub draws: Vec<CapturedDraw>,
+}
+
+#[derive(Debug, Clone)]
+struct RecentEncoder {
+    raw: usize,
+    sequence: u64,
+    frame: u64,
+    kind: SiteKind,
+    index: usize,
+    pipeline_id: u64,
+    shader: u64,
+    bindings: Vec<CapturedBinding>,
+    arguments: Vec<CapturedBinding>,
+    draws: Vec<CapturedDraw>,
+}
+
+impl RecentEncoder {
+    fn snapshot(&self) -> CapturedEncoder {
+        CapturedEncoder {
+            sequence: self.sequence,
+            frame: self.frame,
+            kind: self.kind.as_str(),
+            index: self.index,
+            pipeline_id: self.pipeline_id,
+            shader: self.shader,
+            bindings: self.bindings.clone(),
+            arguments: self.arguments.clone(),
+            draws: self.draws.clone(),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct EncoderTrail {
     sequence: u64,
@@ -385,6 +498,12 @@ struct Recorder {
     submission_order: VecDeque<usize>,
     encoders: HashMap<usize, EncoderTrail>,
     bindings: HashMap<u64, Vec<BufferBinding>>,
+    /// Bounded most-recent encoders, independent of the global trail ring.
+    ///
+    /// The ring can overflow on a long boot; the faulted encoder is the last
+    /// one executed, so this list always retains it together with its bindings
+    /// and draw ranges.
+    recent: VecDeque<RecentEncoder>,
     /// Stable shader identity a mesh pipeline handle was registered with.
     ///
     /// The wire handle is not a shader, so the recorder stores the identity the
@@ -408,6 +527,7 @@ impl Recorder {
             submission_order: VecDeque::new(),
             encoders: HashMap::new(),
             bindings: HashMap::new(),
+            recent: VecDeque::new(),
             pipeline_shaders: HashMap::new(),
             ring: TrailRing::new(),
             next_op: 1,
@@ -451,11 +571,12 @@ impl Recorder {
         pipeline_id: u64,
         shader: u64,
     ) {
-        if self.encoders.len() >= MAX_ENCODERS {
-            self.encoders.clear();
-            self.bindings.clear();
-        }
-        self.encoders.insert(
+        let (kind, index, frame) = self
+            .ring
+            .entry(op)
+            .map(|entry| (entry.kind, entry.index, entry.frame))
+            .unwrap_or((SiteKind::Blit, 0, 0));
+        self.insert_encoder_record(
             raw,
             EncoderTrail {
                 sequence,
@@ -465,6 +586,123 @@ impl Recorder {
             },
         );
         self.bindings.entry(op).or_default();
+        self.remember_recent(raw, sequence, frame, kind, index, pipeline_id, shader);
+    }
+
+    /// Keeps the recent capture of an encoder whose ring push was refused.
+    ///
+    /// A full encode ring silently refuses new rows; the faulted encoder is
+    /// still the newest executed one, so its recent capture must be created
+    /// even though no trail row exists. `op == 0` is the reserved "no ring
+    /// row" value (no ring op is ever zero).
+    fn remember_overflowed_encoder(
+        &mut self,
+        raw: usize,
+        sequence: u64,
+        frame: u64,
+        kind: SiteKind,
+        index: usize,
+        pipeline_id: u64,
+        shader: u64,
+    ) {
+        self.insert_encoder_record(
+            raw,
+            EncoderTrail {
+                sequence,
+                op: 0,
+                pipeline_id,
+                shader,
+            },
+        );
+        self.remember_recent(raw, sequence, frame, kind, index, pipeline_id, shader);
+    }
+
+    fn insert_encoder_record(&mut self, raw: usize, trail: EncoderTrail) {
+        if self.encoders.len() >= MAX_ENCODERS {
+            self.encoders.clear();
+            self.bindings.clear();
+        }
+        self.encoders.insert(raw, trail);
+    }
+
+    /// Replaces the recent-encoder row for `raw`, keeping the newest at the
+    /// back and the list bounded.
+    ///
+    /// A Metal encoder pointer can be reused after it ends; replacing rather
+    /// than appending prevents stale bindings from a previous pass being read
+    /// as if the new encoder had bound them.
+    fn remember_recent(
+        &mut self,
+        raw: usize,
+        sequence: u64,
+        frame: u64,
+        kind: SiteKind,
+        index: usize,
+        pipeline_id: u64,
+        shader: u64,
+    ) {
+        self.recent.retain(|encoder| encoder.raw != raw);
+        self.recent.push_back(RecentEncoder {
+            raw,
+            sequence,
+            frame,
+            kind,
+            index,
+            pipeline_id,
+            shader,
+            bindings: Vec::new(),
+            arguments: Vec::new(),
+            draws: Vec::new(),
+        });
+        while self.recent.len() > MAX_RECENT_ENCODERS {
+            self.recent.pop_front();
+        }
+    }
+
+    fn recent_mut(&mut self, raw: usize) -> Option<&mut RecentEncoder> {
+        self.recent.iter_mut().find(|encoder| encoder.raw == raw)
+    }
+
+    fn note_recent_binding(&mut self, raw: usize, binding: CapturedBinding) {
+        let Some(encoder) = self.recent_mut(raw) else {
+            return;
+        };
+        let list = if binding.argument {
+            &mut encoder.arguments
+        } else {
+            &mut encoder.bindings
+        };
+        let limit = if binding.argument {
+            MAX_CAPTURED_ARGUMENTS
+        } else {
+            MAX_CAPTURED_BINDINGS
+        };
+        if list.len() < limit {
+            list.push(binding);
+        }
+    }
+
+    fn note_recent_draw(&mut self, raw: usize, draw: CapturedDraw) {
+        let Some(encoder) = self.recent_mut(raw) else {
+            return;
+        };
+        if encoder.draws.len() < MAX_CAPTURED_DRAWS {
+            encoder.draws.push(draw);
+        }
+    }
+
+    fn update_recent_identity(&mut self, raw: usize, pipeline_id: u64, shader: u64) {
+        if let Some(encoder) = self.recent_mut(raw) {
+            encoder.pipeline_id = pipeline_id;
+            encoder.shader = shader;
+        }
+    }
+
+    fn recent_snapshots(&self) -> Vec<CapturedEncoder> {
+        self.recent
+            .iter()
+            .map(RecentEncoder::snapshot)
+            .collect()
     }
 
     /// Records the stable shader identity of one registered mesh pipeline.
@@ -553,21 +791,37 @@ impl Recorder {
             record.pipeline_id = new_pipeline;
             record.shader = new_shader;
         }
+        self.update_recent_identity(raw, new_pipeline, new_shader);
         Some(encoder_label(index, kind, new_pipeline, new_shader))
     }
 
-    fn note_binding(&mut self, raw: usize, binding: BufferBinding) {
+    fn note_binding(&mut self, raw: usize, binding: CapturedBinding) {
+        self.note_recent_binding(raw, binding);
+        // The ring keeps the older, address/length-only shape. Argument
+        // buffers are named separately in the recent capture, so the existing
+        // `bufs=` field stays the non-argument binding list it always was.
+        if binding.argument {
+            return;
+        }
         let Some(encoder) = self.encoders.get(&raw) else {
             return;
         };
         if encoder.sequence == 0 {
             return;
         }
+        // `op == 0` is a recent capture created after the ring refused a row;
+        // there is no ring binding slot to fill.
+        if encoder.op == 0 {
+            return;
+        }
         let Some(bindings) = self.bindings.get_mut(&encoder.op) else {
             return;
         };
         if bindings.len() < MAX_FAULTED_BUFFERS {
-            bindings.push(binding);
+            bindings.push(BufferBinding {
+                gpu_address: binding.gpu_address,
+                length: binding.length,
+            });
         }
     }
 
@@ -1009,6 +1263,9 @@ struct FaultFacts {
     description: String,
     encoders: Vec<EncoderFact>,
     trail: Vec<TrailFact>,
+    /// Most recent bounded encoders and their bound resources. This survives
+    /// any encode-ring overflow, so the faulted encoder is still named.
+    recent: Vec<CapturedEncoder>,
     ring_overflow: u64,
     overflow: Option<OverflowFact>,
 }
@@ -1031,10 +1288,11 @@ unsafe fn collect_fault_facts(
     let error_raw = unsafe { objc::msg_send_id_0(command_buffer, objc::sel(c"error")) };
     let (domain, code, description) = unsafe { read_error(error_raw) };
     let encoders = unsafe { read_encoder_infos(error_raw) };
-    let (trail, ring_overflow, overflow) = {
+    let (trail, recent, ring_overflow, overflow) = {
         let recorder = lock_recorder();
         (
             recorder.trail_facts(sequence),
+            recorder.recent_snapshots(),
             recorder.ring.overflow,
             recorder.ring.overflow_fact(),
         )
@@ -1050,6 +1308,7 @@ unsafe fn collect_fault_facts(
         description,
         encoders,
         trail,
+        recent,
         ring_overflow,
         overflow,
     }
@@ -1181,6 +1440,87 @@ unsafe fn nsstring(text: objc::Id) -> Option<String> {
 // Line formatting
 // ---------------------------------------------------------------------------
 
+/// Rebuilds the exact Metal label a [`CapturedEncoder`] was created with.
+fn captured_label(capture: &CapturedEncoder) -> String {
+    let mut label = format!(
+        "pass={} kind={} pipe={}",
+        capture.index,
+        capture.kind,
+        pipeline_field(capture.pipeline_id)
+    );
+    if capture.shader == 0 {
+        label.push_str(" shader=?");
+    } else {
+        label.push_str(&format!(" shader={:016x}", capture.shader));
+    }
+    label
+}
+
+/// Appends one address/length/offset binding list under `tag`.
+fn append_bindings(line: &mut String, tag: &str, bindings: &[CapturedBinding]) {
+    if bindings.is_empty() {
+        return;
+    }
+    line.push(' ');
+    line.push_str(tag);
+    line.push('=');
+    for (position, binding) in bindings.iter().enumerate() {
+        if position > 0 {
+            line.push(',');
+        }
+        line.push_str(&format!(
+            "0x{:x}@{}",
+            binding.gpu_address, binding.length
+        ));
+        if binding.offset != 0 {
+            line.push_str(&format!("+{}", binding.offset));
+        }
+        if binding.over_range {
+            line.push('!');
+        }
+    }
+}
+
+/// Appends the bounded bindings and draw ranges captured for one encoder.
+fn append_capture(line: &mut String, capture: &CapturedEncoder) {
+    line.push_str(&format!(" pipe={}", pipeline_field(capture.pipeline_id)));
+    if capture.shader == 0 {
+        line.push_str(" shader=?");
+    } else {
+        line.push_str(&format!(" shader={:016x}", capture.shader));
+    }
+    append_bindings(line, "bufs", &capture.bindings);
+    append_bindings(line, "argbuf", &capture.arguments);
+    if !capture.draws.is_empty() {
+        line.push_str(" draws=");
+        for (position, draw) in capture.draws.iter().enumerate() {
+            if position > 0 {
+                line.push(',');
+            }
+            if draw.indexed {
+                line.push_str(&format!(
+                    "idx:prim={}:i={}@{}+v{}:inst={}:bi={}",
+                    draw.primitive,
+                    draw.index_count,
+                    draw.index_offset,
+                    draw.base_vertex,
+                    draw.instance_count,
+                    draw.base_instance
+                ));
+            } else {
+                line.push_str(&format!(
+                    "dr:prim={}:v={}+{}:inst={}:bi={}",
+                    draw.primitive,
+                    draw.vertex_start,
+                    draw.vertex_count,
+                    draw.instance_count,
+                    draw.base_instance
+                ));
+            }
+        }
+    }
+}
+
 fn follow_up_signature(facts: &FaultFacts) -> String {
     let faulted = facts
         .encoders
@@ -1219,7 +1559,20 @@ fn first_line(facts: &FaultFacts) -> String {
         line.push_str(" faulted=");
         line.push_str(&sanitize_gpu_reason(faulted));
     }
-    if let Some(trail) = facts
+    // Prefer the recent-encoder capture: it survives a global trail overflow
+    // and carries the offset, argument buffer and draw ranges the ring does
+    // not. Fall back to the ring row for a submission older than the bounded
+    // window.
+    let capture = faulted.as_ref().and_then(|label| {
+        facts
+            .recent
+            .iter()
+            .rev()
+            .find(|capture| captured_label(capture) == *label)
+    });
+    if let Some(capture) = capture {
+        append_capture(&mut line, capture);
+    } else if let Some(trail) = facts
         .trail
         .iter()
         .rev()
@@ -1242,6 +1595,12 @@ fn first_line(facts: &FaultFacts) -> String {
                 line.push_str(&format!("0x{address:x}@{length}"));
             }
         }
+    } else if let Some(capture) = facts.recent.last() {
+        // The faulted label was unavailable (for example Metal reported no
+        // encoder info); still name the most recent encoder and its resources
+        // rather than losing the only bounded evidence the recorder has.
+        line.push_str(" recent_encoder=");
+        append_capture(&mut line, capture);
     }
     line.push_str(&format!(" ring_overflow={}", facts.ring_overflow));
     line.push_str(" encoders=");
@@ -1309,8 +1668,8 @@ fn next_line(facts: &FaultFacts, suppressed: u64) -> String {
         .find(|encoder| encoder.state == 4)
         .map(|encoder| encoder.label.clone())
         .unwrap_or_else(|| "?".to_string());
-    let line = format!(
-        "{LINE_PREFIX} next sub={} frame={} site={}#{} queue={} domain={} code={} desc={} faulted={} suppressed={}",
+    let mut line = format!(
+        "{LINE_PREFIX} next sub={} frame={} site={}#{} queue={} domain={} code={} desc={} faulted={}",
         facts.sequence,
         facts.frame,
         facts.kind.as_str(),
@@ -1320,8 +1679,16 @@ fn next_line(facts: &FaultFacts, suppressed: u64) -> String {
         facts.code,
         sanitize_gpu_reason(&facts.description),
         sanitize_gpu_reason(&faulted),
-        suppressed,
     );
+    if let Some(capture) = facts
+        .recent
+        .iter()
+        .rev()
+        .find(|capture| captured_label(capture) == faulted)
+    {
+        append_capture(&mut line, capture);
+    }
+    line.push_str(&format!(" suppressed={suppressed}"));
     truncate_reason(&line, MAX_FAULT_LINE_BYTES)
 }
 
@@ -1430,6 +1797,17 @@ fn begin_encoder(
         recorder.remember_encoder(encoder as usize, sequence, op, pipeline_id, 0);
     } else {
         recorder.next_op = next_op;
+        // The ring refused the row, but the recent capture must still exist so
+        // a fault on this encoder names its pipeline and resources.
+        recorder.remember_overflowed_encoder(
+            encoder as usize,
+            sequence,
+            frame,
+            kind,
+            index,
+            pipeline_id,
+            0,
+        );
     }
     encoder
 }
@@ -1476,8 +1854,26 @@ pub fn begin_render_encoder(
 
 /// Records up to [`MAX_FAULTED_BUFFERS`] bound buffers for the active encoder.
 ///
-/// Called from the buffer-binding FFI helpers; a no-op while disarmed.
+/// Called from the buffer-binding FFI helpers; a no-op while disarmed. This
+/// form keeps the historical address/length-only record; use
+/// [`note_buffer_binding_at`] when the bind site knows the offset and whether
+/// the binding is an argument buffer.
 pub fn note_buffer_binding(encoder: objc::Id, buffer: objc::Id) {
+    note_buffer_binding_at(encoder, buffer, 0, false);
+}
+
+/// Records one bound buffer with the offset the encoder actually used.
+///
+/// The offset is what turns a bound allocation into the exact window a shader
+/// may read: a translated-heap slice placed at a cell no live binding owns is
+/// visible here as `offset` past the allocation's declared `length`. A no-op
+/// while disarmed.
+pub fn note_buffer_binding_at(
+    encoder: objc::Id,
+    buffer: objc::Id,
+    offset: usize,
+    argument: bool,
+) {
     if !armed() || encoder.is_null() || buffer.is_null() {
         return;
     }
@@ -1490,11 +1886,36 @@ pub fn note_buffer_binding(encoder: objc::Id, buffer: objc::Id) {
     }
     lock_recorder().note_binding(
         encoder as usize,
-        BufferBinding {
+        CapturedBinding {
             gpu_address,
             length,
+            offset,
+            argument,
+            over_range: offset > length,
         },
     );
+}
+
+/// Records one argument-buffer or descriptor-heap binding for the active
+/// encoder.
+///
+/// Kept separate from [`note_buffer_binding_at`] so a fault line can name the
+/// argument buffer independently of the ordinary vertex/fragment/compute
+/// buffer list.
+pub fn note_argument_buffer_binding(encoder: objc::Id, buffer: objc::Id, offset: usize) {
+    note_buffer_binding_at(encoder, buffer, offset, true);
+}
+
+/// Records the draw ranges and primitive of the active encoder.
+///
+/// Called from the draw encode sites; a no-op while disarmed. The recorder
+/// keeps at most [`MAX_CAPTURED_DRAWS`] draws per encoder so a fault line names
+/// the last draw shape instead of growing without bound.
+pub fn note_draw(encoder: objc::Id, draw: CapturedDraw) {
+    if !armed() || encoder.is_null() {
+        return;
+    }
+    lock_recorder().note_recent_draw(encoder as usize, draw);
 }
 
 /// Records the compute/render pipeline actually bound on a live encoder and
@@ -1660,6 +2081,16 @@ pub fn trail_labels_for_tests() -> Vec<String> {
             )
         })
         .collect()
+}
+
+/// Test-only: the bounded most-recent encoder captures, oldest first.
+///
+/// Unlike [`trail_labels_for_tests`], this survives a global trail overflow and
+/// carries the bindings, argument buffers and draw ranges. A hardware test uses
+/// it to prove the render path recorded what it actually bound.
+#[doc(hidden)]
+pub fn recent_encoders_for_tests() -> Vec<CapturedEncoder> {
+    lock_recorder().recent_snapshots()
 }
 
 /// Records the shader identity on a live encoder whose pipeline id is not
@@ -2315,6 +2746,7 @@ mod tests {
                 frame: 2700,
                 buffers: Vec::new(),
             }],
+            recent: Vec::new(),
             ring_overflow: 0,
             overflow: None,
         };
@@ -2382,6 +2814,7 @@ mod tests {
                 signposts: String::new(),
             }],
             trail: recorder.trail_facts(1),
+            recent: Vec::new(),
             ring_overflow: recorder.ring.overflow,
             overflow: recorder.ring.overflow_fact(),
         });
@@ -2502,6 +2935,7 @@ mod tests {
             description: "GPU fault".to_string(),
             encoders: facts,
             trail: Vec::new(),
+            recent: Vec::new(),
             ring_overflow: 0,
             overflow: None,
         });
@@ -2552,6 +2986,7 @@ mod tests {
                 frame: 9,
                 buffers: vec![(0xdead_0000, 4096)],
             }],
+            recent: Vec::new(),
             ring_overflow: 2,
             overflow: None,
         };
@@ -2560,5 +2995,216 @@ mod tests {
         assert!(line.contains("shader=?"), "{line}");
         assert!(line.contains("bufs=0xdead0000@4096"), "{line}");
         assert!(line.contains("ring_overflow=2"), "{line}");
+    }
+
+    #[test]
+    fn recent_encoder_capture_survives_a_global_ring_overflow() {
+        let mut recorder = Recorder::new();
+        let mut next_op = recorder.next_op;
+        let target_sequence = 77;
+        let op = recorder
+            .ring
+            .push(
+                TrailEntry {
+                    op: 0,
+                    sequence: target_sequence,
+                    frame: 12,
+                    kind: SiteKind::Render,
+                    index: 0,
+                    pipeline_id: 0,
+                    shader: 0,
+                },
+                &mut next_op,
+            )
+            .expect("target row fits");
+        recorder.next_op = next_op;
+        recorder.remember_encoder(0x5000, target_sequence, op, 0, 0);
+        recorder.update_encoder_identity(0x5000, Some(4242), Some(0xabc));
+        recorder.note_binding(
+            0x5000,
+            CapturedBinding {
+                gpu_address: 0x1000,
+                length: 64,
+                offset: 0,
+                argument: false,
+                over_range: false,
+            },
+        );
+        recorder.note_binding(
+            0x5000,
+            CapturedBinding {
+                gpu_address: 0x2000,
+                length: 192,
+                offset: 0,
+                argument: true,
+                over_range: false,
+            },
+        );
+        recorder.note_recent_draw(
+            0x5000,
+            CapturedDraw {
+                primitive: 3,
+                indexed: false,
+                vertex_start: 0,
+                vertex_count: 3,
+                index_count: 0,
+                index_offset: 0,
+                instance_count: 1,
+                base_vertex: 0,
+                base_instance: 0,
+            },
+        );
+
+        // Fill the global ring past its cap with distinct sequences; each
+        // sequence stays under the per-submission cap. The target row is
+        // evicted from the ring but must remain in the recent capture.
+        for sequence in 0..((MAX_TRAIL_ENTRIES / MAX_TRAIL_PER_SUB) + 2) {
+            for index in 0..MAX_TRAIL_PER_SUB {
+                let mut next = recorder.next_op;
+                recorder.ring.push(
+                    TrailEntry {
+                        op: 0,
+                        sequence: sequence as u64,
+                        frame: 1,
+                        kind: SiteKind::Compute,
+                        index,
+                        pipeline_id: 7,
+                        shader: 0,
+                    },
+                    &mut next,
+                );
+                recorder.next_op = next;
+            }
+        }
+        assert!(
+            recorder.trail_facts(target_sequence).is_empty(),
+            "the target ring row must have been evicted for this test"
+        );
+
+        let recent = recorder.recent_snapshots();
+        assert!(recent.len() <= MAX_RECENT_ENCODERS);
+        let capture = recent
+            .iter()
+            .find(|capture| capture.pipeline_id == 4242)
+            .expect("the faulted encoder survives the ring overflow");
+        assert_eq!(capture.bindings.len(), 1);
+        assert_eq!(capture.bindings[0].gpu_address, 0x1000);
+        assert_eq!(capture.arguments.len(), 1);
+        assert!(capture.arguments[0].argument);
+        assert_eq!(capture.draws.len(), 1);
+        assert_eq!(capture.draws[0].vertex_count, 3);
+    }
+
+    #[test]
+    fn overflowed_encoder_is_still_captured_without_a_ring_row() {
+        let mut recorder = Recorder::new();
+        recorder.remember_overflowed_encoder(
+            0x6000,
+            42,
+            7,
+            SiteKind::Render,
+            3,
+            4242,
+            0xabc,
+        );
+        recorder.note_binding(
+            0x6000,
+            CapturedBinding {
+                gpu_address: 0x3000,
+                length: 96,
+                offset: 0,
+                argument: false,
+                over_range: false,
+            },
+        );
+        recorder.note_recent_draw(
+            0x6000,
+            CapturedDraw {
+                primitive: 3,
+                indexed: true,
+                vertex_start: 0,
+                vertex_count: 0,
+                index_count: 6,
+                index_offset: 0,
+                instance_count: 1,
+                base_vertex: 0,
+                base_instance: 0,
+            },
+        );
+        let capture = recorder
+            .recent_snapshots()
+            .into_iter()
+            .find(|capture| capture.pipeline_id == 4242)
+            .expect("an overflowed encoder is still captured");
+        assert_eq!(capture.kind, "render");
+        assert_eq!(capture.index, 3);
+        assert_eq!(capture.frame, 7);
+        assert_eq!(capture.bindings.len(), 1);
+        assert_eq!(capture.draws[0].index_count, 6);
+    }
+
+    #[test]
+    fn first_line_names_recent_capture_bindings_and_draws() {
+        let capture = CapturedEncoder {
+            sequence: 5,
+            frame: 1,
+            kind: "render",
+            index: 0,
+            pipeline_id: 4242,
+            shader: 0xabc,
+            bindings: vec![CapturedBinding {
+                gpu_address: 0x1000,
+                length: 64,
+                offset: 0,
+                argument: false,
+                over_range: false,
+            }],
+            arguments: vec![CapturedBinding {
+                gpu_address: 0x2000,
+                length: 192,
+                offset: 0,
+                argument: true,
+                over_range: false,
+            }],
+            draws: vec![CapturedDraw {
+                primitive: 3,
+                indexed: false,
+                vertex_start: 0,
+                vertex_count: 3,
+                index_count: 0,
+                index_offset: 0,
+                instance_count: 1,
+                base_vertex: 0,
+                base_instance: 0,
+            }],
+        };
+        let facts = FaultFacts {
+            sequence: 5,
+            frame: 1,
+            kind: SiteKind::Render,
+            index: 0,
+            queue: "transport".to_string(),
+            domain: "MTLCommandBufferErrorDomain".to_string(),
+            code: 3,
+            description: "Caused GPU Address Fault Error".to_string(),
+            encoders: vec![EncoderFact {
+                label: captured_label(&capture),
+                state: 4,
+                signposts: String::new(),
+            }],
+            trail: Vec::new(),
+            recent: vec![capture],
+            ring_overflow: 53_465,
+            overflow: None,
+        };
+        let line = first_line(&facts);
+        assert!(line.contains("pipe=4242 shader=0000000000000abc"), "{line}");
+        assert!(line.contains("bufs=0x1000@64"), "{line}");
+        assert!(line.contains("argbuf=0x2000@192"), "{line}");
+        assert!(
+            line.contains("draws=dr:prim=3:v=0+3:inst=1:bi=0"),
+            "{line}"
+        );
+        assert!(line.contains("ring_overflow=53465"), "{line}");
     }
 }

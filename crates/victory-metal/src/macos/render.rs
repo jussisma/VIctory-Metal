@@ -69,6 +69,14 @@ const MTL_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE: usize = 3;
 pub(crate) const MTL_BARRIER_SCOPE_BUFFERS: usize = 1;
 /// `MTLBarrierScopeTextures`.
 pub(crate) const MTL_BARRIER_SCOPE_TEXTURES: usize = 2;
+/// Named refusal when a bind offset is past the live allocation.
+///
+/// `set*Buffer:offset:atIndex:` accepts the offset and only the shader's later
+/// fetch faults, so the host must refuse it before Metal can read the next
+/// allocation. Shared with the Cycle 82 hardware probe.
+#[doc(hidden)]
+pub const RENDER_BUFFER_OFFSET_EXCEEDS_LENGTH: &str =
+    "render buffer offset exceeds the buffer length";
 /// `MTLIndexTypeUInt16`.
 const MTL_INDEX_TYPE_UINT16: usize = 0;
 /// `MTLIndexTypeUInt32`.
@@ -3198,6 +3206,17 @@ impl<'a> RenderEncoder<'a> {
                 "render buffer offset must be 4-byte aligned",
             ));
         }
+        // A bind offset past the live allocation can only read the next
+        // allocation. Refuse it by name, exactly like the indexed-draw window
+        // guard below, instead of letting the shader page fault.
+        // SAFETY: `buffer` is live (non-null, checked above); `length` is an
+        // immutable `NSUInteger`.
+        let length = unsafe { objc::msg_send_usize_0(buffer, objc::sel(c"length")) };
+        if offset > length {
+            return Err(MetalError::InvalidArg(
+                RENDER_BUFFER_OFFSET_EXCEEDS_LENGTH,
+            ));
+        }
         // C70B: the vertex path is the other entry point a non-index value can
         // reach; it refuses the same `0xFF04`/31+ class as every other bind.
         let index = crate::macos::bindings::validate_metal_buffer_index(index)?;
@@ -3244,6 +3263,7 @@ impl<'a> RenderEncoder<'a> {
             }
         }
         self.note_bound_vertex_slot(index, offset, wire_stride, selector);
+        crate::macos::gpu_fault::note_buffer_binding_at(self.enc, buffer, offset, false);
         Ok(())
     }
 
@@ -3312,7 +3332,7 @@ impl<'a> RenderEncoder<'a> {
         offset: usize,
         index: usize,
     ) -> Result<(), MetalError> {
-        self.bind_buffer(buffer, offset, index, BufferStage::Fragment)
+        self.bind_buffer(buffer, offset, index, BufferStage::Fragment, false)
     }
 
     /// Binds an `MTLBuffer` for the mesh stage at `index`.
@@ -3327,7 +3347,7 @@ impl<'a> RenderEncoder<'a> {
         offset: usize,
         index: usize,
     ) -> Result<(), MetalError> {
-        self.bind_buffer(buffer, offset, index, BufferStage::Mesh)
+        self.bind_buffer(buffer, offset, index, BufferStage::Mesh, false)
     }
 
     /// Binds an `MTLBuffer` for the object stage at `index`.
@@ -3342,7 +3362,7 @@ impl<'a> RenderEncoder<'a> {
         offset: usize,
         index: usize,
     ) -> Result<(), MetalError> {
-        self.bind_buffer(buffer, offset, index, BufferStage::Object)
+        self.bind_buffer(buffer, offset, index, BufferStage::Object, false)
     }
 
     /// Binds one already-uploaded converted argument buffer for `stage`.
@@ -3385,7 +3405,7 @@ impl<'a> RenderEncoder<'a> {
         {
             return Err(MetalError::from(refusal));
         }
-        self.bind_buffer(buffer, 0, index, stage)
+        self.bind_buffer(buffer, 0, index, stage, true)
     }
 
     /// Copies root constants into a reflected `set*Bytes` index for `stage`.
@@ -3457,6 +3477,7 @@ impl<'a> RenderEncoder<'a> {
         offset: usize,
         index: usize,
         stage: BufferStage,
+        argument: bool,
     ) -> Result<(), MetalError> {
         if buffer.is_null() {
             return Err(MetalError::InvalidArg("render buffer is nil"));
@@ -3464,6 +3485,17 @@ impl<'a> RenderEncoder<'a> {
         if !offset.is_multiple_of(4) {
             return Err(MetalError::InvalidArg(
                 "render buffer offset must be 4-byte aligned",
+            ));
+        }
+        // A slice placed past its live allocation can only read the next
+        // allocation. Refuse it by name before Metal can fault on it; the
+        // record below still names every accepted binding.
+        // SAFETY: `buffer` is live (non-null, checked above); `length` is an
+        // immutable `NSUInteger`.
+        let length = unsafe { objc::msg_send_usize_0(buffer, objc::sel(c"length")) };
+        if offset > length {
+            return Err(MetalError::InvalidArg(
+                RENDER_BUFFER_OFFSET_EXCEEDS_LENGTH,
             ));
         }
         // C70B: every render buffer bind takes its index through the one
@@ -3482,6 +3514,7 @@ impl<'a> RenderEncoder<'a> {
         // provided live `MTLBuffer` (non-null, per the check above), and the
         // offset/index match the selector's `NSUInteger` arguments.
         unsafe { msg_send_void_buffer(self.enc, selector, buffer, offset, index) };
+        crate::macos::gpu_fault::note_buffer_binding_at(self.enc, buffer, offset, argument);
         Ok(())
     }
 
@@ -3553,6 +3586,20 @@ impl<'a> RenderEncoder<'a> {
                 vertex_count,
             );
         }
+        crate::macos::gpu_fault::note_draw(
+            self.enc,
+            crate::macos::gpu_fault::CapturedDraw {
+                primitive: primitive.mtl_value() as u64,
+                indexed: false,
+                vertex_start,
+                vertex_count,
+                index_count: 0,
+                index_offset: 0,
+                instance_count: 1,
+                base_vertex: 0,
+                base_instance: 0,
+            },
+        );
         if let Some(pass) = self.state_trace.as_mut() {
             pass.note_draw(primitive);
         }
@@ -3594,6 +3641,20 @@ impl<'a> RenderEncoder<'a> {
                 base_instance,
             );
         }
+        crate::macos::gpu_fault::note_draw(
+            self.enc,
+            crate::macos::gpu_fault::CapturedDraw {
+                primitive: primitive.mtl_value() as u64,
+                indexed: false,
+                vertex_start,
+                vertex_count,
+                index_count: 0,
+                index_offset: 0,
+                instance_count,
+                base_vertex: 0,
+                base_instance,
+            },
+        );
         if let Some(pass) = self.state_trace.as_mut() {
             pass.note_draw(primitive);
         }
@@ -3756,6 +3817,20 @@ impl<'a> RenderEncoder<'a> {
                 base_instance,
             );
         }
+        crate::macos::gpu_fault::note_draw(
+            self.enc,
+            crate::macos::gpu_fault::CapturedDraw {
+                primitive: primitive.mtl_value() as u64,
+                indexed: true,
+                vertex_start: 0,
+                vertex_count: 0,
+                index_count,
+                index_offset: index_buffer_offset,
+                instance_count,
+                base_vertex,
+                base_instance,
+            },
+        );
         if let Some(pass) = self.state_trace.as_mut() {
             pass.note_draw_indexed(primitive);
         }
@@ -5053,6 +5128,102 @@ fn texture_2d_descriptor(
         ));
     }
     Ok(descriptor)
+}
+
+/// Result of the Cycle 82 render-buffer window probe.
+#[doc(hidden)]
+#[derive(Debug, Clone, Default)]
+pub struct BufferWindowProbe {
+    /// True when the three valid bindings (fragment, vertex, argument) encoded.
+    pub valid_bind_accepted: bool,
+    /// Named refusal of the deliberately out-of-range offset, if it was caught.
+    pub refusal: Option<&'static str>,
+    /// True when a real draw encoded and its command buffer completed.
+    pub draw_completed: bool,
+}
+
+/// Drives the production `RenderEncoder` bind/draw path on a real device.
+///
+/// This is the Cycle 82 hardware seam: it binds a 64-byte allocation at offset
+/// 0 for the fragment and vertex stages, binds the same allocation as an
+/// argument buffer, refuses a 68-byte offset, then encodes and completes a
+/// real triangle. The recorder must capture all three accepted bindings and
+/// the draw ranges, and the out-of-range bind must be a named refusal instead
+/// of a page fault. No deliberately invalid command ever reaches Metal, so
+/// this is safe with `MTL_DEBUG_LAYER=1`.
+#[doc(hidden)]
+pub fn run_buffer_window_probe() -> Option<BufferWindowProbe> {
+    const PROBE_MSL: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+
+struct VOut {
+    float4 position [[position]];
+};
+
+vertex VOut c82_vertex(uint vid [[vertex_id]]) {
+    VOut out;
+    float x = (vid == 1) ? 3.0 : -1.0;
+    float y = (vid == 2) ? 3.0 : -1.0;
+    out.position = float4(x, y, 0.0, 1.0);
+    return out;
+}
+
+fragment float4 c82_fragment() {
+    return float4(1.0, 0.0, 0.0, 1.0);
+}
+"#;
+
+    let transport = DirectMetalTransport::new().ok()?;
+    let pipeline = GraphicsPipeline::compile(
+        &transport,
+        PROBE_MSL,
+        "c82_vertex",
+        "c82_fragment",
+        PixelFormat::Rgba8Unorm,
+        None,
+    )
+    .ok()?;
+    let target = transport
+        .create_render_target_2d(8, 8, PixelFormat::Rgba8Unorm)
+        .ok()?;
+    let pass = RenderPass::new(RenderAttachment::color(target)).ok()?;
+    // SAFETY: the transport owns a live `MTLDevice` and `64` is nonzero.
+    let buffer_raw = unsafe { objc::msg_send_new_buffer(transport.device_raw(), 64, 0) };
+    let buffer = ObjcObject::from_retained(buffer_raw)?;
+    let mut encoder = RenderEncoder::new(&transport, &pass, &pipeline).ok()?;
+    // A known wire pipeline id makes the capture's `pipe=` field meaningful.
+    crate::macos::gpu_fault::note_pipeline_shader(
+        4242,
+        crate::macos::gpu_fault::shader_id("c82_vertex"),
+    );
+    encoder
+        .set_pipeline_state(pipeline.state_raw(), None, 4242, &[])
+        .ok()?;
+    let valid_bind_accepted = unsafe { encoder.set_fragment_buffer(buffer.as_raw(), 0, 0) }.is_ok()
+        && unsafe { encoder.set_vertex_buffer(buffer.as_raw(), 0, 0) }.is_ok()
+        && encoder
+            .bind_argument_buffer(
+                super::device::ShaderStage::Fragment,
+                buffer.as_raw(),
+                2,
+            )
+            .is_ok();
+    // Four bytes past the allocation, still 4-byte aligned, so the length
+    // guard (not the alignment rule) is the one that must name it.
+    let refusal = match unsafe { encoder.set_fragment_buffer(buffer.as_raw(), 68, 1) } {
+        Err(MetalError::InvalidArg(reason)) => Some(reason),
+        _ => None,
+    };
+    let draw_completed = encoder
+        .draw_primitives(PrimitiveType::Triangle, 0, 3)
+        .is_ok()
+        && encoder.finish().is_ok();
+    Some(BufferWindowProbe {
+        valid_bind_accepted,
+        refusal,
+        draw_completed,
+    })
 }
 
 /// Copies a level-0 2D texture into a CPU-visible buffer and returns its bytes.
